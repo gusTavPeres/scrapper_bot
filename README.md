@@ -136,7 +136,7 @@ Além dos anúncios e das avaliações, o banco (SQLite, `data/bot.db`) guarda:
 apareceu" (e as páginas do fundo só são relidas na varredura completa diária),
 então o bot confere pelo cabeçalho da página (HEAD, sem baixar nada): 410 =
 removido. Ele confere quem não apareceu na última varredura completa e as boas
-opções sem prova de vida há 12 h, até 30 por volta. Removido confirmado vira só
+opções sem prova de vida há 6 h, até 30 por volta. Removido confirmado vira só
 uma linha em `encerrados` e sai do banco; se a listagem (que demora a se
 atualizar) ainda o trouxer, ele não volta como novo. Antes de apagar, o bot
 confere um anúncio sabidamente no ar: se ele também der 410, não apaga nada.

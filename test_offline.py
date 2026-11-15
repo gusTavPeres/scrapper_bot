@@ -4045,13 +4045,14 @@ def test_p16_anuncio_removido_da_olx():
     sql("UPDATE buscas SET ultimo_scan_full=datetime('now','-13 hours'), ultimo_scan=datetime('now')")
     visto      = anuncio(9900001, "COMPRAR", "-5 minutes")               # monitor acabou de ver
     sumiu      = anuncio(9900002, "VER", "-20 hours")                     # não apareceu na varredura completa
-    boa_velha  = anuncio(9900003, "COMPRAR", "-13 hours")                 # vista na completa, nada depois
+    boa_velha  = anuncio(9900003, "COMPRAR", "-13 hours")                 # vista na completa, nada há 6 h
     sql("UPDATE anuncios SET ultima_vez=datetime('now','-13 hours','-5 minutes') WHERE id=?", boa_velha)
     expirado   = anuncio(9900004, "COMPRAR", "-3 days")                   # sumiu da listagem há 3 dias
     descartado = anuncio(9900005, "IGNORAR", "-20 hours")                 # descartado: não aparece, não confere
     conferido  = anuncio(9900006, "VER", "-20 hours", "-1 hour")          # já conferido depois da completa
     velho_ok   = anuncio(9900007, "VER", "-3 days", "-2 days")            # expirado e já conferido uma vez
     vem_lixo   = anuncio(9900008, "VER", "-1 hour")                       # vista agora, nada a conferir
+    boa_recente = anuncio(9900009, "COMPRAR", "-5 hours")                 # boa vista há menos de 6 h: não confere
     assert [c["id"] for c in db.para_conferir()] == [sumiu, boa_velha, expirado]   # o que engana no painel primeiro
     assert db.para_conferir(2) == db.para_conferir()[:2]
 
@@ -4069,7 +4070,7 @@ def test_p16_anuncio_removido_da_olx():
     assert sql("SELECT verificado_em IS NOT NULL FROM anuncios WHERE id=?", boa_velha)[0][0] == 1
     assert db.para_conferir() == []                                         # nada fica girando
     # o painel não mostra mais (nem na caixa "sumiram da busca")
-    assert {a["id"] for a in db.anuncios_ativos("produto")} == {visto, boa_velha, conferido, vem_lixo}
+    assert {a["id"] for a in db.anuncios_ativos("produto")} == {visto, boa_velha, conferido, vem_lixo, boa_recente}
     assert sumiu not in {r["id"] for r in db.listar_resultados(bid, limite=100)}
     assert db.stats_busca(bid)["fora_do_ar"] == 1                           # só o velho_ok (página existia)
     # métricas do dia: o removido conta como saído do ar

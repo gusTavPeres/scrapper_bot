@@ -528,7 +528,7 @@ def para_conferir(limite: int = 30) -> list[dict]:
        A margem de 15 min é o teto de duração de uma varredura (timeout por busca):
        quem foi visto nela tem `ultima_vez` depois disso. Os que já sumiram da
        listagem há 2 dias são conferidos uma vez só;
-    2. boas opções sem nenhuma prova de vida há 12 h (o monitor só relê as
+    2. boas opções sem nenhuma prova de vida há 6 h (o monitor só relê as
        primeiras páginas; as do fundo só a varredura completa diária renova)."""
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(f"""
@@ -540,7 +540,7 @@ def para_conferir(limite: int = 30) -> list[dict]:
               AND (({_EVIDENCIA} < datetime(b.ultimo_scan_full, '-15 minutes')
                     AND (a.ultima_vez >= datetime('now','-2 days') OR a.verificado_em IS NULL))
                 OR (an.recomendacao = 'COMPRAR' AND a.ultima_vez >= datetime('now','-2 days')
-                    AND {_EVIDENCIA} < datetime('now','-12 hours')))
+                    AND {_EVIDENCIA} < datetime('now','-6 hours')))
             -- primeiro o que o painel mostra como disponível (o que engana), depois o resto
             ORDER BY a.ultima_vez >= datetime('now','-2 days') DESC,
                      {_EVIDENCIA} < datetime(b.ultimo_scan_full, '-15 minutes') DESC, {_EVIDENCIA}
