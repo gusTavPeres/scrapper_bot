@@ -226,6 +226,9 @@ def init_db():
         # pequeno). Antes ficava o veredito velho, inclusive no histórico do painel
         conn.execute("""INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade)
                         SELECT id, busca_id, -1 FROM anuncios""")
+        # quem desistiu após 3 falhas ganha nova chance com o código novo (antes
+        # ficava fora da avaliação para sempre)
+        conn.execute("UPDATE fila SET tentativas=0 WHERE tentativas > 0")
 
 
 def _migrar_v1(conn):
@@ -274,7 +277,8 @@ def manutencao_diaria() -> bool:
     anúncios, 97% lixo). Anúncio com 👍/👎 fica: o classificador guarda cópia, mas
     o painel mostra. Métricas ficam 2 anos; anúncios encerrados, 400 dias."""
     bak = DB_PATH.with_suffix(".db.bak")
-    if bak.exists() and 0 <= time.time() - bak.stat().st_mtime < 86400:   # futuro = relógio voltou
+    anterior = bak.stat().st_mtime if bak.exists() else 0
+    if 0 <= time.time() - anterior < 86400:                               # futuro = relógio voltou
         return False
     with get_conn() as conn:
         conn.execute("DELETE FROM encerrados WHERE visto_ate < datetime('now','-400 days')")
@@ -293,6 +297,11 @@ def manutencao_diaria() -> bool:
     with get_conn() as conn:
         conn.execute("VACUUM INTO ?", (str(tmp),))
     tmp.replace(bak)
+    # âncora no horário: contando 24 h a partir do FIM de cada faxina, ela saía ~20 s
+    # mais tarde por dia (e 40 min a cada reinício na hora), até cruzar a meia-noite e
+    # deixar um dia sem foto. Atraso de até 6 h mantém a hora; mais que isso recomeça
+    if 0 <= time.time() - anterior - 86400 < 6 * 3600:
+        os.utime(bak, (anterior + 86400, anterior + 86400))
     ram = f"; RAM {r} MB" if (r := ram_mb()) else ""     # tendência visível sem ferramenta
     logger.info(f"faxina diária: {apagados} anúncios velhos apagados; backup {bak.name} "
                 f"({bak.stat().st_size // 1024} KB){ram}")
@@ -375,7 +384,8 @@ def anuncios_ativos(tipo: str, categoria: str = None, ordem: str = "nota", limit
                    an.preco_vs_mercado_pct, an.avaliacao_preco, an.recomendacao, an.motivo,
                    an.gerado_em, an.alerta, 1 AS ativo, b.nome AS busca_nome,
                    (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback,
-                   im.custo_total, im.area, im.quartos, im.vagas, im.custo_m2, im.distancia_km, im.subtipo
+                   im.custo_total, im.condominio, im.iptu, im.area, im.quartos, im.vagas,
+                   im.custo_m2, im.distancia_km, im.bairro, im.subtipo
             FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id AND b.tipo = ?
             JOIN analises an ON an.anuncio_id = a.id
@@ -383,14 +393,17 @@ def anuncios_ativos(tipo: str, categoria: str = None, ordem: str = "nota", limit
             WHERE {_ATIVO_BOM} {filtro}
             ORDER BY {_ORDENS.get(ordem, _ORDENS["nota"])} LIMIT ?
         """, [tipo] + ([categoria] if categoria else []) + [limite]).fetchall()
-        return [_row_to_dict(r) for r in rows]
+        # o mesmo anúncio pode cair em duas buscas da modalidade: aparece uma vez (a melhor posição)
+        vistos = set()
+        return [_row_to_dict(r) for r in rows if not (r["hash"] in vistos or vistos.add(r["hash"]))]
 
 
 def categorias_ativas(tipo: str) -> list[dict]:
     """Categorias da OLX entre os anúncios ativos da modalidade, com contagem e boas opções."""
     with get_conn() as conn:
         return [dict(r) for r in conn.execute(f"""
-            SELECT a.categoria AS nome, COUNT(*) AS n, SUM(an.recomendacao = 'COMPRAR') AS boas
+            SELECT a.categoria AS nome, COUNT(DISTINCT a.hash) AS n,
+                   COUNT(DISTINCT CASE WHEN an.recomendacao = 'COMPRAR' THEN a.hash END) AS boas
             FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id AND b.tipo = ?
             JOIN analises an ON an.anuncio_id = a.id
@@ -419,6 +432,22 @@ def painel_metricas(tipo: str) -> list[dict]:
     return out
 
 
+# Saiu do ar = 2 dias sem aparecer E a busca fez um scan completo pelo menos 1 dia
+# depois da última vez em que o anúncio foi visto. Só o tempo não basta: busca
+# pausada, com erro ou com a OLX bloqueada por 2 dias "encerrava" todos os anúncios
+# (e ao voltar o histórico era apagado)
+_SAIU_DO_AR = """a.ultima_vez < datetime('now','-2 days')
+                 AND a.ultima_vez < datetime(b.ultimo_scan_full, '-1 day')"""
+
+
+def buscas_varridas() -> set[int]:
+    """Buscas com scan bem-sucedido nos últimos 2 dias: só delas dá p/ dizer o que
+    está no ar (a foto diária das outras seria "0 ativos")."""
+    with get_conn() as conn:
+        return {r[0] for r in conn.execute(
+            "SELECT id FROM buscas WHERE ultimo_scan >= datetime('now','-2 days')")}
+
+
 def registrar_encerrados() -> list[dict]:
     """Aprovados que saíram do ar (2 dias sem aparecer) entram em `encerrados`; quem
     voltou a aparecer sai de lá. Devolve os recém-encerrados (id, título, atributos)
@@ -426,11 +455,17 @@ def registrar_encerrados() -> list[dict]:
     with get_conn() as conn:
         conn.execute("DELETE FROM encerrados WHERE anuncio_id IN "
                      "(SELECT id FROM anuncios WHERE ultima_vez >= datetime('now','-2 days'))")
-        novos = [dict(r) for r in conn.execute("""
+        # só conta o que o usuário viu como opção: o que virou descartado depois
+        # (👎, regra nova, passou do teto) sai, e nunca entra
+        conn.execute("""DELETE FROM encerrados WHERE recomendacao = 'IGNORAR' OR anuncio_id IN
+                        (SELECT anuncio_id FROM analises
+                          WHERE decisao != 'APROVADO' OR recomendacao = 'IGNORAR')""")
+        novos = [dict(r) for r in conn.execute(f"""
             SELECT a.id, a.titulo, a.atributos, b.tipo FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
-            WHERE a.ultima_vez < datetime('now','-2 days')
+                 AND an.recomendacao != 'IGNORAR'
+            WHERE {_SAIU_DO_AR}
               AND a.id NOT IN (SELECT anuncio_id FROM encerrados)""")]
         conn.execute(f"""
             INSERT OR IGNORE INTO encerrados
@@ -445,14 +480,18 @@ def registrar_encerrados() -> list[dict]:
                    COALESCE(datetime(NULLIF(a.data_postagem,'')), a.primeira_vez), a.ultima_vez,
                    MAX(0, julianday(a.ultima_vez)
                           - julianday(COALESCE(datetime(NULLIF(a.data_postagem,'')), a.primeira_vez))),
-                   an.score, an.recomendacao, a.notificado,
-                   CASE WHEN b.tipo != 'imovel' THEN an.preco_vs_mercado_pct END,
+                   an.score, an.recomendacao, a.notificado = 1,
+                   -- sem mediana medida o percentual é contra o TETO, não contra o mercado
+                   CASE WHEN b.tipo != 'imovel' AND json_valid(b.mercado)
+                        THEN CASE WHEN json_extract(b.mercado, '$.mediana') IS NOT NULL
+                                  THEN an.preco_vs_mercado_pct END END,
                    im.custo_total, im.area, im.quartos, im.bairro, im.distancia_km
             FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
+                 AND an.recomendacao != 'IGNORAR'
             LEFT JOIN imoveis im ON im.anuncio_id = a.id
-            WHERE a.ultima_vez < datetime('now','-2 days')""")
+            WHERE {_SAIU_DO_AR}""")
         return novos
 
 
@@ -544,12 +583,19 @@ def atualizar_busca(busca_id: int, dados: dict) -> set:
         if mudou & _MUDA_SCAN:
             conn.execute("UPDATE buscas SET fase='scan', proximo_scan=datetime('now') "
                          "WHERE id=?", (busca_id,))
-        if mudou & _MUDA_MERCADO:
+        # em imóvel a referência de preço são os anúncios DENTRO do teto: mudou o teto, mudou ela
+        if mudou & _MUDA_MERCADO or ("preco_max" in mudou and atual["tipo"] == "imovel"):
             conn.execute("UPDATE buscas SET mercado='' WHERE id=?", (busca_id,))
-        if mudou & _MUDA_AVALIACAO:
-            conn.execute("INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade) "
-                         "SELECT id, busca_id, 0 FROM anuncios WHERE busca_id=?", (busca_id,))
+    if mudou & _MUDA_AVALIACAO:
+        reenfileirar_busca(busca_id)
     return mudou
+
+
+def reenfileirar_busca(busca_id: int):
+    """Reavalia todos os anúncios da busca (podendo alertar): as regras dela mudaram."""
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade) "
+                     "SELECT id, busca_id, 0 FROM anuncios WHERE busca_id=?", (busca_id,))
 
 
 def listar_buscas() -> list[dict]:
@@ -563,7 +609,7 @@ def listar_buscas() -> list[dict]:
                    (SELECT COUNT(*) FROM anuncios a JOIN analises an ON an.anuncio_id=a.id
                      WHERE a.busca_id=b.id AND an.recomendacao='VER'
                        AND a.ultima_vez >= datetime('now','-2 days')) AS total_ver,
-                   (SELECT COUNT(*) FROM fila f WHERE f.busca_id=b.id) AS fila_pendente
+                   (SELECT COUNT(*) FROM fila f WHERE f.busca_id=b.id AND f.tentativas < 3) AS fila_pendente
             FROM buscas b
             ORDER BY b.id DESC
         """).fetchall()
@@ -794,7 +840,8 @@ def atualizar_descricao(anuncio_id: int, busca_id: int, descricao: str, cep: str
 # prioridade de quem já está na fila. Com INSERT OR IGNORE, o anúncio que um
 # reinício ou um 👍 tinha posto em -1 (silencioso) ficava -1: o alerta sumia
 _ENFILEIRA = """INSERT INTO fila (anuncio_id, busca_id, prioridade) VALUES (?, ?, ?)
-                ON CONFLICT(anuncio_id) DO UPDATE SET prioridade=MAX(prioridade, excluded.prioridade)"""
+                ON CONFLICT(anuncio_id) DO UPDATE SET prioridade=MAX(prioridade, excluded.prioridade),
+                                                      tentativas=0"""             # evento novo: quem tinha desistido tenta de novo
 
 
 def adicionar_fila(anuncio_id: int, busca_id: int, prioridade: int = 0):
@@ -880,13 +927,18 @@ def salvar_analise(anuncio_id: int, av: dict):
         conn.execute(_SQL_ANALISE, _params_analise(anuncio_id, av))
 
 
-def salvar_avaliacoes(lote: list[tuple[int, int, dict]]):
+def salvar_avaliacoes(lote: list[tuple[int, int, dict]]) -> set[int]:
     """[(fila_id, anuncio_id, avaliacao)] numa transação só (1 commit por
     anúncio tornava a reavaliação de ~9 mil anúncios lenta)."""
     with get_conn() as conn:
+        # busca apagada no meio da passada leva os anúncios junto: gravar a análise
+        # deles estourava a chave estrangeira e derrubava a passada (e os alertas dela)
+        vivos = {r[0] for r in conn.execute("SELECT id FROM anuncios")} if lote else set()
         for fila_id, anuncio_id, av in lote:
-            conn.execute(_SQL_ANALISE, _params_analise(anuncio_id, av))
+            if anuncio_id in vivos:
+                conn.execute(_SQL_ANALISE, _params_analise(anuncio_id, av))
             conn.execute("DELETE FROM fila WHERE id=?", (fila_id,))
+        return vivos
 
 
 def busca_recente(busca_id: int) -> bool:
@@ -916,7 +968,7 @@ def alertados_parecidos(busca_id: int, anuncio_id: int, preco: float) -> list[di
         return [dict(r) for r in conn.execute("""
             SELECT id, titulo, local, preco, url, atributos, substr(descricao, 1, 300) AS descricao,
                    primeira_vez >= datetime('now', '-1 day') AS recente FROM anuncios
-            WHERE busca_id=? AND id!=? AND notificado=1
+            WHERE busca_id=? AND id!=? AND notificado != 0
               AND preco BETWEEN ? AND ? AND primeira_vez >= datetime('now','-14 days')
         """, (busca_id, anuncio_id, preco * 0.9, preco * 1.03))]
 
@@ -980,9 +1032,11 @@ def salvar_coords(chave: str, lat, lon):
         conn.execute("INSERT OR REPLACE INTO locais (chave, lat, lon) VALUES (?, ?, ?)", (chave, lat, lon))
 
 
-def marcar_notificado(anuncio_id: int):
+def marcar_notificado(anuncio_id: int, enviado: bool = True):
+    """1 = alerta enviado; 2 = calado de propósito (republicação do que já foi enviado):
+    não alerta mais, mas não conta como alerta nas métricas."""
     with get_conn() as conn:
-        conn.execute("UPDATE anuncios SET notificado=1 WHERE id=?", (anuncio_id,))
+        conn.execute("UPDATE anuncios SET notificado=? WHERE id=?", (1 if enviado else 2, anuncio_id))
 
 
 # ordenações do painel; as de imóvel usam a ficha (NULL sempre por último)
@@ -998,12 +1052,21 @@ _ORDENS = {
 
 
 def listar_resultados(busca_id: int, recomendacao: str = None,
-                      limite: int = 50, offset: int = 0, ordem: str = "nota") -> list[dict]:
+                      limite: int = 50, offset: int = 0, ordem: str = "nota",
+                      so_ativos: bool = False, q: str = "") -> list[dict]:
     with get_conn() as conn:
         filtro = "AND an.recomendacao=?" if recomendacao else ""
         params = [busca_id]
         if recomendacao:
             params.append(recomendacao)
+        if so_ativos:
+            filtro += " AND a.ultima_vez >= datetime('now','-2 days')"
+        if q:
+            # ponytail: LIKE do SQLite só ignora maiúsculas em ASCII ("sao" não acha "são");
+            # FTS5 se a busca por texto virar uso pesado
+            filtro += " AND (a.titulo LIKE ? ESCAPE '\\' OR a.local LIKE ? ESCAPE '\\')"
+            padrao = "%" + re.sub(r"([\\%_])", r"\\\1", q) + "%"
+            params += [padrao, padrao]
         params += [limite, offset]
 
         rows = conn.execute(f"""
@@ -1012,7 +1075,8 @@ def listar_resultados(busca_id: int, recomendacao: str = None,
                    an.avaliacao_preco, an.recomendacao, an.motivo, an.gerado_em, an.alerta,
                    (a.ultima_vez >= datetime('now','-2 days')) AS ativo,
                    (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback,
-                   im.custo_total, im.area, im.quartos, im.vagas, im.custo_m2, im.distancia_km, im.subtipo
+                   im.custo_total, im.condominio, im.iptu, im.area, im.quartos, im.vagas,
+                   im.custo_m2, im.distancia_km, im.bairro, im.subtipo
             FROM anuncios a
             LEFT JOIN analises an ON an.anuncio_id = a.id
             LEFT JOIN imoveis im ON im.anuncio_id = a.id
@@ -1059,14 +1123,32 @@ def stats_busca(busca_id: int) -> dict:
             FROM analises an
             JOIN anuncios a ON a.id = an.anuncio_id
             WHERE a.busca_id=? AND an.score IS NOT NULL
+              -- só o que a tela lista como "vale a pena": os descartados (nota 1)
+              -- eram centenas e achatavam o gráfico
+              AND an.decisao='APROVADO' AND an.recomendacao != 'IGNORAR'
+              AND a.ultima_vez >= datetime('now','-2 days')
             GROUP BY an.score
             ORDER BY an.score
         """, (busca_id,)).fetchall()
+
+        # o que a tela mostra por padrão: só o que está NO AR (as contagens acima
+        # incluem quem já saiu do ar e não batiam com a lista)
+        no_ar = conn.execute("""
+            SELECT COUNT(*) AS total,
+                   COALESCE(SUM(an.recomendacao='COMPRAR'), 0) AS comprar,
+                   COALESCE(SUM(an.recomendacao='VER'), 0) AS ver,
+                   COALESCE(SUM(an.recomendacao='IGNORAR'), 0) AS ignorar
+            FROM anuncios a LEFT JOIN analises an ON an.anuncio_id = a.id
+            WHERE a.busca_id=? AND a.ultima_vez >= datetime('now','-2 days')
+        """, (busca_id,)).fetchone()
+        fora_do_ar = conn.execute("SELECT COUNT(*) FROM anuncios WHERE busca_id=? "
+                                  "AND ultima_vez < datetime('now','-2 days')", (busca_id,)).fetchone()[0]
 
     return {
         **_row_to_dict(stats),
         "historico_precos": [_row_to_dict(r) for r in historico],
         "distribuicao_scores": [_row_to_dict(r) for r in scores],
+        "no_ar": dict(no_ar), "fora_do_ar": fora_do_ar,
         "metricas": metricas_da_busca(busca_id),          # série diária da modalidade
         "encerrados": resumo_encerrados(busca_id),
     }
@@ -1088,7 +1170,7 @@ def top_analises(busca_id: int = None, n: int = 5) -> list[dict]:
                 JOIN anuncios a ON a.id = an.anuncio_id
                 JOIN buscas b ON b.id = a.busca_id
                 WHERE a.ultima_vez >= datetime('now', '-2 days')
-                  AND an.decisao = 'APROVADO' {filtro})
+                  AND an.decisao = 'APROVADO' AND an.recomendacao != 'IGNORAR' {filtro})
             WHERE pos <= ?
             ORDER BY CASE tipo WHEN 'produto' THEN 0 WHEN 'carro' THEN 1 ELSE 2 END, pos
         """, params).fetchall()

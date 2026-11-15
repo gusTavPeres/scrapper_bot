@@ -1718,18 +1718,21 @@ def _mediana(vs):
 def _metricas_comuns(busca_id: int, rows: list[dict]) -> dict:
     return {"ativos": len(rows), "novos": sum(1 for r in rows if r["novo"]),
             "sumidos": db.sumidos_no_dia(busca_id),
-            "alertas": sum(1 for r in rows if r["novo"] and r["notificado"]),
+            "alertas": sum(1 for r in rows if r["novo"] and r["notificado"] == 1),   # 2 = calado
             "boas": sum(1 for r in rows if r["recomendacao"] == "COMPRAR")}
 
 
 def metricas_produto(busca: dict, rows: list[dict]) -> dict:
     precos, teto = [r["preco"] for r in rows if r["preco"]], busca.get("preco_max") or 0
     m = busca.get("mercado")
+    mediana = m.get("mediana") if isinstance(m, dict) else None
     return {**_metricas_comuns(busca["id"], rows),
-            "mediana_mercado": m.get("mediana") if isinstance(m, dict) else None,
+            "mediana_mercado": mediana,
             "mediana_filtro": _mediana(precos), "preco_min": min(precos, default=None),
             "abaixo_do_teto": sum(1 for p in precos if p <= teto) if teto else None,
-            "melhor_pct": min((r["pct"] for r in rows if r["pct"] is not None), default=None),
+            # sem mediana medida o percentual guardado é contra o TETO: não é pechincha de mercado
+            "melhor_pct": min((r["pct"] for r in rows if r["pct"] is not None), default=None)
+            if mediana else None,
             "com_envio": sum(1 for r in rows if r["envio"] and r["envio"] != "sem_envio"),
             "particulares": sum(1 for r in rows if r["vendedor"] == "particular"),
             "dias_no_ar": _mediana([r["idade"] for r in rows])}
@@ -1761,14 +1764,23 @@ def registrar_metricas():
     novos = db.registrar_encerrados()
     db.salvar_variantes([(v, e["id"]) for e in novos
                          if e["tipo"] != "imovel" and (v := variante(e["titulo"], e["atributos"]))])
-    buscas = db.listar_buscas()
+    # busca sem scan há 2 dias (pausada, com erro, OLX bloqueada) fica sem foto no dia:
+    # não dá p/ saber o que está no ar, e gravar "0 ativos" sujava a série
+    varridas, falhas = db.buscas_varridas(), []
+    buscas = [b for b in db.listar_buscas() if b["id"] in varridas]
     for b in buscas:
-        rows = db.ativos_para_metricas(b["id"])
-        if b["tipo"] == "imovel":
-            db.salvar_metricas("metricas_imovel", b["id"], metricas_imovel(b, rows))
-        else:
-            db.salvar_metricas("metricas_produto", b["id"], metricas_produto(b, rows))
-    logger.info(f"métricas do dia gravadas: {len(buscas)} buscas; {len(novos)} anúncios encerrados")
+        try:
+            rows = db.ativos_para_metricas(b["id"])
+            if b["tipo"] == "imovel":
+                db.salvar_metricas("metricas_imovel", b["id"], metricas_imovel(b, rows))
+            else:
+                db.salvar_metricas("metricas_produto", b["id"], metricas_produto(b, rows))
+        except Exception:                   # uma busca com dado estranho não tira a foto das outras
+            logger.exception(f"métricas da busca {b['id']} falharam")
+            falhas.append(b["id"])
+    logger.info(f"métricas do dia gravadas: {len(buscas) - len(falhas)} buscas; {len(novos)} anúncios encerrados")
+    if falhas:
+        raise RuntimeError(f"métricas falharam nas buscas {falhas}")      # o chamador tenta de novo
 
 
 ultimo_processamento: str | None = None
@@ -1806,7 +1818,8 @@ async def processar_fila(notifier=None):
                 except Exception:
                     logger.exception(f"falha avaliando anúncio {item['anuncio_id']}")
                     db.incrementar_tentativas(item["fila_id"])
-            db.salvar_avaliacoes([(it["fila_id"], it["anuncio_id"], av) for it, av in salvar])
+            vivos = db.salvar_avaliacoes([(it["fila_id"], it["anuncio_id"], av) for it, av in salvar])
+            salvar = [(it, av) for it, av in salvar if it["anuncio_id"] in vivos]   # busca apagada no meio
             db.salvar_fichas([(it["anuncio_id"], av["ficha"]) for it, av in salvar if av.get("ficha")],
                              [it["anuncio_id"] for it, av in salvar
                               if it.get("tipo") == "imovel" and not av.get("ficha")])
@@ -1849,7 +1862,7 @@ async def processar_fila(notifier=None):
                 av = {**av, "observacoes": ["Mesmo bairro e preço de um anúncio enviado há menos de "
                                             "24 h: pode ser o mesmo vendedor reanunciando"] + av["observacoes"]}
             if certa:                                # o usuário já recebeu este anúncio
-                db.marcar_notificado(item["anuncio_id"])
+                db.marcar_notificado(item["anuncio_id"], enviado=False)
                 logger.info(f"sem alerta: republicação do anúncio {orig} — "
                             f"{(item.get('titulo') or '')[:50]}")
             elif r["alertas"] >= MAX_ALERTAS:

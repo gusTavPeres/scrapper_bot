@@ -3752,6 +3752,7 @@ def test_p14_metricas_por_modalidade():
         db.atualizar_descricao(aid, ap, f"Apartamento {i} com armários, sala ampla e cozinha planejada. Prédio com elevador.")
         ids.append(aid)
     rodar(avaliador.processar_fila(None))
+    sql("UPDATE buscas SET ultimo_scan=datetime('now'), ultimo_scan_full=datetime('now')")   # varridas agora
     # ficha em colunas, só p/ imóvel aprovado
     f = dict(sql("SELECT * FROM imoveis WHERE anuncio_id=?", ids[0])[0])
     assert (f["custo_total"], f["condominio"], f["area"], f["quartos"], f["vagas"], f["bairro"], f["subtipo"]) == \
@@ -3837,6 +3838,7 @@ def test_p14_metricas_por_modalidade():
         aid, _, _ = db.upsert_anuncio(ap2, _ap(lid=700 + i, aluguel=1500 + 100 * i, cat=cat))
         db.atualizar_descricao(aid, ap2, f"Imóvel {i} com armários, sala ampla, cozinha planejada e garagem coberta.")
     rodar(avaliador.processar_fila(None))
+    sql("UPDATE buscas SET ultimo_scan=datetime('now') WHERE id=?", ap2)
     avaliador.registrar_metricas()
     d = c.get("/api/anuncios?tipo=imovel", auth=("u", "p")).json()
     assert [(x["nome"], x["n"]) for x in d["categorias"]] == [("Apartamentos (aluguel)", 1), ("Casas (aluguel)", 1)], d["categorias"]
@@ -3854,6 +3856,166 @@ def test_p14_metricas_por_modalidade():
     mp = c.get("/api/metricas?tipo=produto", auth=("u", "p")).json()
     assert mp[0]["atual"]["mediana_mercado"] == 6000 and mp[0]["antes"]["mediana_mercado"] == 5000, mp[0]
     assert c.get("/api/metricas?tipo=carro", auth=("u", "p")).json() == []
+
+
+def test_p15_auditoria_do_banco():
+    """Erros de lógica achados na auditoria do banco e da plataforma."""
+    import os
+    novo_banco()
+    bid = criar(nome="rtx", termo="rtx 3090", preco_max=5000)
+    an = lambda rec: {"decisao": "APROVADO", "resumo": "", "score": 8, "avaliacao_preco": "bom",
+                      "recomendacao": rec, "motivo": ""}
+    ids = []
+    for i, rec in enumerate(("COMPRAR", "VER", "IGNORAR")):
+        aid, _, _ = db.upsert_anuncio(bid, {"url": f"https://x/a-{9700000 + i}", "titulo": f"RTX 3090 n{i}", "preco": 4000 + i})
+        db.salvar_analise(aid, an(rec))
+        ids.append(aid)
+    # 1) busca sem scan há 2 dias (pausada, erro, OLX bloqueada): nada "sai do ar" e não há foto
+    velho = "datetime('now','-2 days','-2 hours')"
+    sql(f"UPDATE anuncios SET ultima_vez={velho}")
+    sql(f"UPDATE buscas SET ultimo_scan={velho}, ultimo_scan_full={velho}")
+    avaliador.registrar_metricas()
+    assert not sql("SELECT 1 FROM encerrados") and not sql("SELECT 1 FROM metricas_produto")
+    # ... e com scan completo depois da última vez vistos: saem, menos o descartado (IGNORAR)
+    sql("UPDATE buscas SET ultimo_scan=datetime('now'), ultimo_scan_full=datetime('now')")
+    avaliador.registrar_metricas()
+    assert sorted(r[0] for r in sql("SELECT anuncio_id FROM encerrados")) == ids[:2]
+    foto = dict(sql("SELECT * FROM metricas_produto")[0])
+    assert (foto["ativos"], foto["sumidos"]) == (0, 2), foto
+    assert sql("SELECT alertado FROM encerrados WHERE anuncio_id=?", ids[0])[0][0] == 0
+    # encerrado que depois vira descartado (👎, regra nova) deixa de contar
+    db.salvar_analise(ids[1], an("IGNORAR"))
+    avaliador.registrar_metricas()
+    assert [r[0] for r in sql("SELECT anuncio_id FROM encerrados")] == [ids[0]]
+    # /top não lista descartado
+    sql("UPDATE anuncios SET ultima_vez=datetime('now')")
+    assert [t["recomendacao"] for t in db.top_analises(bid)] == ["COMPRAR"]
+
+    # 3) sem mediana de mercado o percentual é contra o teto: não vira "maior pechincha";
+    # 8) republicação calada (notificado=2) não conta como alerta
+    linha = {"preco": 3600, "pct": -40, "novo": 1, "notificado": 2, "recomendacao": "COMPRAR",
+             "envio": "", "vendedor": "", "idade": 1}
+    m = avaliador.metricas_produto({"id": bid, "preco_max": 6000, "mercado": ""}, [linha])
+    assert (m["melhor_pct"], m["mediana_mercado"], m["alertas"]) == (None, None, 0), m
+    m = avaliador.metricas_produto({"id": bid, "preco_max": 6000, "mercado": {"mediana": 6000}}, [{**linha, "notificado": 1}])
+    assert (m["melhor_pct"], m["alertas"]) == (-40, 1), m
+    db.marcar_notificado(ids[0], enviado=False)
+    assert sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 2
+    assert db.alertados_parecidos.__name__ and sql("SELECT COUNT(*) FROM anuncios WHERE notificado != 0")[0][0] == 1
+    db.marcar_notificado(ids[0])
+    assert sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 1
+
+    # 4) item da fila que falhou 3x volta quando há evento novo e a cada início do bot
+    sql("DELETE FROM fila")
+    db.adicionar_fila(ids[0], bid, 1)
+    fid = sql("SELECT id FROM fila")[0][0]
+    desiste = lambda: [db.incrementar_tentativas(fid) for _ in range(3)]
+    desiste()
+    assert db.tamanho_fila() == 0 == db.listar_buscas()[0]["fila_pendente"] and not db.obter_fila_pendente()
+    db.adicionar_fila(ids[0], bid, 1)                                      # preço/descrição/título mudou
+    assert db.tamanho_fila() == 1 == db.listar_buscas()[0]["fila_pendente"]
+    desiste()
+    db.init_db()                                                           # reinício (código novo)
+    assert sql("SELECT tentativas FROM fila WHERE id=?", fid)[0][0] == 0
+    sql("DELETE FROM fila")
+
+    # 9) o mesmo anúncio em duas buscas da modalidade aparece uma vez em "Achados"
+    b2 = criar(nome="rtx b", termo="rtx 3090 ti", preco_max=5000)
+    aid2, _, _ = db.upsert_anuncio(b2, {"url": "https://x/a-9700000", "titulo": "RTX 3090 n0", "preco": 4000})
+    db.salvar_analise(aid2, an("COMPRAR"))
+    sql("UPDATE anuncios SET categoria='Placas'")
+    ativos = db.anuncios_ativos("produto")
+    assert len(ativos) == 1 and db.categorias_ativas("produto") == [{"nome": "Placas", "n": 1, "boas": 1}], ativos
+
+    # busca apagada no meio da passada: a análise do anúncio que sumiu é pulada, sem derrubar o lote
+    vivos = db.salvar_avaliacoes([(0, 999999, an("VER")), (0, ids[0], an("COMPRAR"))])
+    assert 999999 not in vivos and ids[0] in vivos
+
+    # 10) motor numérico vira texto (o filtro compara texto)
+    from models import BuscaCreate
+    assert BuscaCreate(nome="c", tipo="carro", termo="civic", filtros_extra={"motor": 1.8}).filtros_extra["motor"] == "1.8"
+
+    # salvar pelo formulário do painel (que sempre manda negocio/imovel, e números como texto) sem
+    # mudar nada não refaz a varredura
+    im = db.criar_busca(BuscaCreate(nome="ap", tipo="imovel", termo="", estado="go", preco_max=1500, filtros_extra={
+        "cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 5, "quartos_min": 1}).model_dump())
+    from models import BuscaUpdate
+    do_painel = BuscaUpdate(nome="ap renomeado", filtros_extra={"negocio": "aluguel", "imovel": "qualquer", "cidade": "Cidade Alfa",
+                                                             "centro": "-10.0, -50.0", "raio_km": "5", "quartos_min": "1"})
+    assert db.atualizar_busca(im, do_painel.model_dump(exclude_none=True)) == {"nome"}
+    db.deletar_busca(im)
+
+    # 7) imóvel não vira produto (nem o contrário): ficha e fotos ficariam órfãs; produto <-> carro pode
+    import main
+    from fastapi.testclient import TestClient
+    main.USUARIO, main.SENHA = "u", "p"
+    c = TestClient(main.app)
+    r = c.patch(f"/api/buscas/{bid}", auth=("u", "p"), json={"tipo": "imovel", "estado": "go"})
+    assert r.status_code == 422 and "crie outra busca" in r.json()["detail"], r.text
+    ap = db.criar_busca({"nome": "aluguel", "tipo": "imovel", "termo": "", "estado": "go", "preco_max": 3000,
+                         "filtros_extra": {"cidade": "Cidade Alfa"}})
+    assert c.patch(f"/api/buscas/{ap}", auth=("u", "p"), json={"tipo": "produto", "termo": "x"}).status_code == 422
+    assert c.patch(f"/api/buscas/{bid}", auth=("u", "p"), json={"tipo": "carro"}).status_code == 200
+    assert c.patch(f"/api/buscas/{bid}", auth=("u", "p"), json={"tipo": "produto"}).status_code == 200
+    # teto de imóvel muda a referência de preço (os anúncios dentro do teto); o de produto não
+    sql("UPDATE buscas SET mercado='{\"mediana\": 1, \"n\": 5}'")
+    db.atualizar_busca(ap, {"preco_max": 2500})
+    db.atualizar_busca(bid, {"preco_max": 5500})
+    assert sql("SELECT mercado FROM buscas WHERE id=?", ap)[0][0] == "" and sql("SELECT mercado FROM buscas WHERE id=?", bid)[0][0]
+
+    # painel: lista só do que está no ar, procura por texto e contagens que batem com a lista
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-3 days'), titulo='100% novo_lacrado' WHERE id=?", ids[2])
+    assert len(db.listar_resultados(bid)) == 3 and [x["id"] for x in db.listar_resultados(bid, so_ativos=True)] == ids[:2]
+    assert [x["id"] for x in db.listar_resultados(bid, q="n1")] == [ids[1]]
+    assert [x["id"] for x in db.listar_resultados(bid, q="100%")] == [ids[2]] and not db.listar_resultados(bid, q="1_0")
+    assert [x["id"] for x in db.listar_resultados(bid, q="novo_")] == [ids[2]] and not db.listar_resultados(bid, q="novoxl")
+    st = db.stats_busca(bid)
+    assert st["no_ar"] == {"total": 2, "comprar": 1, "ver": 0, "ignorar": 1} and st["fora_do_ar"] == 1, st
+    assert st["distribuicao_scores"] == [{"score": 8, "quantidade": 1}]           # só o que vale a pena e está no ar
+    vazia = db.stats_busca(b2 + 100)
+    assert vazia["no_ar"] == {"total": 0, "comprar": 0, "ver": 0, "ignorar": 0}
+    r = c.get(f"/api/buscas/{bid}/resultados?ativos=1&q=n0", auth=("u", "p")).json()
+    assert [x["id"] for x in r] == [ids[0]]
+
+    # 6) a faxina mantém o horário: atraso pequeno não empurra a do dia seguinte
+    bak = db.DB_PATH.with_suffix(".db.bak")
+    assert db.manutencao_diaria() and not db.manutencao_diaria()
+    t = time.time() - 86400 - 600
+    os.utime(bak, (t, t))
+    assert db.manutencao_diaria() and abs(bak.stat().st_mtime - (t + 86400)) < 2
+    t = time.time() - 86400 - 7 * 3600                                            # bot desligado por horas: recomeça de agora
+    os.utime(bak, (t, t))
+    assert db.manutencao_diaria() and abs(bak.stat().st_mtime - time.time()) < 60
+
+    # 5) foto do dia que falha é tentada de novo nas voltas seguintes (a faxina já marcou o dia)
+    os.utime(bak, (t, t))
+    chamadas = []
+    def foto_instavel():
+        chamadas.append(1)
+        if len(chamadas) == 1:
+            raise RuntimeError("falha de teste")
+    orig, avaliador.registrar_metricas = avaliador.registrar_metricas, foto_instavel
+    try:
+        for _ in range(3):
+            rodar(scheduler.ciclo())
+    finally:
+        avaliador.registrar_metricas = orig
+    assert chamadas == [1, 1], chamadas
+
+
+def test_p15_edicao_durante_a_varredura():
+    """Anúncio novo triado com a busca ANTIGA (editada no meio da rodada) é reavaliado."""
+    novo_banco()
+    bid = criar(nome="rtx", termo="rtx 3090")
+    async def raspa_e_edita(busca, fase):
+        db.atualizar_busca(bid, {"termo": "rtx 4090"})                    # o usuário trocou o termo agora
+        return [{"url": "https://x/a-9800001", "list_id": 9800001, "titulo": "RTX 4090 24GB", "preco": 4000,
+                 "local": "Campinas", "envio": "", "data_postagem": "", "imagem": "", "vendedor": "particular"}]
+    scheduler.raspar_busca, scheduler._preencher_descricoes = raspa_e_edita, _sem_espera
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    aid = sql("SELECT id FROM anuncios")[0][0]
+    assert sql("SELECT decisao FROM analises WHERE anuncio_id=?", aid)[0][0] != "APROVADO"   # triado pela regra velha
+    assert [f["anuncio_id"] for f in db.obter_fila_pendente()] == [aid]                         # mas volta p/ a fila
 
 
 if __name__ == "__main__":

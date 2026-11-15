@@ -904,10 +904,23 @@ async def ciclo(timeout_busca: float = 900):
     if time.monotonic() >= max(_canario_proximo, _olx_pausa_ate):
         await _canario()
     await avaliador.processar_fila(notifier)
+    global _metricas_tentativas
     if db.manutencao_diaria():
-        avaliador.registrar_metricas()
+        _metricas_tentativas = 3
+    if _metricas_tentativas:
+        # a faxina já marcou o dia como feito: se a foto falhasse aqui, só haveria
+        # outra chance 24 h depois (um dia sem foto). Tenta nas próximas voltas
+        try:
+            avaliador.registrar_metricas()
+            _metricas_tentativas = 0
+        except Exception:
+            _metricas_tentativas -= 1
+            logger.exception(f"foto diária das métricas falhou ({_metricas_tentativas} tentativa(s) restantes)")
     if buscas:
         _vigiar_ram()
+
+
+_metricas_tentativas = 0
 
 
 async def loop_scheduler():
@@ -982,6 +995,10 @@ async def processar_busca(busca: dict):
         # zerava o contador a cada rodada e o aviso de 1 h nunca saía
         await _olx_respondeu()
 
+        if _editada(busca, db._MUDA_AVALIACAO):
+            # os anúncios novos desta rodada foram triados com a busca ANTIGA; o
+            # descartado na triagem nem entra na fila e nunca seria reavaliado
+            db.reenfileirar_busca(bid)
         if _editada(busca, db._MUDA_SCAN | db._MUDA_MERCADO):
             # a edição já reagendou um scan completo: concluir aqui o desfaria (e
             # mediria o mercado do termo antigo)

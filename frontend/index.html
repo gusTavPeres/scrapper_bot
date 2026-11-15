@@ -5,222 +5,209 @@
 <link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Monitor OLX</title>
+<script>
+  // antes do CSS: sem isso a página pisca no tema errado ao abrir
+  try { const t = localStorage.getItem("tema"); if (t) document.documentElement.dataset.tema = t; } catch (_) {}
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Figtree:wght@400;500;600&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" defer></script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 
-<!-- HEADER -->
-<header class="header">
-  <div class="header-brand">
-    <div class="header-logo">◈</div>
-    <span class="header-title">Monitor OLX</span>
-  </div>
-  <nav class="header-nav">
-    <button class="nav-btn ativo" id="nav-buscas" onclick="abrirVisao('buscas')">Buscas</button>
-    <button class="nav-btn" id="nav-anuncios" onclick="abrirVisao('anuncios')">Anúncios</button>
-    <button class="nav-btn" id="nav-metricas" onclick="abrirVisao('metricas')">Métricas</button>
+<header class="topo">
+  <a class="marca" href="#achados">Monitor OLX</a>
+  <nav class="nav" aria-label="Telas">
+    <a href="#achados" id="nav-achados">Achados</a>
+    <a href="#buscas" id="nav-buscas">Buscas</a>
+    <a href="#metricas" id="nav-metricas">Métricas</a>
   </nav>
-  <div class="header-status">
-    <div class="status-pill fila-pill">
-      <span>fila:</span>
-      <span id="fila-count" class="mono">0</span>
-    </div>
-    <button class="btn-primary" id="btn-nova-busca">+ Nova busca</button>
+  <div class="topo-direita">
+    <span class="estado" id="estado" role="status">conectando…</span>
+    <button class="btn-icone" id="btn-tema" type="button" title="Alternar tema claro e escuro" aria-label="Alternar tema claro e escuro">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M9 2a7 7 0 0 1 0 14z" fill="currentColor"/></svg>
+    </button>
+    <button class="btn primario" id="btn-nova-busca" type="button">Nova busca</button>
   </div>
 </header>
 
-<!-- LAYOUT PRINCIPAL -->
-<div class="layout">
-
-  <!-- SIDEBAR -->
-  <aside class="sidebar">
-    <div class="sidebar-header">
-      <span class="sidebar-label">BUSCAS</span>
-    </div>
-    <div id="lista-buscas" class="lista-buscas">
-      <div class="empty-state">Nenhuma busca criada.</div>
-    </div>
+<div class="palco">
+  <aside class="lateral" id="lateral" aria-label="Suas buscas">
+    <input type="search" id="filtro-buscas" class="campo" placeholder="Filtrar buscas pelo nome" aria-label="Filtrar buscas pelo nome">
+    <div id="abas-lateral"></div>
+    <div id="lista-buscas" class="lista-buscas"></div>
   </aside>
-
-  <!-- ÁREA PRINCIPAL -->
-  <main class="main-area" id="main-area">
-    <div class="welcome-screen" id="welcome">
-      <div class="welcome-icon">◈</div>
-      <h2>Monitor de Anúncios</h2>
-      <p>Crie uma busca para começar a monitorar.</p>
-      <button class="btn-primary large" onclick="abrirModalNovaBusca()">+ Nova busca</button>
-    </div>
-  </main>
-
+  <main class="tela" id="tela"></main>
 </div>
 
-<!-- ═══ MODAL: NOVA / EDITAR BUSCA ═══════════════════════ -->
-<div class="modal-overlay hidden" id="modal-busca">
-  <div class="modal">
-    <div class="modal-header">
-      <h3 id="modal-busca-titulo">Nova Busca</h3>
-      <button class="btn-close" onclick="fecharModal('modal-busca')">✕</button>
-    </div>
-    <div class="modal-body">
+<!-- ═══ NOVA / EDITAR BUSCA ═══ -->
+<dialog id="dlg-busca" class="dialogo">
+  <form id="form-busca" novalidate>
+    <header class="dialogo-topo">
+      <h2 id="dlg-busca-titulo">Nova busca</h2>
+      <button class="btn-icone" type="button" data-fechar aria-label="Fechar">✕</button>
+    </header>
+    <div class="dialogo-corpo">
       <input type="hidden" id="busca-id-edit">
-      <div class="form-grid">
-        <div class="form-group full">
-          <label>Nome da busca</label>
-          <input type="text" id="f-nome" placeholder="Ex: RTX 3090 com defeito">
+
+      <fieldset class="grupo">
+        <legend>O que procurar</legend>
+        <div class="grade">
+          <label class="campo-rotulo largo">Nome da busca
+            <input type="text" id="f-nome" class="campo" placeholder="Ex: RTX 3090 com defeito" maxlength="120">
+          </label>
+          <label class="campo-rotulo">Tipo
+            <select id="f-tipo" class="campo">
+              <option value="produto">Produto</option>
+              <option value="carro">Carro</option>
+              <option value="imovel">Imóvel</option>
+            </select>
+          </label>
+          <label class="campo-rotulo">Termo de busca <span class="dica" id="dica-termo"></span>
+            <input type="text" id="f-termo" class="campo" placeholder="Ex: placa de video 3090">
+          </label>
+          <label class="campo-rotulo">Estado <span class="dica">(sigla, ou brasil)</span>
+            <input type="text" id="f-estado" class="campo" list="lista-ufs" placeholder="brasil" value="brasil" autocomplete="off">
+          </label>
+          <label class="campo-rotulo">Varrer a cada <span class="dica">(minutos)</span>
+            <input type="number" id="f-intervalo" class="campo" value="30" min="5" max="1440">
+          </label>
+          <label class="campo-rotulo">Preço mínimo (R$)
+            <input type="number" id="f-preco-min" class="campo" value="0" min="0">
+          </label>
+          <label class="campo-rotulo">Preço máximo (R$) <span class="dica" id="dica-teto">(0 = sem teto)</span>
+            <input type="number" id="f-preco-max" class="campo" value="0" min="0">
+          </label>
         </div>
-        <div class="form-group">
-          <label>Tipo</label>
-          <select id="f-tipo">
-            <option value="produto">Produto</option>
-            <option value="carro">Carro</option>
-            <option value="imovel">Imóvel</option>
-          </select>
+      </fieldset>
+
+      <fieldset class="grupo" id="grupo-imovel" hidden>
+        <legend>Imóvel</legend>
+        <div class="grade">
+          <label class="campo-rotulo">Negócio
+            <select id="f-im-negocio" class="campo"><option value="aluguel">Aluguel</option><option value="venda">Venda</option></select>
+          </label>
+          <label class="campo-rotulo">Tipo de imóvel
+            <select id="f-im-imovel" class="campo">
+              <option value="qualquer">Apartamento ou casa</option>
+              <option value="apartamento">Apartamento</option>
+              <option value="casa">Casa</option>
+              <option value="quarto">Quarto</option>
+            </select>
+          </label>
+          <label class="campo-rotulo">Cidade
+            <input type="text" id="f-im-cidade" class="campo" placeholder="Ex: Campinas">
+          </label>
+          <label class="campo-rotulo">Bairros <span class="dica">(separados por vírgula)</span>
+            <input type="text" id="f-im-bairros" class="campo" placeholder="Ex: Centro, Cambuí">
+          </label>
+          <label class="campo-rotulo">Quartos, no mínimo
+            <input type="number" id="f-im-quartos_min" class="campo" min="0" max="5">
+          </label>
+          <label class="campo-rotulo">Quartos, no máximo
+            <input type="number" id="f-im-quartos_max" class="campo" min="0" max="5">
+          </label>
+          <label class="campo-rotulo largo">Perto de <span class="dica">(latitude, longitude — ou cole o link do lugar no Google Maps)</span>
+            <input type="text" id="f-im-centro" class="campo" placeholder="Ex: -23.55, -46.63">
+          </label>
+          <label class="campo-rotulo">Raio (km)
+            <input type="number" id="f-im-raio_km" class="campo" min="0" max="200">
+          </label>
+          <label class="campo-rotulo">Vagas, no mínimo
+            <input type="number" id="f-im-vagas_min" class="campo" min="0" max="5">
+          </label>
+          <label class="campo-rotulo">Área útil mínima (m²)
+            <input type="number" id="f-im-area_min" class="campo" min="0">
+          </label>
         </div>
-        <div class="form-group">
-          <label>Termo de busca</label>
-          <input type="text" id="f-termo" placeholder="Ex: placa de video 3090">
-        </div>
-        <div class="form-group">
-          <label>Estado</label>
-          <input type="text" id="f-estado" placeholder="brasil" value="brasil">
-        </div>
-        <div class="form-group">
-          <label>Intervalo (minutos)</label>
-          <input type="number" id="f-intervalo" value="30" min="5" max="1440">
-        </div>
-        <div class="form-group">
-          <label>Preço mín (R$)</label>
-          <input type="number" id="f-preco-min" value="0" min="0">
-        </div>
-        <div class="form-group">
-          <label>Preço máx (R$)</label>
-          <input type="number" id="f-preco-max" value="0" min="0">
-        </div>
-        <div class="form-group full" id="grupo-imovel" hidden>
-          <label>Imóvel <span class="hint">(o preço máx vale para o total do mês: aluguel + condomínio + IPTU; estado é obrigatório)</span></label>
-          <div class="form-grid">
-            <div class="form-group">
-              <label>Negócio</label>
-              <select id="f-im-negocio"><option value="aluguel">Aluguel</option><option value="venda">Venda</option></select>
-            </div>
-            <div class="form-group">
-              <label>Tipo de imóvel</label>
-              <select id="f-im-imovel">
-                <option value="qualquer">Apartamento ou casa</option>
-                <option value="apartamento">Apartamento</option>
-                <option value="casa">Casa</option>
-                <option value="quarto">Quarto</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label>Cidade</label>
-              <input type="text" id="f-im-cidade" placeholder="Ex: Campinas">
-            </div>
-            <div class="form-group">
-              <label>Bairros <span class="hint">(por vírgula)</span></label>
-              <input type="text" id="f-im-bairros" placeholder="Ex: Centro, Cambuí">
-            </div>
-            <div class="form-group">
-              <label>Quartos (mín)</label>
-              <input type="number" id="f-im-quartos_min" min="0" max="5">
-            </div>
-            <div class="form-group">
-              <label>Quartos (máx)</label>
-              <input type="number" id="f-im-quartos_max" min="0" max="5">
-            </div>
-            <div class="form-group">
-              <label>Perto de <span class="hint">(latitude, longitude)</span></label>
-              <input type="text" id="f-im-centro" placeholder="Ex: -23.55, -46.63">
-            </div>
-            <div class="form-group">
-              <label>Raio (km) <span class="hint">(pelo centro do bairro)</span></label>
-              <input type="number" id="f-im-raio_km" min="0" max="200">
-            </div>
-            <div class="form-group">
-              <label>Vagas (mín)</label>
-              <input type="number" id="f-im-vagas_min" min="0" max="5">
-            </div>
-            <div class="form-group">
-              <label>Área útil mín (m²)</label>
-              <input type="number" id="f-im-area_min" min="0">
-            </div>
+      </fieldset>
+
+      <fieldset class="grupo">
+        <legend>Filtros</legend>
+        <div class="grade">
+          <label class="campo-rotulo" data-so="produto carro">Envio
+            <select id="f-envio" class="campo">
+              <option value="qualquer">Qualquer</option>
+              <option value="com_envio">Com envio</option>
+              <option value="sem_envio">Sem envio</option>
+              <option value="frete_gratis">Frete grátis</option>
+            </select>
+          </label>
+          <label class="campo-rotulo" data-so="produto carro">Condição procurada
+            <select id="f-condicao" class="campo">
+              <option value="funcionando">Funcionando (defeito tira pontos)</option>
+              <option value="defeito">Com defeito ou para peças</option>
+              <option value="qualquer">Qualquer (só informa)</option>
+            </select>
+          </label>
+          <label class="campo-rotulo">Vendedor
+            <select id="f-vendedor" class="campo">
+              <option value="qualquer">Qualquer</option>
+              <option value="particular">Só particular</option>
+              <option value="loja">Só loja</option>
+            </select>
+          </label>
+          <label class="campo-rotulo" data-so="produto carro">Garantia da OLX
+            <select id="f-garantia" class="campo">
+              <option value="">Sem filtro</option>
+              <option value="pay">Garantia da OLX</option>
+              <option value="pay_entrega">Garantia + entrega</option>
+            </select>
+          </label>
+          <label class="campo-rotulo largo">Dar preferência a anúncios com <span class="dica">(um por linha)</span>
+            <textarea id="f-inclusao" class="campo" rows="2" placeholder="com defeito&#10;para reparo"></textarea>
+          </label>
+          <label class="campo-rotulo largo">Descartar anúncios com <span class="dica">(um por linha)</span>
+            <textarea id="f-exclusao" class="campo" rows="2" placeholder="capa de&#10;suporte"></textarea>
+          </label>
+          <div class="campo-rotulo largo" id="grupo-categorias" hidden>Categorias da OLX <span class="dica">(nenhuma marcada = todas; o número é de anúncios no ar)</span>
+            <div id="f-categorias" class="lista-categorias"></div>
           </div>
+          <label class="campo-rotulo largo">Regras em texto livre <span class="dica">("sem X" descarta, "só com X" exige, "prefiro X" dá pontos)</span>
+            <textarea id="f-obs" class="campo" rows="2" placeholder="Ex: só com nota fiscal, nada de leilão, prefiro câmbio manual"></textarea>
+          </label>
         </div>
-        <div class="form-group">
-          <label>Filtro de envio</label>
-          <select id="f-envio">
-            <option value="qualquer">Qualquer</option>
-            <option value="com_envio">Com envio</option>
-            <option value="sem_envio">Sem envio</option>
-            <option value="frete_gratis">Frete grátis</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Condição procurada</label>
-          <select id="f-condicao">
-            <option value="funcionando">Funcionando (defeito penaliza)</option>
-            <option value="defeito">Com defeito / para peças</option>
-            <option value="qualquer">Qualquer (só informa)</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Vendedor</label>
-          <select id="f-vendedor">
-            <option value="qualquer">Qualquer</option>
-            <option value="particular">Só particular</option>
-            <option value="loja">Só loja</option>
-          </select>
-        </div>
-        <div class="form-group">
-          <label>Garantia OLX</label>
-          <select id="f-garantia">
-            <option value="">Sem filtro</option>
-            <option value="pay">Garantia da OLX</option>
-            <option value="pay_entrega">Garantia + Entrega</option>
-          </select>
-        </div>
-        <div class="form-group full">
-          <label>Incluir se possível <span class="hint">(um por linha)</span></label>
-          <textarea id="f-inclusao" rows="3" placeholder="com defeito&#10;para reparo&#10;não funciona"></textarea>
-        </div>
-        <div class="form-group full">
-          <label>Excluir se presente <span class="hint">(um por linha)</span></label>
-          <textarea id="f-exclusao" rows="3" placeholder="novo&#10;lacrado&#10;capa de"></textarea>
-        </div>
-        <div class="form-group full" id="grupo-categorias" hidden>
-          <label>Categorias da OLX <span class="hint">(nenhuma marcada = todas; os números são anúncios ativos)</span></label>
-          <div id="f-categorias" class="lista-categorias"></div>
-        </div>
-        <div class="form-group full">
-          <label>Regras em texto livre <span class="hint">("sem X"/"nada de X" exclui · "só com X" exige · "prefiro X" pontua)</span></label>
-          <textarea id="f-obs" rows="2" placeholder="Ex: só com nota fiscal, nada de leilão nem batido, prefiro câmbio manual"></textarea>
-        </div>
-      </div>
+      </fieldset>
     </div>
-    <div class="modal-footer">
-      <button class="btn-ghost" onclick="fecharModal('modal-busca')">Cancelar</button>
-      <button class="btn-primary" onclick="salvarBusca()">Salvar</button>
-    </div>
+    <footer class="dialogo-rodape">
+      <button class="btn" type="button" data-fechar>Cancelar</button>
+      <button class="btn primario" type="submit" id="btn-salvar-busca">Criar busca</button>
+    </footer>
+  </form>
+</dialog>
+
+<!-- ═══ DETALHE DO ANÚNCIO ═══ -->
+<dialog id="dlg-detalhe" class="dialogo largo">
+  <header class="dialogo-topo">
+    <h2 id="detalhe-titulo">Anúncio</h2>
+    <button class="btn-icone" type="button" data-fechar aria-label="Fechar">✕</button>
+  </header>
+  <div class="dialogo-corpo" id="detalhe-body"></div>
+</dialog>
+
+<!-- ═══ CONFIRMAÇÃO ═══ -->
+<dialog id="dlg-confirma" class="dialogo estreito">
+  <div class="dialogo-corpo">
+    <p id="confirma-texto"></p>
   </div>
-</div>
+  <footer class="dialogo-rodape">
+    <button class="btn" type="button" id="confirma-nao">Cancelar</button>
+    <button class="btn perigo" type="button" id="confirma-sim">Apagar</button>
+  </footer>
+</dialog>
 
-<!-- ═══ MODAL: DETALHE DO ANÚNCIO ════════════════════════ -->
-<div class="modal-overlay hidden" id="modal-detalhe">
-  <div class="modal modal-lg">
-    <div class="modal-header">
-      <h3 id="detalhe-titulo">Detalhes</h3>
-      <button class="btn-close" onclick="fecharModal('modal-detalhe')">✕</button>
-    </div>
-    <div class="modal-body" id="detalhe-body"></div>
-  </div>
-</div>
+<datalist id="lista-ufs">
+  <option value="brasil"><option value="ac"><option value="al"><option value="ap"><option value="am"><option value="ba">
+  <option value="ce"><option value="df"><option value="es"><option value="go"><option value="ma"><option value="mt">
+  <option value="ms"><option value="mg"><option value="pa"><option value="pb"><option value="pr"><option value="pe">
+  <option value="pi"><option value="rj"><option value="rn"><option value="rs"><option value="ro"><option value="rr">
+  <option value="sc"><option value="sp"><option value="se"><option value="to">
+</datalist>
 
-<!-- TOAST -->
-<div id="toast" class="toast hidden"></div>
+<button type="button" id="novidades" class="novidades" hidden>Há avaliações novas. Atualizar a tela</button>
+<div id="toast" class="toast" role="status" hidden></div>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js" defer></script>
 </body>
 </html>

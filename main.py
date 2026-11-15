@@ -221,6 +221,9 @@ async def atualizar_busca(bid: int, dados: BuscaUpdate, _=Depends(verificar_auth
     atual = _busca_ou_404(bid)
     campos = dados.model_dump(exclude_none=True)
     final = {**atual, **campos}            # coerência vale p/ o resultado da edição
+    if final["tipo"] != atual["tipo"] and "imovel" in (final["tipo"], atual["tipo"]):
+        # a ficha e as fotos diárias de imóvel ficam em tabelas próprias: a troca deixava órfãos
+        raise HTTPException(422, "busca de imóvel não vira produto ou carro (nem o contrário): crie outra busca")
     if (erro := incoerencia(final)):
         raise HTTPException(422, erro)
     mudou = db.atualizar_busca(bid, campos)
@@ -266,8 +269,9 @@ async def scan_agora(bid: int, _=Depends(verificar_auth)):
 @app.get("/api/buscas/{bid}/resultados")
 async def resultados(bid: int, recomendacao: Optional[str] = None,
                      limite: int = 50, offset: int = 0, ordem: str = "nota",
-                     _=Depends(verificar_auth)):
-    return db.listar_resultados(bid, recomendacao, min(max(limite, 1), 1000), max(offset, 0), ordem)
+                     ativos: bool = False, q: str = "", _=Depends(verificar_auth)):
+    return db.listar_resultados(bid, recomendacao, min(max(limite, 1), 1000), max(offset, 0), ordem,
+                                ativos, q.strip()[:80])
 
 
 @app.get("/api/buscas/{bid}/categorias")
@@ -299,7 +303,7 @@ def _tipo(tipo: str) -> str:
 
 @app.get("/api/anuncios")
 async def anuncios(tipo: str = "produto", categoria: Optional[str] = None, ordem: str = "nota",
-                   limite: int = 300, _=Depends(verificar_auth)):
+                   limite: int = 1000, _=Depends(verificar_auth)):
     """Anúncios ativos que valem a pena, de todas as buscas da modalidade."""
     return {"categorias": db.categorias_ativas(_tipo(tipo)),
             "anuncios": db.anuncios_ativos(tipo, categoria or None, ordem, min(max(limite, 1), 1000))}

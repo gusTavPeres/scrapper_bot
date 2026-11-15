@@ -144,6 +144,10 @@ class _Validacoes(BaseModel):
                           ("imovel", ("apartamento", "casa", "quarto", "qualquer"))):
             if k in v and v[k] not in opcoes:
                 raise ValueError(f"{k} deve ser um de: {', '.join(opcoes)}")
+            # o padrão não se grava: o formulário do painel sempre manda "aluguel"/"qualquer",
+            # e só renomear a busca "mudava" os filtros e refazia a varredura inteira
+            if v.get(k) == ("aluguel" if k == "negocio" else "qualquer"):
+                del v[k]
         if "cidade" in v:
             if not isinstance(v["cidade"], str):
                 raise ValueError("cidade inválida (use o nome, ex.: Campinas)")
@@ -195,8 +199,10 @@ class _Validacoes(BaseModel):
             raise ValueError("ano_min maior que ano_max")
         if "km_max" in v and not 0 <= v["km_max"] <= 10_000_000:
             raise ValueError("km_max fora de 0-10.000.000")
-        if "motor" in v and not re.fullmatch(r"\d\.\d", str(v["motor"])):
-            raise ValueError("motor deve ser como 1.8")
+        if "motor" in v:
+            v["motor"] = str(v["motor"])      # 1.8 numérico passava e o filtro (texto) rejeitava todo carro
+            if not re.fullmatch(r"\d\.\d", v["motor"]):
+                raise ValueError("motor deve ser como 1.8")
         return v
 
 

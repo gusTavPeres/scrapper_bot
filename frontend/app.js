@@ -1,9 +1,18 @@
-/* app.js — Monitor OLX */
+/* app.js — Monitor OLX
+   Três telas, cada uma com endereço próprio (o "voltar" do navegador funciona):
+     #achados     anúncios no ar que valem a pena, de todas as buscas da modalidade
+     #buscas/ID   uma busca: números, gráficos e os anúncios dela
+     #metricas    a foto diária de cada busca, em tabela ordenável                    */
+"use strict";
 
-let buscaAtiva = null;
+const $ = id => document.getElementById(id);
+const POR_PAGINA = 60;      // cartões por vez: 300 de uma vez pesavam no celular
+
 let buscas     = [];
-let resultados = [];          // última lista carregada (o detalhe sai daqui)
-let ws         = null;
+let resultados = [];        // anúncios carregados na tela (o detalhe e o 👍/👎 saem daqui)
+let visao      = "achados";
+let buscaAtiva = null;
+let vez        = 0;         // resposta atrasada de uma tela que já foi trocada é descartada
 let charts     = {};
 
 // ── SEGURANÇA / FORMATO ───────────────────────────────────
@@ -23,10 +32,35 @@ function brl(v) {
   return v ? "R$ " + Math.round(v).toLocaleString("pt-BR") : "—";
 }
 
+const num = v => v == null ? "—" : Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 1 });
+const km  = v => v == null ? "—" : Number(v).toFixed(1).replace(".", ",") + " km";
+const semAcento = s => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
+
 // o SQLite grava UTC sem fuso ("2026-10-16 04:17:23"); sem o Z o navegador
 // lia como hora local e mostrava 3h errado
-function dataLocal(s) {
-  return s ? new Date(s.replace(" ", "T") + "Z").toLocaleString("pt-BR") : "—";
+function dataDe(s) {
+  if (!s) return null;
+  const d = new Date(/[zZ]$|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(" ", "T") + "Z");
+  return isNaN(d) ? null : d;
+}
+const dataLocal = s => dataDe(s)?.toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" }) ?? "—";
+
+function haQuanto(s) {
+  const d = dataDe(s);
+  if (!d) return "";
+  const min = Math.max(0, Math.round((Date.now() - d) / 60000));
+  if (min < 1)  return "agora há pouco";
+  if (min < 60) return `há ${min} min`;
+  if (min < 48 * 60) return `há ${Math.round(min / 60)} h`;
+  return `há ${Math.round(min / 1440)} dias`;
+}
+
+// preferências deste navegador; navegação privada pode recusar o armazenamento
+function lembrado(chave, padrao = "") {
+  try { return localStorage.getItem(chave) ?? padrao; } catch (_) { return padrao; }
+}
+function lembrar(chave, valor) {
+  try { localStorage.setItem(chave, valor); } catch (_) {}
 }
 
 // ── API ───────────────────────────────────────────────────
@@ -37,9 +71,14 @@ async function api(method, path, body) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const r = await fetch("/api" + path, opts);
+  let r;
+  try {
+    r = await fetch("/api" + path, opts);
+  } catch (_) {
+    throw new Error("sem resposta do bot (ele está ligado?)");
+  }
   if (!r.ok) {
-    let msg = r.statusText;
+    let msg = r.statusText || `erro ${r.status}`;
     try {
       const j = await r.json();
       msg = Array.isArray(j.detail) ? j.detail.map(d => d.msg).join("; ") : (j.detail || msg);
@@ -49,128 +88,289 @@ async function api(method, path, body) {
   return r.status === 204 ? null : r.json();
 }
 
+// ── ESTADO DO BOT (canto superior) ────────────────────────
+
+let fila = 0, conectado = false, detalheEstado = "";
+
+function pintarEstado() {
+  const el = $("estado");
+  el.textContent = !conectado ? "Sem conexão com o bot"
+    : fila > 0 ? `Avaliando ${fila.toLocaleString("pt-BR")} anúncio${fila === 1 ? "" : "s"}` : "Em dia";
+  el.className = "estado " + (!conectado ? "ruim" : fila > 0 ? "ocupado" : "bom");
+  el.title = detalheEstado;
+}
+
+async function carregarStatus() {
+  try {
+    const s = await api("GET", "/status");
+    fila = Number(s.fila_pendente) || 0;
+    detalheEstado = [s.ultimo_processamento && "Última avaliação: " + dataLocal(s.ultimo_processamento),
+                     s.classificador].filter(Boolean).join("\n");
+  } catch (_) {}
+  pintarEstado();
+}
+
 // ── WEBSOCKET ─────────────────────────────────────────────
+// Evento do bot NUNCA redesenha a tela sozinho (a rolagem voltava ao topo no meio
+// da leitura): atualiza a lista lateral e oferece o botão "Atualizar".
 
 function conectarWS() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onmessage = (e) => handleWS(JSON.parse(e.data));
-  ws.onclose = () => setTimeout(conectarWS, 3000);
+  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws.onopen    = () => { conectado = true; pintarEstado(); };
+  ws.onmessage = e => handleWS(JSON.parse(e.data));
+  ws.onclose   = () => { conectado = false; pintarEstado(); setTimeout(conectarWS, 3000); };
 }
 
 function handleWS(msg) {
   switch (msg.tipo) {
     case "fila":
-      document.getElementById("fila-count").textContent = msg.tamanho ?? 0;
+      fila = Number(msg.tamanho) || 0;
+      pintarEstado();
       break;
     case "busca_status":
     case "busca_criada":
     case "busca_deletada":
+      carregarBuscas();
+      break;
     case "busca_concluida":
-      // só a lista lateral; a tela da busca aberta só se o evento for DELA
-      // (antes: 7 buscas x 2 eventos a cada 30 min redesenhavam a tela e a
-      // rolagem voltava ao topo no meio da leitura)
-      carregarBuscas(msg.busca_id == buscaAtiva);
-      break;
+      carregarBuscas();
+      // falls through
     case "avaliado":
-      if (buscaAtiva && msg.busca_id == buscaAtiva) debounceResultados();
-      break;
-    case "scraping":
-      if (buscaAtiva && msg.busca_id == buscaAtiva) piscarFila();
+      if (visao !== "buscas" || msg.busca_id == buscaAtiva) avisarNovidades();
       break;
   }
 }
 
-let _debounceTimer = null;
-function debounceResultados() {
-  clearTimeout(_debounceTimer);
-  // só na visão de buscas: nas telas Anúncios/Métricas o evento não pode trocar a tela
-  _debounceTimer = setTimeout(() => { if (visao === "buscas") carregarResultados(buscaAtiva); }, 2000);
+let _novidadesTimer = null;
+function avisarNovidades() {
+  clearTimeout(_novidadesTimer);            // o bot avalia em rajada: um aviso só, no fim
+  _novidadesTimer = setTimeout(() => { $("novidades").hidden = false; }, 2000);
 }
 
-// ── STATUS ────────────────────────────────────────────────
+function atualizarTela() {
+  $("novidades").hidden = true;
+  mostrar();
+}
 
-async function carregarStatus() {
+// ── NAVEGAÇÃO ─────────────────────────────────────────────
+
+const VISOES = ["achados", "buscas", "metricas"];
+// produto, carro e imóvel não se misturam: uma aba por modalidade (lembrada no navegador)
+const MODALIDADES = [["produto", "Produtos"], ["carro", "Carros"], ["imovel", "Imóveis"]];
+let modalidade = lembrado("modalidade", "produto");
+
+function modalidadesComBusca() {
+  const com = MODALIDADES.filter(([t]) => buscas.some(b => b.tipo === t));
+  if (com.length && !com.some(([t]) => t === modalidade)) modalidade = com[0][0];
+  return com;
+}
+
+function navegar() {
+  const [v, id] = location.hash.replace(/^#/, "").split("/");
+  visao = VISOES.includes(v) ? v : "achados";
+  buscaAtiva = visao === "buscas" ? (Number(id) || null) : null;
+  const aberta = buscas.find(b => b.id == buscaAtiva);
+  if (aberta) modalidade = aberta.tipo;             // a lista lateral acompanha a busca aberta
+  for (const n of VISOES) {
+    if (n === visao) $("nav-" + n).setAttribute("aria-current", "page");
+    else $("nav-" + n).removeAttribute("aria-current");
+  }
+  document.body.dataset.visao = visao;
+  document.body.classList.toggle("com-busca", !!buscaAtiva);
+  $("novidades").hidden = true;
+  clearTimeout(_novidadesTimer);
+  renderLateral();
+  window.scrollTo(0, 0);
+  mostrar();
+}
+
+function trocarModalidade(tipo) {
+  modalidade = tipo;
+  lembrar("modalidade", tipo);
+  categoriaAtiva = "";
+  renderLateral();
+  if (visao === "buscas") location.hash = "#buscas";   // a busca aberta era da outra modalidade
+  else mostrar();
+}
+
+function abasModalidade() {
+  const com = modalidadesComBusca();
+  return com.length < 2 ? "" : `<div class="abas" role="group" aria-label="Modalidade">${com.map(([t, nome]) => `
+    <button type="button" class="aba" aria-pressed="${t === modalidade}" onclick="trocarModalidade('${t}')">${nome}</button>`).join("")}</div>`;
+}
+
+// carrega e pinta a tela atual; falha de rede vira aviso com "Tentar de novo"
+async function mostrar() {
+  const minha = ++vez, tela = $("tela");
+  tela.classList.add("carregando");
   try {
-    const s = await api("GET", "/status");
-    document.getElementById("fila-count").textContent = s.fila_pendente;
-  } catch (_) {}
+    if (erroBuscas) await carregarBuscas();
+    if (erroBuscas) throw new Error(erroBuscas);
+    if (!buscas.length) pintarBoasVindas();
+    else if (visao === "achados") await carregarAchados(minha);
+    else if (visao === "metricas") await carregarMetricas(minha);
+    else if (buscaAtiva) await carregarBusca(minha);
+    else pintarEscolhaUmaBusca();
+  } catch (e) {
+    if (minha !== vez) return;
+    tela.innerHTML = `<div class="vazio"><h2>Não deu para carregar</h2><p>${esc(e.message)}</p>
+      <button type="button" class="btn primario" onclick="mostrar()">Tentar de novo</button></div>`;
+  }
+  if (minha === vez) tela.classList.remove("carregando");
 }
 
-// ── BUSCAS ────────────────────────────────────────────────
+function pintarBoasVindas() {
+  $("tela").innerHTML = `<div class="vazio"><h2>Nenhuma busca ainda</h2>
+    <p>Diga o que você procura e por quanto. O bot varre a OLX, avalia cada anúncio e avisa no Telegram quando aparece coisa boa.</p>
+    <button type="button" class="btn primario" onclick="abrirNovaBusca()">Criar a primeira busca</button></div>`;
+}
 
-async function carregarBuscas(recarregarAberta = true) {
+function pintarEscolhaUmaBusca() {
+  $("tela").innerHTML = `<div class="vazio so-desktop"><h2>Escolha uma busca na lista</h2>
+    <p>Cada busca mostra os anúncios dela, os números do dia e os gráficos.</p></div>`;
+}
+
+// ── LISTA LATERAL DE BUSCAS ───────────────────────────────
+
+let erroBuscas = "";
+
+async function carregarBuscas() {
   try {
     buscas = await api("GET", "/buscas");
-    renderSidebar();
-    if (buscaAtiva && !buscas.some(b => b.id == buscaAtiva)) {   // apagada (ex.: pelo Telegram)
-      buscaAtiva = null;
-      voltarLista();
-      if (visao === "buscas") document.getElementById("main-area").innerHTML =
-        '<div class="welcome-screen"><div class="welcome-icon">◈</div><h2>Busca removida.</h2></div>';
-    } else if (buscaAtiva && recarregarAberta) {
-      debounceResultados();
-    }
+    erroBuscas = "";
   } catch (e) {
-    console.error(e);
-  }
-}
-
-function rotuloStatus(b) {
-  if (b.status === "pausada") return ["badge-pausada", "PAUSADA"];
-  if (b.status === "erro")    return ["badge-erro", "ERRO"];
-  return b.fase === "scan" ? ["badge-scan", "SCAN"] : ["badge-monitor", "MONITOR"];
-}
-
-// produto, carro e imóvel não se misturam: uma aba por modalidade (lembrada no navegador)
-const MODALIDADES = [["produto", "🛒 Produtos"], ["carro", "🚗 Carros"], ["imovel", "🏠 Imóveis"]];
-let modalidade = localStorage.getItem("modalidade") || "";
-
-function escolherModalidade(tipo) {
-  modalidade = tipo;
-  localStorage.setItem("modalidade", tipo);
-  renderSidebar();
-}
-
-function renderSidebar() {
-  const container = document.getElementById("lista-buscas");
-  if (!buscas.length) {
-    container.innerHTML = '<div class="empty-state">Nenhuma busca criada.</div>';
+    erroBuscas = e.message;
     return;
   }
-  const comBusca = MODALIDADES.filter(([t]) => buscas.some(b => b.tipo === t));
-  if (!comBusca.some(([t]) => t === modalidade)) modalidade = comBusca[0]?.[0] || "produto";
-  const abas = comBusca.length < 2 ? "" : `<div class="abas-modalidade">${comBusca.map(([t, nome]) => `
-      <button class="aba-modalidade ${t === modalidade ? 'ativa' : ''}" onclick="escolherModalidade('${t}')">
-        ${nome} <span class="hint">${buscas.filter(b => b.tipo === t).length}</span></button>`).join("")}</div>`;
-  container.innerHTML = abas + buscas.filter(b => b.tipo === modalidade).map(b => {
-    const [cls, label] = rotuloStatus(b);
+  if (buscaAtiva && !buscas.some(b => b.id == buscaAtiva)) {     // apagada (ex.: pelo Telegram)
+    toast("Essa busca foi apagada.", "err");
+    location.hash = "#buscas";
+    return;
+  }
+  renderLateral();
+}
+
+function estadoDaBusca(b) {       // [classe, rótulo]; busca normal não precisa de etiqueta
+  if (b.status === "pausada") return ["pausada", "Pausada"];
+  if (b.status === "erro")    return ["erro", "Com erro"];
+  if (b.fase === "scan")      return ["scan", "Primeira varredura"];
+  return null;
+}
+
+function renderLateral() {
+  const com = modalidadesComBusca();
+  $("abas-lateral").innerHTML = com.length < 2 ? "" : `<div class="abas" role="group" aria-label="Modalidade">${com.map(([t, nome]) => `
+    <button type="button" class="aba" aria-pressed="${t === modalidade}" onclick="trocarModalidade('${t}')">${nome}
+      <span class="conta">${buscas.filter(b => b.tipo === t).length}</span></button>`).join("")}</div>`;
+  const filtro = semAcento($("filtro-buscas").value.trim());
+  const lista = buscas.filter(b => b.tipo === modalidade && (!filtro || semAcento(b.nome).includes(filtro)));
+  $("lista-buscas").innerHTML = lista.map(b => {
+    const est = estadoDaBusca(b);
+    const boas = Number(b.total_comprar) || 0, ver = Number(b.total_ver) || 0;
     return `
-    <div class="busca-item ${b.id == buscaAtiva ? 'ativo' : ''}" onclick="selecionarBusca(${Number(b.id)})">
-      <div class="busca-item-nome">${esc(b.nome)}</div>
-      <div class="busca-item-meta">
-        <span class="badge ${cls}">${label}</span>
-      </div>
-      <div class="busca-item-contadores" style="margin-top:6px">
-        <span class="cnt-comprar">▲${Number(b.total_comprar) || 0}</span>
-        <span class="cnt-ver">~${Number(b.total_ver) || 0}</span>
-        <span style="color:var(--text3)">${Number(b.total_anuncios) || 0} total</span>
-      </div>
-    </div>`;
-  }).join("");
+    <a class="busca-item" href="#buscas/${Number(b.id)}" ${b.id == buscaAtiva ? 'aria-current="page"' : ""}>
+      <span class="busca-item-nome">${esc(b.nome)}</span>
+      <span class="busca-item-meta">
+        ${est ? `<span class="etiqueta ${est[0]}">${est[1]}</span>` : ""}
+        ${boas ? `<span class="bom">${boas} boa${boas === 1 ? "" : "s"}</span>` : ""}
+        ${ver ? `<span>${ver} para olhar</span>` : ""}
+        ${!boas && !ver && !est ? "<span>nada no ar que valha a pena</span>" : ""}
+      </span>
+    </a>`;
+  }).join("") || `<p class="vazio-pequeno">${buscas.length ? "Nenhuma busca com esse nome." : "Nenhuma busca criada."}</p>`;
 }
 
-async function selecionarBusca(id) {
-  buscaAtiva = id;
-  renderSidebar();
-  document.getElementById("welcome")?.remove();
-  document.body.classList.add("com-busca");
-  await carregarResultados(id);
+// ── CARTÃO DE ANÚNCIO ─────────────────────────────────────
+
+// [classe, rótulo] do veredito, em português de gente
+function veredito(a) {
+  const rec = (a.recomendacao || "").toUpperCase();
+  if (a.alerta === "negociar") return ["negociar", "Vale negociar"];
+  if (a.alerta === "suspeita") return ["suspeita", a.custo_total ? "Barato demais, desconfie" : "Pechincha suspeita"];
+  if (a.alerta === "novo")     return ["ver", "Novo no seu filtro"];
+  if (rec === "COMPRAR")       return ["comprar", "Boa opção"];
+  if (rec === "VER")           return ["ver", "Vale olhar"];
+  if (rec === "IGNORAR" || a.decisao === "REPROVADO") return ["ignorar", "Descartado"];
+  return ["pendente", "Aguardando avaliação"];
 }
 
-// ── RESULTADOS ────────────────────────────────────────────
+function textoPct(a) {
+  const pct = a.preco_vs_mercado_pct;
+  if (pct == null) return "";
+  const cls = pct <= -20 ? "bom" : pct > 15 ? "caro" : "";
+  const txt = pct < 0 ? `${-Number(pct)}% abaixo` : pct > 0 ? `${Number(pct)}% acima` : "na média";
+  const ref = a.custo_total ? "em relação a imóveis parecidos da busca" : "em relação à mediana do mercado";
+  return `<span class="pct ${cls}" title="${ref}">${txt}</span>`;
+}
 
-let filtroAtivo = null;
+const ENVIO = { com_envio: "com envio", sem_envio: "sem envio", frete_gratis: "frete grátis", entrega_facil: "entrega fácil" };
+const envioDe = a => a.envio ? (ENVIO[a.envio] || String(a.envio).replace(/_/g, " ")) : "";
+const ehAluguel = a => /aluguel/i.test(a.categoria || "");
+const precoDe = a => a.custo_total ? brl(a.custo_total) + (ehAluguel(a) ? "/mês" : "") : brl(a.preco);
+
+function fatosDoImovel(a) {
+  return [
+    a.quartos != null && `${Number(a.quartos)} quarto${a.quartos == 1 ? "" : "s"}`,
+    a.area && Math.round(a.area) + " m²",
+    a.vagas > 0 && `${Number(a.vagas)} vaga${a.vagas == 1 ? "" : "s"}`,
+    a.custo_m2 && brl(a.custo_m2) + "/m²",
+    a.distancia_km != null && "a " + km(a.distancia_km),
+  ].filter(Boolean);
+}
+
+function botoesFeedback(a) {
+  const fb = a.feedback, id = Number(a.id);
+  return `
+    <button type="button" class="btn-icone joinha ${fb === 1 ? "marcado" : ""}" aria-pressed="${fb === 1}"
+            title="Bom achado (ensina o bot)" aria-label="Bom achado"
+            onclick="darFeedback(${id}, ${fb === 1 ? "null" : "true"})">👍</button>
+    <button type="button" class="btn-icone joinha ${fb === 0 ? "marcado" : ""}" aria-pressed="${fb === 0}"
+            title="Não quero (ensina o bot)" aria-label="Não quero"
+            onclick="darFeedback(${id}, ${fb === 0 ? "null" : "false"})">👎</button>`;
+}
+
+function renderCard(a) {
+  const [cls, rotulo] = veredito(a);
+  const score = Number(a.score) || null;
+  const scoreClass = !score ? "na" : score >= 8 ? "alto" : score >= 5 ? "medio" : "baixo";
+  const novo = a.ativo !== 0 && dataDe(a.primeira_vez) > Date.now() - 864e5;
+  const fatos = a.custo_total ? fatosDoImovel(a)
+    : [envioDe(a), a.vendedor && (a.vendedor === "loja" ? "loja" : "particular")].filter(Boolean);
+  const thumb = a.imagem
+    ? `<img class="cartao-foto" src="${urlSegura(a.imagem)}" loading="lazy" alt=""
+         referrerpolicy="no-referrer" onerror="this.remove()">`
+    : "";
+
+  return `
+  <article class="cartao v-${cls} ${a.ativo === 0 ? "fora-do-ar" : ""}" data-id="${Number(a.id)}" onclick="verDetalhe(${Number(a.id)})">
+    <div class="cartao-topo">
+      ${thumb}
+      <div class="cartao-texto">
+        <button type="button" class="cartao-titulo">${esc(a.titulo || "Sem título")}</button>
+        <div class="cartao-preco">${precoDe(a)} ${textoPct(a)}</div>
+        ${fatos.length ? `<div class="cartao-fatos">${fatos.map(f => `<span>${esc(f)}</span>`).join("")}</div>` : ""}
+        <div class="cartao-local">${esc(a.local)}${a.busca_nome ? `<span class="cartao-busca">${esc(a.busca_nome)}</span>` : ""}</div>
+      </div>
+      <div class="selo ${scoreClass}" title="Nota de 1 a 10">${score ?? "?"}</div>
+    </div>
+    <p class="cartao-veredito">
+      <strong>${rotulo}</strong>${novo ? '<span class="etiqueta novo">novo</span>' : ""}${
+        a.ativo === 0 ? '<span class="etiqueta fora">fora do ar há 2+ dias</span>' : ""}
+      ${a.motivo ? `<span>${esc(a.motivo)}</span>` : ""}
+    </p>
+    <div class="cartao-rodape" onclick="event.stopPropagation()">
+      <a class="btn pequeno" href="${urlSegura(a.url)}" target="_blank" rel="noopener noreferrer">Abrir na OLX</a>
+      <span class="feedback">${botoesFeedback(a)}</span>
+    </div>
+  </article>`;
+}
+
+function pintarCartoes(lista, vazio) {
+  $("grade").innerHTML = lista.length ? lista.map(renderCard).join("") : `<div class="vazio">${vazio}</div>`;
+}
+
+// ── TELA: ACHADOS ─────────────────────────────────────────
 
 // ordenações: as de imóvel usam a ficha guardada (distância, custo total, R$/m², área)
 const ORDENS = {
@@ -178,465 +378,566 @@ const ORDENS = {
            ["m2", "Menor R$/m²"], ["area", "Maior área"], ["recente", "Mais novos"]],
   outros: [["nota", "Melhor nota"], ["preco", "Menor preço"], ["recente", "Mais novos"]],
 };
-let ordemAtiva = "nota";
+const ordensDe = tipo => ORDENS[tipo === "imovel" ? "imovel" : "outros"];
+const opcoesDeOrdem = (ordens, atual) =>
+  ordens.map(([o, nome]) => `<option value="${o}" ${o === atual ? "selected" : ""}>${nome}</option>`).join("");
 
-function mudarOrdem(bid, ordem) {
-  ordemAtiva = ordem;
-  carregarResultados(bid);
-}
+let achados = { categorias: [], anuncios: [] };
+let categoriaAtiva = "", ordemGeral = "nota", soBoas = lembrado("soBoas") === "1", textoAchados = "";
+let mostrados = POR_PAGINA;
 
-// cartões de resumo: cada modalidade mostra as SUAS métricas (última foto diária)
-function cartoesDeMetricas(busca, stats) {
-  const m = (stats.metricas || []).at(-1) || {};
-  const enc = stats.encerrados || {};
-  const cartao = (rotulo, valor, cls = "") =>
-    `<div class="stat-card"><div class="stat-label">${rotulo}</div>
-       <div class="stat-value ${cls}" style="font-size:18px">${valor}</div></div>`;
-  const dias = v => v != null ? Number(v).toFixed(0) + " d" : "—";
-  if (busca.tipo === "imovel") {
-    return cartao("NO FILTRO", Number(stats.total) || 0, "accent")
-      + cartao("BOAS OPÇÕES", Number(stats.qtd_comprar) || 0, "green")
-      + cartao("CUSTO MEDIANO", brl(m.custo_mediano))
-      + cartao("R$/m²", m.m2_mediano ? brl(m.m2_mediano) : "—")
-      + cartao("DISTÂNCIA MEDIANA", m.distancia_mediana != null ? Number(m.distancia_mediana).toFixed(1).replace(".", ",") + " km" : "—")
-      + cartao("SAEM DO AR EM", dias(enc.dias_medio));
-  }
-  return cartao("DO PRODUTO", Number(stats.total) || 0, "accent")
-    + cartao("COMPRAR", Number(stats.qtd_comprar) || 0, "green")
-    + cartao("VER", Number(stats.qtd_ver) || 0, "yellow")
-    + cartao("MERCADO", brl(m.mediana_mercado || stats.preco_medio))
-    + cartao("MAIS BARATO", brl(m.preco_min))
-    + cartao("SAEM DO AR EM", dias(enc.dias_medio));
-}
-
-async function carregarResultados(bid, rec = filtroAtivo) {
-  filtroAtivo = rec;
-  const busca = buscas.find(b => b.id == bid);
-  if (!busca) return;
-  const ordens = ORDENS[busca.tipo === "imovel" ? "imovel" : "outros"];
-  if (!ordens.some(([o]) => o === ordemAtiva)) ordemAtiva = "nota";
-
-  const [lista, stats] = await Promise.all([
-    api("GET", `/buscas/${bid}/resultados?limite=300&ordem=${ordemAtiva}${rec ? '&recomendacao=' + rec : ''}`),
-    api("GET", `/buscas/${bid}/stats`),
-  ]);
-  resultados = lista;
-
-  const main = document.getElementById("main-area");
-  main.innerHTML = `
-    <div class="busca-detalhe">
-      <div class="detalhe-header">
-        <div>
-          <button class="btn-ghost voltar" onclick="voltarLista()">← buscas</button>
-          <div class="detalhe-nome">${esc(busca.nome)}</div>
-          <div class="detalhe-termo mono">${esc(busca.termo || "(todos)")} · ${esc(busca.estado)}</div>
-        </div>
-        <div class="detalhe-acoes">
-          <button class="btn-icon" title="Scan imediato" onclick="scanAgora(${Number(bid)})">↺</button>
-          ${busca.status === 'pausada'
-            ? `<button class="btn-ghost" onclick="retomar(${Number(bid)})">▶ Retomar</button>`
-            : `<button class="btn-ghost" onclick="pausar(${Number(bid)})">⏸ Pausar</button>`}
-          <button class="btn-ghost" onclick="editarBusca(${Number(bid)})">✎ Editar</button>
-          <button class="btn-danger" onclick="deletarBusca(${Number(bid)})">✕</button>
-        </div>
-      </div>
-
-      <div class="stats-row">${cartoesDeMetricas(busca, stats)}</div>
-
-      <div class="charts-row">
-        <div class="chart-card">
-          <div class="chart-title">${busca.tipo === "imovel" ? "CUSTO MENSAL MEDIANO (POR DIA)" : "MEDIANA DO MERCADO (POR DIA)"}</div>
-          <canvas id="chart-precos" height="140"></canvas>
-        </div>
-        <div class="chart-card">
-          <div class="chart-title">DISTRIBUIÇÃO DE SCORES</div>
-          <canvas id="chart-scores" height="140"></canvas>
-        </div>
-      </div>
-
-      <div class="filtros-row">
-        ${['', 'COMPRAR', 'VER', 'IGNORAR'].map(r => `
-          <button class="filtro-btn ${filtroAtivo == (r || null) ? 'ativo' : ''}"
-                  onclick="carregarResultados(${Number(bid)}, ${r ? "'" + r + "'" : null})">
-            ${r || 'Todos'}
-          </button>`).join('')}
-        <select class="filtro-btn" style="margin-left:auto;width:auto" onchange="mudarOrdem(${Number(bid)}, this.value)">
-          ${ordens.map(([o, nome]) => `<option value="${o}" ${o === ordemAtiva ? "selected" : ""}>${nome}</option>`).join("")}
-        </select>
-        <span style="color:var(--text3);font-size:12px">${lista.length} anúncios</span>
-      </div>
-
-      <div class="resultados-grid" id="resultados-grid">
-        ${lista.length
-          ? lista.map(renderCard).join("")
-          : '<div class="empty-state" style="grid-column:1/-1">Nenhum resultado encontrado.</div>'}
-      </div>
-    </div>`;
-
-  // a série diária da modalidade; busca recém-criada (sem foto ainda) usa o histórico de preços
-  const campo = busca.tipo === "imovel" ? "custo_mediano" : "mediana_mercado";
-  const serie = (stats.metricas || []).filter(m => m[campo]).map(m => ({ dia: m.dia, preco_medio: m[campo] }));
-  renderChartPrecos(serie.length >= 2 ? serie.reverse() : (stats.historico_precos || []));
-  renderChartScores(stats.distribuicao_scores || []);
-}
-
-// ── VISÕES: Buscas · Anúncios (todas as buscas da modalidade) · Métricas ──
-
-let visao = "buscas", categoriaAtiva = "", ordemGeral = "nota";
-
-function botoesDeModalidade(funcao) {
-  return `<div class="filtros-row">${MODALIDADES.filter(([t]) => buscas.some(b => b.tipo === t)).map(([t, nome]) => `
-    <button class="filtro-btn ${t === modalidade ? 'ativo' : ''}" onclick="${funcao}('${t}')">${nome}</button>`).join("")}</div>`;
-}
-
-function abrirVisao(v) {
-  visao = v;
-  for (const n of ["buscas", "anuncios", "metricas"])
-    document.getElementById("nav-" + n).classList.toggle("ativo", n === v);
-  document.body.classList.toggle("sem-lista", v !== "buscas");
-  if (v === "anuncios") return carregarAnuncios();
-  if (v === "metricas") return carregarMetricas();
-  if (buscaAtiva) return selecionarBusca(buscaAtiva);
-  document.getElementById("main-area").innerHTML =
-    '<div class="welcome-screen"><div class="welcome-icon">◈</div><h2>Escolha uma busca na lista.</h2></div>';
-}
-
-function trocarModalidadeDaVisao(tipo) {
-  modalidade = tipo;
-  localStorage.setItem("modalidade", tipo);
-  categoriaAtiva = "";
-  renderSidebar();
-  abrirVisao(visao);
-}
-
-async function carregarAnuncios(categoria = categoriaAtiva, ordem = ordemGeral) {
-  categoriaAtiva = categoria; ordemGeral = ordem;
-  const ordens = ORDENS[modalidade === "imovel" ? "imovel" : "outros"];
-  if (!ordens.some(([o]) => o === ordemGeral)) ordemGeral = "nota";
-  const d = await api("GET", `/anuncios?tipo=${modalidade}&ordem=${ordemGeral}`
-                             + (categoriaAtiva ? "&categoria=" + encodeURIComponent(categoriaAtiva) : ""));
-  resultados = d.anuncios;                                   // o detalhe do cartão lê daqui
+async function carregarAchados(minha) {
+  modalidadesComBusca();
+  if (!ordensDe(modalidade).some(([o]) => o === ordemGeral)) ordemGeral = "nota";
+  const d = await api("GET", `/anuncios?tipo=${modalidade}&ordem=${ordemGeral}&limite=1000`);
+  if (minha !== vez) return;
+  achados = d;
+  if (!d.categorias.some(c => c.nome === categoriaAtiva)) categoriaAtiva = "";
+  mostrados = POR_PAGINA;
   const total = d.categorias.reduce((s, c) => s + c.n, 0);
-  document.getElementById("main-area").innerHTML = `
-    <div class="busca-detalhe">
-      <div class="detalhe-nome">Anúncios ativos</div>
-      <div class="detalhe-termo mono">os que valem a pena, de todas as buscas da modalidade, com a avaliação</div>
-      ${botoesDeModalidade("trocarModalidadeDaVisao")}
-      <div class="filtros-row" id="chips-categoria">
-        <button class="filtro-btn ${categoriaAtiva ? '' : 'ativo'}" data-cat="">Todas <span class="hint">${total}</span></button>
-        ${d.categorias.map(c => `<button class="filtro-btn ${c.nome === categoriaAtiva ? 'ativo' : ''}" data-cat="${esc(c.nome)}">
-            ${esc(c.nome)} <span class="hint">${Number(c.n)}${c.boas ? " · ▲" + Number(c.boas) : ""}</span></button>`).join("")}
-        <select class="filtro-btn" style="margin-left:auto;width:auto" onchange="carregarAnuncios(categoriaAtiva, this.value)">
-          ${ordens.map(([o, nome]) => `<option value="${o}" ${o === ordemGeral ? "selected" : ""}>${nome}</option>`).join("")}
-        </select>
-        <span style="color:var(--text3);font-size:12px">${d.anuncios.length} anúncios</span>
-      </div>
-      <div class="resultados-grid">
-        ${d.anuncios.length ? d.anuncios.map(renderCard).join("")
-          : '<div class="empty-state" style="grid-column:1/-1">Nenhum anúncio ativo nesta modalidade.</div>'}
-      </div>
-    </div>`;
-  document.querySelectorAll("#chips-categoria button[data-cat]").forEach(b =>
-    b.addEventListener("click", () => carregarAnuncios(b.dataset.cat)));
-}
-
-// colunas da tabela de métricas: [título, função(busca) -> texto]. Cada modalidade tem as suas
-const num = v => v == null ? "—" : Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 1 });
-function variacao(b, campo) {
-  const a = b.atual?.[campo], x = b.antes?.[campo];
-  if (!a || !x) return "";
-  const pct = Math.round(100 * (a - x) / x);
-  return ` <span class="${pct < 0 ? 'pct-bom' : pct > 0 ? 'pct-caro' : ''}">${pct > 0 ? "+" : ""}${pct}%</span>`;
-}
-const COLUNAS_COMUNS = [
-  ["Ativos", b => num(b.atual.ativos)], ["Novos", b => num(b.atual.novos)],
-  ["Boas", b => num(b.atual.boas)], ["Alertas", b => num(b.atual.alertas)],
-];
-const COLUNAS = {
-  imovel: [...COLUNAS_COMUNS,
-    ["Custo mediano", b => brl(b.atual.custo_mediano) + variacao(b, "custo_mediano")],
-    ["Faixa (25–75%)", b => b.atual.custo_q1 ? brl(b.atual.custo_q1) + " – " + brl(b.atual.custo_q3) : "—"],
-    ["R$/m²", b => (b.atual.m2_mediano ? brl(b.atual.m2_mediano) : "—") + variacao(b, "m2_mediano")],
-    ["Área", b => b.atual.area_mediana ? num(b.atual.area_mediana) + " m²" : "—"],
-    ["Distância", b => b.atual.distancia_mediana != null ? num(b.atual.distancia_mediana) + " km" : "—"],
-    ["No teto", b => num(b.atual.dentro_do_teto)],
-    ["Dias no ar", b => num(b.atual.dias_no_ar)],
-    ["Duram (dias)", b => num(b.encerrados?.dias_medio)],
-  ],
-  outros: [...COLUNAS_COMUNS,
-    ["Mercado", b => brl(b.atual.mediana_mercado) + variacao(b, "mediana_mercado")],
-    ["Seu teto", b => brl(b.preco_max)],
-    ["Mais barato", b => brl(b.atual.preco_min)],
-    ["No teto", b => num(b.atual.abaixo_do_teto)],
-    ["Maior pechincha", b => b.atual.melhor_pct != null ? b.atual.melhor_pct + "%" : "—"],
-    ["Com envio", b => num(b.atual.com_envio)],
-    ["Dias no ar", b => num(b.atual.dias_no_ar)],
-    ["Duram (dias)", b => num(b.encerrados?.dias_medio)],
-    ["Baixaram o preço", b => num(b.encerrados?.baixaram)],
-  ],
-};
-
-async function carregarMetricas() {
-  const dados = await api("GET", `/metricas?tipo=${modalidade}`);
-  const com = dados.filter(b => b.atual);
-  const colunas = COLUNAS[modalidade === "imovel" ? "imovel" : "outros"];
-  const soma = campo => com.reduce((s, b) => s + (Number(b.atual[campo]) || 0), 0);
-  const cartao = (rotulo, valor, cls = "") =>
-    `<div class="stat-card"><div class="stat-label">${rotulo}</div><div class="stat-value ${cls}">${valor}</div></div>`;
-  const bairros = modalidade !== "imovel" ? "" : com.filter(b => b.atual.bairros && Object.keys(b.atual.bairros).length).map(b => `
-      <div class="chart-card" style="margin-top:16px">
-        <div class="chart-title">BAIRROS — ${esc(b.nome)}</div>
-        <table class="tabela-metricas"><thead><tr><th>Bairro</th><th>Anúncios</th><th>Custo mediano</th></tr></thead>
-        <tbody>${Object.entries(b.atual.bairros).map(([nome, x]) =>
-          `<tr><td>${esc(nome)}</td><td>${Number(x.n)}</td><td>${brl(x.custo)}</td></tr>`).join("")}</tbody></table>
-      </div>`).join("");
-  document.getElementById("main-area").innerHTML = `
-    <div class="busca-detalhe">
-      <div class="detalhe-nome">Métricas</div>
-      <div class="detalhe-termo mono">a foto diária de cada busca${com[0] ? " · " + esc(com[0].atual.dia) : ""} · a variação compara com 7 dias antes</div>
-      ${botoesDeModalidade("trocarModalidadeDaVisao")}
-      <div class="stats-row">
-        ${cartao("BUSCAS", dados.length, "accent")}${cartao("ANÚNCIOS ATIVOS", soma("ativos"))}
-        ${cartao("NOVOS HOJE", soma("novos"))}${cartao("BOAS OPÇÕES", soma("boas"), "green")}
-        ${cartao("ALERTAS HOJE", soma("alertas"), "yellow")}
-        ${cartao("SAÍRAM EM 30 DIAS", dados.reduce((s, b) => s + (b.encerrados?.n || 0), 0))}
-      </div>
-      <div class="chart-card" style="margin-top:16px;overflow-x:auto">
-        ${com.length ? `<table class="tabela-metricas">
-          <thead><tr><th>Busca</th>${colunas.map(([t]) => `<th>${t}</th>`).join("")}</tr></thead>
-          <tbody>${com.map(b => `<tr onclick="abrirBuscaDaTabela(${Number(b.id)})">
-            <td>${esc(b.nome)}</td>${colunas.map(([, f]) => `<td>${f(b)}</td>`).join("")}</tr>`).join("")}</tbody>
-        </table>` : '<div class="empty-state">Ainda sem métricas: a 1ª foto sai na faxina diária.</div>'}
-      </div>
-      ${bairros}
-    </div>`;
-}
-
-function abrirBuscaDaTabela(bid) {
-  buscaAtiva = bid;
-  abrirVisao("buscas");
-}
-
-function voltarLista() {
-  document.body.classList.remove("com-busca");
-}
-
-function renderCard(a) {
-  const rec   = (a.recomendacao || "").toUpperCase();
-  const score = Number(a.score) || null;
-  const pct   = a.preco_vs_mercado_pct;
-
-  const recClass   = { COMPRAR: "comprar", VER: "ver", IGNORAR: "ignorar" }[rec] || "sem-analise";
-  const scoreClass = !score ? "na" : score >= 7 ? "alto" : score >= 5 ? "medio" : "baixo";
-
-  let pctHtml = "";
-  if (pct != null) {
-    const cls = pct <= -20 ? "pct-bom" : pct > 15 ? "pct-caro" : "";
-    pctHtml = `<span class="anuncio-preco-pct ${cls}">${pct >= 0 ? '+' : ''}${Number(pct)}%</span>`;
-  }
-  const thumb = a.imagem
-    ? `<img class="anuncio-thumb" src="${urlSegura(a.imagem)}" loading="lazy" alt=""
-         referrerpolicy="no-referrer" onerror="this.remove()">`
-    : "";
-  const vend = a.vendedor ? ` · ${a.vendedor === 'loja' ? '🏬 loja' : '👤 particular'}` : "";
-  const expirado = a.ativo === 0;
-
-  return `
-  <div class="anuncio-card ${recClass} ${expirado ? 'expirado' : ''}" onclick="verDetalhe(${Number(a.id)})">
-    ${expirado ? '<div class="aviso-expirado">⚰️ não visto há 2+ dias — provavelmente expirado</div>' : ''}
-    <div style="display:flex;gap:10px;align-items:flex-start">
-      ${thumb}
-      <div style="flex:1;min-width:0">
-        <div class="anuncio-top">
-          <div class="anuncio-titulo">${esc(a.titulo || 'Sem título')}</div>
-          <div class="score-badge ${scoreClass}">${a.feedback === 1 ? '👍' : a.feedback === 0 ? '👎' : (score ?? '?')}</div>
-        </div>
-        ${a.busca_nome ? `<div class="anuncio-busca">${esc(a.busca_nome)}</div>` : ""}
-        <div class="anuncio-preco">${a.custo_total ? brl(a.custo_total) + (/aluguel/.test(a.categoria || "") ? "/mês" : "") : brl(a.preco)}${pctHtml}</div>
-        ${a.custo_total ? `<div class="anuncio-meta">${[
-            a.quartos != null && a.quartos + " qto(s)", a.area && Math.round(a.area) + " m²",
-            a.vagas != null && a.vagas + " vaga(s)", a.custo_m2 && brl(a.custo_m2) + "/m²",
-            a.distancia_km != null && "a " + Number(a.distancia_km).toFixed(1).replace(".", ",") + " km",
-          ].filter(Boolean).map(esc).join(" · ")}</div>` : ""}
-        <div class="anuncio-meta">${esc(a.local)}${a.categoria && /aluguel|venda/.test(a.categoria) ? "" : " · " + esc(a.envio)}${vend}</div>
-        <a class="anuncio-link" href="${urlSegura(a.url)}" target="_blank" rel="noopener noreferrer"
-           onclick="event.stopPropagation()">Abrir anúncio na OLX ↗</a>
+  $("tela").innerHTML = `
+    <div class="cabeca">
+      <div>
+        <h1>Achados</h1>
+        <p class="sub">Anúncios no ar que passaram na avaliação, juntando todas as suas buscas.</p>
       </div>
     </div>
-    ${a.motivo ? `<div class="anuncio-resumo">${esc(a.motivo)}</div>` : ''}
-    ${a.alerta === 'negociar' ? '<div class="anuncio-rec rec-negociar">VALE NEGOCIAR</div>'
-      : a.alerta === 'suspeita' ? '<div class="anuncio-rec rec-negociar">PECHINCHA SUSPEITA</div>'
-      : a.alerta === 'novo' ? '<div class="anuncio-rec rec-negociar">NOVO NO FILTRO</div>'
-      : rec ? `<div class="anuncio-rec rec-${rec.toLowerCase()}">${a.custo_total && rec === "COMPRAR" ? "BOA OPÇÃO" : rec}</div>` : ''}
-  </div>`;
+    ${abasModalidade()}
+    <div class="barra">
+      <input type="search" id="texto-achados" class="campo" placeholder="Procurar por título, bairro ou nome da busca"
+             aria-label="Procurar nos achados" value="${esc(textoAchados)}">
+      <div class="segmentos" role="group" aria-label="Quais anúncios mostrar">
+        <button type="button" id="seg-todos" onclick="filtrarBoas(false)">Todos</button>
+        <button type="button" id="seg-boas" onclick="filtrarBoas(true)">Só boas opções</button>
+      </div>
+      <label class="ordem">Ordenar por
+        <select class="campo" id="ordem-achados" onchange="ordenarAchados(this.value)">${opcoesDeOrdem(ordensDe(modalidade), ordemGeral)}</select>
+      </label>
+    </div>
+    ${d.categorias.length > 1 ? `<div class="chips" id="chips-categoria" role="group" aria-label="Categoria da OLX">
+      <button type="button" class="chip" data-cat="">Todas <span class="conta">${total}</span></button>
+      ${d.categorias.map(c => `<button type="button" class="chip" data-cat="${esc(c.nome)}">${esc(c.nome)}
+        <span class="conta">${Number(c.n)}</span></button>`).join("")}</div>` : ""}
+    <p class="contagem" id="contagem"></p>
+    <div class="grade-cartoes" id="grade"></div>
+    <div class="mais" id="mais"></div>`;
+  $("texto-achados").addEventListener("input", e => { textoAchados = e.target.value; mostrados = POR_PAGINA; pintarAchados(); });
+  $("chips-categoria")?.addEventListener("click", e => {
+    const b = e.target.closest("button[data-cat]");
+    if (b) { categoriaAtiva = b.dataset.cat; mostrados = POR_PAGINA; pintarAchados(); }
+  });
+  pintarAchados();
 }
 
-// ── DETALHE ANÚNCIO ───────────────────────────────────────
+// filtros de texto, categoria e "só boas" rodam no navegador: a lista inteira já veio
+function pintarAchados() {
+  const t = semAcento(textoAchados.trim());
+  const lista = achados.anuncios.filter(a =>
+    (!categoriaAtiva || a.categoria === categoriaAtiva)
+    && (!soBoas || a.recomendacao === "COMPRAR")
+    && (!t || semAcento([a.titulo, a.local, a.busca_nome, a.motivo].join(" ")).includes(t)));
+  resultados = achados.anuncios;
+  const filtrando = categoriaAtiva || soBoas || t;
+  pintarCartoes(lista.slice(0, mostrados), filtrando
+    ? `<h2>Nada com esses filtros</h2><button type="button" class="btn" onclick="limparFiltrosAchados()">Limpar filtros</button>`
+    : `<h2>Nada no ar que valha a pena</h2><p>Quando o bot aprovar um anúncio desta modalidade, ele aparece aqui.</p>`);
+  $("contagem").textContent = `${lista.length} anúncio${lista.length === 1 ? "" : "s"}`
+    + (filtrando ? ` de ${achados.anuncios.length}` : "");
+  $("mais").innerHTML = lista.length > mostrados
+    ? `<button type="button" class="btn" onclick="mostrarMaisAchados()">Mostrar mais ${Math.min(POR_PAGINA, lista.length - mostrados)} (faltam ${lista.length - mostrados})</button>` : "";
+  $("seg-todos").setAttribute("aria-pressed", !soBoas);
+  $("seg-boas").setAttribute("aria-pressed", soBoas);
+  document.querySelectorAll("#chips-categoria .chip").forEach(b =>
+    b.setAttribute("aria-pressed", b.dataset.cat === categoriaAtiva));
+}
 
-function verDetalhe(anuncioId) {
-  // sai da lista já carregada (antes rebaixava 500 resultados a cada clique
-  // e não achava anúncio fora deles)
-  const item = resultados.find(r => r.id == anuncioId);
-  if (!item) return;
+function filtrarBoas(so) {
+  soBoas = so;
+  lembrar("soBoas", so ? "1" : "0");
+  mostrados = POR_PAGINA;
+  pintarAchados();
+}
 
-  document.getElementById("detalhe-titulo").textContent = item.titulo?.slice(0, 60) || "Anúncio";
-  const pct = item.preco_vs_mercado_pct;
-  const pctHtml = pct != null
-    ? `<span class="${pct <= -20 ? 'pct-bom' : pct > 15 ? 'pct-caro' : ''}">${pct >= 0 ? '+' : ''}${Number(pct)}% vs mercado</span>`
-    : "";
-  const lista = (titulo, cls, itens) => itens?.length ? `
-      <div class="detalhe-secao">
-        <div class="detalhe-secao-titulo">${titulo}</div>
-        <ul class="lista-pros-contras ${cls}">${itens.map(p => `<li>${esc(p)}</li>`).join('')}</ul>
-      </div>` : '';
-  const pros = item.pros, contras = item.contras, obs = item.observacoes;
-  const rec = (item.recomendacao || "").toLowerCase();
+function ordenarAchados(ordem) {
+  ordemGeral = ordem;
+  mostrar();
+}
 
-  document.getElementById("detalhe-body").innerHTML = `
-    <div class="detalhe-anuncio">
-      <div class="detalhe-preco-row">
-        <div class="detalhe-preco-val">${brl(item.preco)}</div>
-        ${pctHtml}
-        <span class="badge badge-${esc(rec || 'pendente')}" style="margin-left:auto">${item.alerta === 'negociar' ? 'VALE NEGOCIAR' : item.alerta === 'suspeita' ? 'PECHINCHA SUSPEITA' : item.alerta === 'novo' ? 'NOVO NO FILTRO' : item.custo_total && item.recomendacao === 'COMPRAR' ? 'BOA OPÇÃO' : esc(item.recomendacao || 'SEM ANÁLISE')}</span>
-        ${item.score ? `<span class="mono" style="font-size:20px;font-weight:700">${Number(item.score)}/10</span>` : ''}
-      </div>
+function mostrarMaisAchados() {
+  mostrados += POR_PAGINA;
+  pintarAchados();
+}
+
+function limparFiltrosAchados() {
+  categoriaAtiva = ""; textoAchados = ""; soBoas = false;
+  lembrar("soBoas", "0");
+  $("texto-achados").value = "";
+  pintarAchados();
+}
+
+// ── TELA: UMA BUSCA ───────────────────────────────────────
+
+let filtroRec = null, ordemBusca = "nota", comForaDoAr = false, textoBusca = "", temMais = false;
+let ultimaStats = null, buscaDosFiltros = null;
+
+const ROTULO_IMOVEL = { qualquer: "apartamento ou casa", apartamento: "apartamento", casa: "casa", quarto: "quarto" };
+
+// a busca descrita em uma frase (o que ela procura, onde e por quanto)
+const quartos = q => `${Number(q)} quarto${q == 1 ? "" : "s"}`;
+
+function descreverBusca(b) {
+  const ex = b.filtros_extra || {};
+  const onde = b.estado && b.estado !== "brasil" ? b.estado.toUpperCase() : "todo o Brasil";
+  const partes = [];
+  if (b.tipo === "imovel") {
+    partes.push(`${ex.negocio === "venda" ? "Venda" : "Aluguel"} de ${ROTULO_IMOVEL[ex.imovel] || ROTULO_IMOVEL.qualquer}`
+      + ` em ${ex.cidade ? ex.cidade + " (" + onde + ")" : onde}`);
+    if (ex.bairros?.length) partes.push("bairros: " + [].concat(ex.bairros).join(", "));
+    if (ex.quartos_min || ex.quartos_max) partes.push(
+      ex.quartos_min && ex.quartos_max ? (ex.quartos_min == ex.quartos_max ? quartos(ex.quartos_min) : `${ex.quartos_min} a ${ex.quartos_max} quartos`)
+      : ex.quartos_min ? `${ex.quartos_min} ou mais quartos` : `até ${quartos(ex.quartos_max)}`);
+    if (ex.raio_km) partes.push(`a até ${ex.raio_km} km do ponto escolhido`);
+    if (b.preco_max) partes.push(`até ${brl(b.preco_max)}${ex.negocio === "venda" ? "" : " por mês no total"}`);
+  } else {
+    const termo = b.termo || "qualquer anúncio";
+    partes.push(`“${termo}” em ${onde}`);
+    if (b.preco_min) partes.push(`a partir de ${brl(b.preco_min)}`);
+    if (b.preco_max) partes.push(`até ${brl(b.preco_max)}`);
+  }
+  return partes.join(", ");
+}
+
+function situacaoDaBusca(b) {
+  if (b.status === "pausada") return "Pausada: não varre nem avisa até você retomar.";
+  const quando = b.ultimo_scan ? `Última varredura ${haQuanto(b.ultimo_scan)}` : "Ainda não foi varrida";
+  if (b.status === "erro") return `${quando}, e a última tentativa deu erro. O bot tenta de novo sozinho.`;
+  if (b.fase === "scan") return "Primeira varredura em andamento: os anúncios vão aparecendo.";
+  return `${quando}; varre a cada ${Number(b.intervalo_min)} min.`;
+}
+
+// cartões de resumo: cada modalidade mostra os SEUS números (última foto diária)
+function numerosDaBusca(busca, stats) {
+  const m = (stats.metricas || []).at(-1) || {};
+  const enc = stats.encerrados || {}, ar = stats.no_ar || {};
+  const item = (rotulo, valor, cls = "") => `<div class="numero ${cls}"><dt>${rotulo}</dt><dd>${valor}</dd></div>`;
+  const dias = v => v != null ? num(v) + " dias" : "—";
+  const comuns = item("Boas opções", Number(ar.comprar) || 0, "bom") + item("Vale olhar", Number(ar.ver) || 0);
+  if (busca.tipo === "imovel") {
+    return comuns
+      + item("Custo mensal mediano", brl(m.custo_mediano))
+      + item("R$/m² mediano", m.m2_mediano ? brl(m.m2_mediano) : "—")
+      + item("Distância mediana", m.distancia_mediana != null ? km(m.distancia_mediana) : "—")
+      + item("Ficam no ar por", dias(enc.dias_medio));
+  }
+  return comuns
+    + item("Mediana do mercado", brl(m.mediana_mercado || stats.preco_medio))
+    + item("Mais barato no ar", brl(m.preco_min))
+    + item("Ficam no ar por", dias(enc.dias_medio));
+}
+
+function urlDaLista(bid, offset) {
+  return `/buscas/${bid}/resultados?limite=${POR_PAGINA}&offset=${offset}&ordem=${ordemBusca}`
+    + (comForaDoAr ? "" : "&ativos=1")
+    + (filtroRec ? "&recomendacao=" + filtroRec : "")
+    + (textoBusca.trim() ? "&q=" + encodeURIComponent(textoBusca.trim()) : "");
+}
+
+async function carregarBusca(minha) {
+  const bid = buscaAtiva, busca = buscas.find(b => b.id == bid);
+  if (!busca) {
+    $("tela").innerHTML = `<div class="vazio"><h2>Essa busca não existe mais</h2>
+      <a class="btn" href="#buscas">Ver as buscas</a></div>`;
+    return;
+  }
+  if (buscaDosFiltros !== bid) {           // filtros são da busca: outra busca começa limpa
+    buscaDosFiltros = bid; filtroRec = null; textoBusca = ""; comForaDoAr = false;
+  }
+  if (!ordensDe(busca.tipo).some(([o]) => o === ordemBusca)) ordemBusca = "nota";
+  const [lista, stats] = await Promise.all([api("GET", urlDaLista(bid, 0)), api("GET", `/buscas/${bid}/stats`)]);
+  if (minha !== vez) return;
+  resultados = lista;
+  temMais = lista.length === POR_PAGINA;
+  ultimaStats = { busca, stats };
+  const ar = stats.no_ar || {}, id = Number(bid);
+  const est = estadoDaBusca(busca);
+  const abas = [[null, "Todos", ar.total], ["COMPRAR", "Boas opções", ar.comprar],
+                ["VER", "Vale olhar", ar.ver], ["IGNORAR", "Descartados", ar.ignorar]];
+
+  $("tela").innerHTML = `
+    <a class="voltar" href="#buscas">← Todas as buscas</a>
+    <div class="cabeca">
       <div>
-        <div style="font-size:12px;color:var(--text2);margin-bottom:4px">
-          ${[item.local, item.vendedor, item.data_postagem && "postado " + item.data_postagem.replace("T", " ").slice(0, 16)]
-              .filter(Boolean).map(esc).join(" · ")}
-        </div>
-        <a href="${urlSegura(item.url)}" target="_blank" rel="noopener noreferrer"
-           style="color:var(--accent);font-size:13px;text-decoration:none">Abrir anúncio ↗</a>
+        <h1>${esc(busca.nome)} ${est ? `<span class="etiqueta ${est[0]}">${est[1]}</span>` : ""}</h1>
+        <p class="sub">${esc(descreverBusca(busca))}</p>
+        <p class="sub fraco">${esc(situacaoDaBusca(busca))}</p>
       </div>
-      ${item.resumo ? `
-      <div class="detalhe-secao">
-        <div class="detalhe-secao-titulo">AVALIAÇÃO</div>
-        <p style="font-size:13px;line-height:1.6">${esc(item.resumo)}</p>
-        ${item.motivo ? `<p style="font-size:12px;color:var(--text2);margin-top:8px;font-style:italic">${esc(item.motivo)}</p>` : ''}
-      </div>` : ''}
-      ${lista("PONTOS POSITIVOS", "pros", pros)}
-      ${lista("PONTOS NEGATIVOS", "contras", contras)}
-      ${lista("OBSERVAÇÕES", "obs", obs)}
-      ${item.descricao && item.descricao !== '(sem descrição)' ? `
-      <div class="detalhe-secao">
-        <div class="detalhe-secao-titulo">DESCRIÇÃO</div>
-        <p style="font-size:12px;line-height:1.6;white-space:pre-wrap;color:var(--text2)">${esc(item.descricao)}</p>
-      </div>` : ''}
-      <div class="feedback-row" id="feedback-row"></div>
-      <div style="font-size:11px;color:var(--text3);font-family:monospace">
-        Avaliado em: ${dataLocal(item.gerado_em)}
+      <div class="acoes">
+        ${busca.status === "pausada"
+          ? `<button type="button" class="btn" onclick="retomar(${id})">Retomar</button>`
+          : `<button type="button" class="btn" onclick="scanAgora(${id})">Varrer agora</button>
+             <button type="button" class="btn" onclick="pausar(${id})">Pausar</button>`}
+        <button type="button" class="btn" onclick="editarBusca(${id})">Editar</button>
+        <button type="button" class="btn perigo-suave" onclick="deletarBusca(${id})">Apagar</button>
       </div>
-    </div>`;
+    </div>
 
-  renderFeedback(item);
-  abrirModal("modal-detalhe");
+    <dl class="numeros">${numerosDaBusca(busca, stats)}</dl>
+
+    <div class="graficos">
+      <section class="painel">
+        <h2>${busca.tipo === "imovel" ? "Custo mensal mediano, por dia" : "Mediana do mercado, por dia"}</h2>
+        <div class="grafico" id="area-precos"><canvas id="chart-precos"></canvas></div>
+      </section>
+      <section class="painel">
+        <h2>Notas dos anúncios no ar</h2>
+        <div class="grafico" id="area-scores"><canvas id="chart-scores"></canvas></div>
+      </section>
+    </div>
+
+    <div class="barra">
+      <div class="segmentos" id="abas-rec" role="group" aria-label="Quais anúncios mostrar">
+        ${abas.map(([r, nome, n]) => `<button type="button" data-rec="${r || ""}">${nome} <span class="conta">${Number(n) || 0}</span></button>`).join("")}
+      </div>
+      <input type="search" id="texto-busca" class="campo" placeholder="Procurar por título ou bairro"
+             aria-label="Procurar nos anúncios desta busca" value="${esc(textoBusca)}">
+      <label class="ordem">Ordenar por
+        <select class="campo" id="ordem-busca" onchange="ordenarBusca(this.value)">${opcoesDeOrdem(ordensDe(busca.tipo), ordemBusca)}</select>
+      </label>
+    </div>
+    ${stats.fora_do_ar ? `<label class="marcar"><input type="checkbox" id="fora-do-ar" ${comForaDoAr ? "checked" : ""}
+        onchange="alternarForaDoAr(this.checked)"> Mostrar também os ${Number(stats.fora_do_ar)} que saíram do ar</label>` : ""}
+    <div class="grade-cartoes" id="grade"></div>
+    <div class="mais" id="mais"></div>`;
+
+  $("abas-rec").addEventListener("click", e => {
+    const b = e.target.closest("button[data-rec]");
+    if (b) { filtroRec = b.dataset.rec || null; recarregarLista(); }
+  });
+  let espera = null;
+  $("texto-busca").addEventListener("input", e => {
+    textoBusca = e.target.value;
+    clearTimeout(espera);
+    espera = setTimeout(recarregarLista, 300);
+  });
+  pintarLista();
+  pintarGraficos();
 }
 
-// 👍/👎 ensinam o classificador (o mesmo dos botões no Telegram)
-function renderFeedback(item) {
-  const fb = item.feedback;
-  document.getElementById("feedback-row").innerHTML = `
-    <span class="hint">Ensine o bot:</span>
-    <button class="btn-ghost ${fb === 1 ? 'marcado' : ''}" onclick="darFeedback(${Number(item.id)}, ${fb === 1 ? 'null' : 'true'})">👍 bom achado</button>
-    <button class="btn-ghost ${fb === 0 ? 'marcado' : ''}" onclick="darFeedback(${Number(item.id)}, ${fb === 0 ? 'null' : 'false'})">👎 não quero</button>`;
+function pintarLista() {
+  pintarCartoes(resultados, filtroRec || textoBusca.trim()
+    ? `<h2>Nada com esses filtros</h2><button type="button" class="btn" onclick="limparFiltrosBusca()">Limpar filtros</button>`
+    : `<h2>Nenhum anúncio no ar</h2><p>O bot ainda não encontrou anúncios para esta busca.</p>`);
+  $("mais").innerHTML = temMais
+    ? `<button type="button" class="btn" onclick="mostrarMaisDaBusca()">Mostrar mais ${POR_PAGINA}</button>` : "";
+  document.querySelectorAll("#abas-rec button").forEach(b =>
+    b.setAttribute("aria-pressed", (b.dataset.rec || null) === filtroRec));
 }
 
-async function darFeedback(aid, gostou) {
+// só a lista (trocar filtro/ordem não refaz cabeçalho nem gráficos, e o campo de texto não perde o foco)
+async function recarregarLista(acrescentar = false) {
+  const minha = ++vez, bid = buscaAtiva;
   try {
-    await api("POST", `/anuncios/${aid}/feedback`, { gostou });
-    const item = resultados.find(r => r.id == aid);
-    if (item) { item.feedback = gostou === null ? null : (gostou ? 1 : 0); renderFeedback(item); }
-    toast(gostou === null ? "Avaliação removida" : gostou ? "👍 Anotado" : "👎 Anotado — não aparece mais como achado", "ok");
+    const lista = await api("GET", urlDaLista(bid, acrescentar ? resultados.length : 0));
+    if (minha !== vez || bid !== buscaAtiva) return;
+    resultados = acrescentar ? resultados.concat(lista) : lista;
+    temMais = lista.length === POR_PAGINA;
+    pintarLista();
   } catch (e) {
     toast("Erro: " + e.message, "err");
   }
+}
+
+function ordenarBusca(ordem)      { ordemBusca = ordem; recarregarLista(); }
+function alternarForaDoAr(marcado) { comForaDoAr = marcado; recarregarLista(); }
+function mostrarMaisDaBusca()     { recarregarLista(true); }
+function limparFiltrosBusca() {
+  filtroRec = null; textoBusca = "";
+  $("texto-busca").value = "";
+  recarregarLista();
+}
+
+// ── DETALHE DO ANÚNCIO ────────────────────────────────────
+
+function verDetalhe(anuncioId) {
+  const item = resultados.find(r => r.id == anuncioId);
+  if (!item) return;
+  $("detalhe-titulo").textContent = item.titulo || "Anúncio";
+  const [cls, rotulo] = veredito(item);
+  const lista = (titulo, klass, itens) => itens?.length ? `
+      <section class="detalhe-secao">
+        <h3>${titulo}</h3>
+        <ul class="lista-${klass}">${itens.map(p => `<li>${esc(p)}</li>`).join("")}</ul>
+      </section>` : "";
+  const partes = item.custo_total && ehAluguel(item) ? [
+      item.preco && "aluguel " + brl(item.preco),
+      item.condominio > 0 && "condomínio " + brl(item.condominio),
+      item.iptu > 0 && "IPTU " + brl(item.iptu)].filter(Boolean) : [];
+  const temAvaliacao = Boolean(item.resumo || item.motivo);
+  const fatos = item.custo_total ? fatosDoImovel(item) : [envioDe(item)];
+  const meta = [item.local, item.vendedor,
+                item.data_postagem && "publicado em " + item.data_postagem.replace("T", " ").slice(0, 16),
+                item.gerado_em && "avaliado em " + dataLocal(item.gerado_em)].filter(Boolean);
+
+  $("detalhe-body").innerHTML = `
+    <div class="detalhe-topo">
+      ${item.imagem ? `<img class="detalhe-foto" src="${urlSegura(item.imagem)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : ""}
+      <div>
+        <div class="detalhe-preco">${precoDe(item)} ${textoPct(item)}</div>
+        ${partes.length > 1 ? `<p class="sub">${esc(partes.join(" + "))}</p>` : ""}
+        <p class="detalhe-veredito v-${cls}"><strong>${rotulo}</strong>${
+          item.score ? ` <span class="nota">nota ${Number(item.score)} de 10</span>` : ""}</p>
+        ${fatos.filter(Boolean).length ? `<div class="cartao-fatos">${fatos.filter(Boolean).map(f => `<span>${esc(f)}</span>`).join("")}</div>` : ""}
+        <p class="sub fraco">${meta.map(esc).join(", ")}</p>
+        ${item.ativo === 0 ? '<p class="sub fraco">Não aparece na OLX há 2 dias ou mais: provavelmente saiu do ar.</p>' : ""}
+        <div class="detalhe-acoes">
+          <a class="btn primario" href="${urlSegura(item.url)}" target="_blank" rel="noopener noreferrer">Abrir na OLX</a>
+          ${visao !== "buscas" && item.busca_id ? `<a class="btn" href="#buscas/${Number(item.busca_id)}" onclick="$('dlg-detalhe').close()">Ver a busca${
+            item.busca_nome ? " “" + esc(item.busca_nome) + "”" : ""}</a>` : ""}
+          <span class="feedback" id="feedback-detalhe">${botoesFeedback(item)}</span>
+        </div>
+      </div>
+    </div>
+    ${temAvaliacao ? `
+    <section class="detalhe-secao">
+      <h3>Avaliação</h3>
+      ${item.resumo ? `<p>${esc(item.resumo)}</p>` : ""}
+      ${item.motivo ? `<p class="sub">${esc(item.motivo)}</p>` : ""}
+    </section>` : ""}
+    ${lista("Pontos positivos", "pros", item.pros)}
+    ${lista("Pontos negativos", "contras", item.contras)}
+    ${lista("Observações", "obs", item.observacoes)}
+    ${item.descricao && item.descricao !== "(sem descrição)" ? `
+    <section class="detalhe-secao">
+      <h3>Descrição do anúncio</h3>
+      <p class="descricao">${esc(item.descricao)}</p>
+    </section>` : ""}`;
+  abrirDialogo("dlg-detalhe");
+}
+
+// 👍/👎 ensinam o classificador (o mesmo dos botões no Telegram)
+async function darFeedback(aid, gostou) {
+  try {
+    await api("POST", `/anuncios/${aid}/feedback`, { gostou });
+  } catch (e) {
+    toast("Erro: " + e.message, "err");
+    return;
+  }
+  const item = resultados.find(r => r.id == aid);
+  if (item) {
+    item.feedback = gostou === null ? null : (gostou ? 1 : 0);
+    const el = document.querySelector(`.cartao[data-id="${Number(aid)}"]`);
+    if (el) el.outerHTML = renderCard(item);
+    if ($("dlg-detalhe").open && $("feedback-detalhe")) $("feedback-detalhe").innerHTML = botoesFeedback(item);
+  }
+  toast(gostou === null ? "Opinião removida" : gostou ? "Anotado: bom achado" : "Anotado: não quero anúncios assim", "ok");
 }
 
 // ── GRÁFICOS ──────────────────────────────────────────────
 
-function renderChartPrecos(dados) {
-  const ctx = document.getElementById("chart-precos")?.getContext("2d");
-  if (!ctx || typeof Chart === "undefined") return;
-  if (charts.precos) charts.precos.destroy();
-  const ordem = [...dados].reverse();
-  charts.precos = new Chart(ctx, {
-    type: "line",
-    data: {
-      labels: ordem.map(d => d.dia),
-      datasets: [{
-        data: ordem.map(d => Math.round(d.preco_medio)),
-        borderColor: "#5b8dee", backgroundColor: "rgba(91,141,238,0.1)",
-        borderWidth: 2, fill: true, tension: 0.4, pointRadius: 3, pointBackgroundColor: "#5b8dee",
-      }]
-    },
-    options: {
-      responsive: true,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: "#555a6a", font: { size: 10 } }, grid: { color: "#252830" } },
-        y: { ticks: { color: "#555a6a", font: { size: 10 }, callback: v => brl(v) },
-             grid: { color: "#252830" } },
-      }
-    }
-  });
+const cor = nome => getComputedStyle(document.documentElement).getPropertyValue(nome).trim();
+
+function semGrafico(idArea, texto) {
+  $(idArea).innerHTML = `<p class="vazio-pequeno">${texto}</p>`;
 }
 
-function renderChartScores(dados) {
-  const ctx = document.getElementById("chart-scores")?.getContext("2d");
-  if (!ctx || typeof Chart === "undefined") return;
-  if (charts.scores) charts.scores.destroy();
+function pintarGraficos() {
+  if (!ultimaStats || !$("area-precos")) return;       // só a tela de uma busca tem gráficos
+  const { busca, stats } = ultimaStats;
+  for (const c of Object.values(charts)) c.destroy();
+  charts = {};
+  $("area-precos").innerHTML = '<canvas id="chart-precos"></canvas>';
+  $("area-scores").innerHTML = '<canvas id="chart-scores"></canvas>';
+  if (typeof Chart === "undefined") {
+    semGrafico("area-precos", "Gráfico indisponível: a biblioteca não carregou (sem internet?).");
+    semGrafico("area-scores", "Gráfico indisponível: a biblioteca não carregou (sem internet?).");
+    return;
+  }
+  const eixo = { ticks: { color: cor("--tinta-suave"), font: { size: 11 } }, grid: { color: cor("--linha") } };
+  const base = { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } } };
+
+  // a série diária da modalidade; busca recém-criada (sem foto ainda) usa o histórico de preços
+  const campo = busca.tipo === "imovel" ? "custo_mediano" : "mediana_mercado";
+  let serie = (stats.metricas || []).filter(m => m[campo]).map(m => ({ dia: m.dia, valor: m[campo] }));
+  if (serie.length < 2) serie = (stats.historico_precos || []).map(h => ({ dia: h.dia, valor: h.preco_medio }));
+  serie.sort((x, y) => x.dia < y.dia ? -1 : 1);
+  if (serie.length < 2) {
+    semGrafico("area-precos", "O gráfico aparece quando houver dois dias de dados.");
+  } else {
+    charts.precos = new Chart($("chart-precos"), {
+      type: "line",
+      data: {
+        labels: serie.map(d => d.dia.slice(8, 10) + "/" + d.dia.slice(5, 7)),
+        datasets: [{ data: serie.map(d => Math.round(d.valor)), borderColor: cor("--azul"),
+                     backgroundColor: cor("--azul-fundo"), borderWidth: 2, fill: true, tension: 0.25, pointRadius: 2 }],
+      },
+      options: { ...base, scales: { x: { ...eixo, grid: { display: false } },
+                                    y: { ...eixo, ticks: { ...eixo.ticks, callback: v => brl(v) } } } },
+    });
+  }
+
   const mapa = {};
-  dados.forEach(d => mapa[d.score] = d.quantidade);
-  const labels = Array.from({ length: 10 }, (_, i) => i + 1);
-  charts.scores = new Chart(ctx, {
-    type: "bar",
-    data: {
-      labels,
-      datasets: [{
-        data: labels.map(s => mapa[s] || 0),
-        backgroundColor: labels.map(s => s >= 8 ? "#2dd4a0" : s >= 5 ? "#f5c842" : "#f05454"),
-        borderRadius: 4,
-      }]
-    },
-    options: {
-      responsive: true,
-      plugins: { legend: { display: false } },
-      scales: {
-        x: { ticks: { color: "#555a6a", font: { size: 10 } }, grid: { display: false } },
-        y: { ticks: { color: "#555a6a", font: { size: 10 } }, grid: { color: "#252830" } },
-      }
-    }
+  (stats.distribuicao_scores || []).forEach(d => mapa[d.score] = d.quantidade);
+  if (!Object.keys(mapa).length) {
+    semGrafico("area-scores", "Nenhum anúncio no ar com nota ainda.");
+  } else {
+    const notas = Array.from({ length: 10 }, (_, i) => i + 1);
+    charts.scores = new Chart($("chart-scores"), {
+      type: "bar",
+      data: {
+        labels: notas,
+        datasets: [{ data: notas.map(s => mapa[s] || 0), borderRadius: 3,
+                     backgroundColor: notas.map(s => cor(s >= 8 ? "--verde" : s >= 5 ? "--ambar" : "--vermelho")) }],
+      },
+      options: { ...base, scales: { x: { ...eixo, grid: { display: false } },
+                                    y: { ...eixo, ticks: { ...eixo.ticks, precision: 0 } } } },
+    });
+  }
+}
+
+// ── TELA: MÉTRICAS ────────────────────────────────────────
+
+function variacao(b, campo) {
+  const a = b.atual?.[campo], x = b.antes?.[campo];
+  if (!a || !x) return "";
+  const pct = Math.round(100 * (a - x) / x);
+  return ` <span class="pct ${pct < 0 ? "bom" : pct > 0 ? "caro" : ""}" title="em relação a 7 dias antes">${pct > 0 ? "+" : ""}${pct}%</span>`;
+}
+
+// colunas: [título, valor p/ ordenar, formato, campo da variação em 7 dias]. Cada modalidade tem as suas
+const at  = campo => b => b.atual?.[campo] ?? null;
+const enc = campo => b => b.encerrados?.[campo] ?? null;
+const COLUNAS_COMUNS = [
+  ["No ar", at("ativos"), num], ["Novos", at("novos"), num],
+  ["Boas", at("boas"), num], ["Alertas", at("alertas"), num],
+];
+const COLUNAS = {
+  imovel: [...COLUNAS_COMUNS,
+    ["Custo mediano", at("custo_mediano"), brl, "custo_mediano"],
+    ["Faixa do meio", at("custo_q1"), (v, b) => v ? brl(v) + " a " + brl(b.atual.custo_q3) : "—"],
+    ["R$/m²", at("m2_mediano"), brl, "m2_mediano"],
+    ["Área", at("area_mediana"), v => v ? num(v) + " m²" : "—"],
+    ["Distância", at("distancia_mediana"), km],
+    ["No teto", at("dentro_do_teto"), num],
+    ["Dias no ar", at("dias_no_ar"), num],
+    ["Duram (dias)", enc("dias_medio"), num],
+  ],
+  outros: [...COLUNAS_COMUNS,
+    ["Mercado", at("mediana_mercado"), brl, "mediana_mercado"],
+    ["Seu teto", b => b.preco_max || null, brl],
+    ["Mais barato", at("preco_min"), brl],
+    ["No teto", at("abaixo_do_teto"), num],
+    ["Maior desconto", at("melhor_pct"), v => v != null ? Math.abs(v) + "% " + (v <= 0 ? "abaixo" : "acima") : "—"],
+    ["Com envio", at("com_envio"), num],
+    ["Dias no ar", at("dias_no_ar"), num],
+    ["Duram (dias)", enc("dias_medio"), num],
+    ["Baixaram o preço", enc("baixaram"), num],
+  ],
+};
+
+let dadosMetricas = [], ordemMetricas = { coluna: -1, desc: false };   // -1 = pelo nome
+
+async function carregarMetricas(minha) {
+  modalidadesComBusca();
+  const dados = await api("GET", `/metricas?tipo=${modalidade}`);
+  if (minha !== vez) return;
+  dadosMetricas = dados;
+  const com = dados.filter(b => b.atual);
+  const soma = campo => com.reduce((s, b) => s + (Number(b.atual[campo]) || 0), 0);
+  const item = (rotulo, valor, cls = "") => `<div class="numero ${cls}"><dt>${rotulo}</dt><dd>${num(valor)}</dd></div>`;
+  const dia = com[0]?.atual.dia;
+  const bairros = modalidade !== "imovel" ? "" : com.filter(b => b.atual.bairros && Object.keys(b.atual.bairros).length).map(b => `
+      <section class="painel">
+        <h2>Bairros com mais anúncios em “${esc(b.nome)}”</h2>
+        <div class="rolagem"><table class="tabela">
+          <thead><tr><th>Bairro</th><th class="n">Anúncios</th><th class="n">Custo mediano</th></tr></thead>
+          <tbody>${Object.entries(b.atual.bairros).map(([nome, x]) =>
+            `<tr><td>${esc(nome)}</td><td class="n">${Number(x.n)}</td><td class="n">${brl(x.custo)}</td></tr>`).join("")}</tbody>
+        </table></div>
+      </section>`).join("");
+  $("tela").innerHTML = `
+    <div class="cabeca">
+      <div>
+        <h1>Métricas</h1>
+        <p class="sub">${dia ? `Foto de ${esc(dia.split("-").reverse().join("/"))}. ` : ""}O bot tira uma por dia de cada busca; a porcentagem ao lado de um valor compara com 7 dias antes.</p>
+      </div>
+    </div>
+    ${abasModalidade()}
+    <dl class="numeros">
+      ${item("Buscas", dados.length)}${item("Anúncios no ar", soma("ativos"))}${item("Novos no dia", soma("novos"))}
+      ${item("Boas opções", soma("boas"), "bom")}${item("Alertas no dia", soma("alertas"))}
+      ${item("Saíram do ar em 30 dias", dados.reduce((s, b) => s + (b.encerrados?.n || 0), 0))}
+    </dl>
+    <section class="painel">
+      ${com.length ? `<div class="rolagem"><table class="tabela ordenavel" id="tabela-metricas"></table></div>
+        <p class="sub fraco">Clique no título de uma coluna para ordenar, e numa linha para abrir a busca.</p>`
+      : '<p class="vazio-pequeno">Ainda sem métricas: a primeira foto sai na próxima faxina diária do bot.</p>'}
+    </section>
+    ${bairros}`;
+  if (com.length) pintarTabelaMetricas();
+}
+
+function pintarTabelaMetricas() {
+  const colunas = COLUNAS[modalidade === "imovel" ? "imovel" : "outros"];
+  const { coluna, desc } = ordemMetricas;
+  const valor = coluna < 0 || !colunas[coluna] ? b => semAcento(b.nome) : colunas[coluna][1];
+  const linhas = dadosMetricas.filter(b => b.atual).sort((x, y) => {
+    const a = valor(x), b = valor(y);
+    if (a == null || b == null) return (a == null) - (b == null);          // sem dado vai sempre para o fim
+    return (a < b ? -1 : a > b ? 1 : 0) * (desc ? -1 : 1);
   });
+  const seta = i => i === coluna ? (desc ? " ▼" : " ▲") : "";
+  const sort = i => i === coluna ? `aria-sort="${desc ? "descending" : "ascending"}"` : "";
+  $("tabela-metricas").innerHTML = `
+    <thead><tr>
+      <th ${sort(-1)}><button type="button" onclick="ordenarMetricas(-1)">Busca${seta(-1)}</button></th>
+      ${colunas.map(([t], i) => `<th class="n" ${sort(i)}><button type="button" onclick="ordenarMetricas(${i})">${t}${seta(i)}</button></th>`).join("")}
+    </tr></thead>
+    <tbody>${linhas.map(b => `<tr onclick="location.hash='#buscas/${Number(b.id)}'">
+      <td><a href="#buscas/${Number(b.id)}">${esc(b.nome)}</a>${b.status === "pausada" ? ' <span class="etiqueta pausada">Pausada</span>' : ""}</td>
+      ${colunas.map(([, v, fmt, campoVar]) => `<td class="n">${fmt(v(b), b)}${campoVar ? variacao(b, campoVar) : ""}</td>`).join("")}</tr>`).join("")}
+    </tbody>`;
+}
+
+function ordenarMetricas(i) {
+  // 1º clique numa coluna de número: maiores primeiro; no nome: A a Z
+  ordemMetricas = ordemMetricas.coluna === i ? { coluna: i, desc: !ordemMetricas.desc } : { coluna: i, desc: i >= 0 };
+  pintarTabelaMetricas();
 }
 
 // ── AÇÕES DE BUSCA ────────────────────────────────────────
 
-async function acao(promessa, ok) {
+async function acao(metodo, caminho, ok) {
   try {
-    await promessa;
-    if (ok) toast(ok, "ok");
-    carregarBuscas();
-    return true;
+    await api(metodo, caminho);
   } catch (e) {
     toast("Erro: " + e.message, "err");
     return false;
   }
+  toast(ok, "ok");
+  await carregarBuscas();
+  return true;
 }
 
-const pausar  = bid => acao(api("POST", `/buscas/${bid}/pausar`), "Busca pausada");
-const retomar = bid => acao(api("POST", `/buscas/${bid}/retomar`), "Busca retomada");
-const scanAgora = bid => acao(api("POST", `/buscas/${bid}/scan-agora`), "Scan agendado (~30 s)");
+async function pausar(bid)  { if (await acao("POST", `/buscas/${bid}/pausar`, "Busca pausada")) mostrar(); }
+async function retomar(bid) { if (await acao("POST", `/buscas/${bid}/retomar`, "Busca retomada")) mostrar(); }
+const scanAgora = bid => acao("POST", `/buscas/${bid}/scan-agora`, "Varredura pedida: começa em até 30 s");
 
 async function deletarBusca(bid) {
-  if (!confirm("Deletar esta busca e todos os resultados?")) return;
-  if (!await acao(api("DELETE", `/buscas/${bid}`))) return;   // falhou: a busca continua lá
+  const b = buscas.find(x => x.id == bid);
+  if (!await confirmar(`Apagar a busca “${b?.nome ?? ""}” e todos os anúncios e avaliações dela? Não dá para desfazer.`)) return;
+  try {
+    await api("DELETE", `/buscas/${bid}`);
+  } catch (e) {
+    toast("Erro: " + e.message, "err");      // falhou: a busca continua lá
+    return;
+  }
+  toast("Busca apagada", "ok");
   buscaAtiva = null;
-  voltarLista();
-  document.getElementById("main-area").innerHTML =
-    '<div class="welcome-screen"><div class="welcome-icon">◈</div><h2>Busca removida.</h2></div>';
+  await carregarBuscas();
+  if (location.hash === "#buscas") navegar(); else location.hash = "#buscas";
 }
 
-// ── MODAL NOVA / EDITAR BUSCA ─────────────────────────────
+// ── FORMULÁRIO: NOVA / EDITAR BUSCA ───────────────────────
 
 const CAMPOS = {   // id do input -> [campo da API, valor padrão]
   "f-nome": ["nome", ""], "f-tipo": ["tipo", "produto"], "f-termo": ["termo", ""],
@@ -646,136 +947,202 @@ const CAMPOS = {   // id do input -> [campo da API, valor padrão]
   "f-garantia": ["garantia", ""], "f-obs": ["instrucoes", ""],
   "f-condicao": ["condicao", "funcionando"],
 };
+// filtros_extra da busca de imóvel (os de carro só existem no Telegram: o painel não mexe neles)
+const CAMPOS_IMOVEL = ["negocio", "imovel", "cidade", "bairros", "quartos_min", "quartos_max", "vagas_min",
+                       "area_min", "centro", "raio_km"];
 
 function preencherForm(b) {
   for (const [id, [campo, padrao]] of Object.entries(CAMPOS)) {
-    document.getElementById(id).value = b?.[campo] ?? padrao;
+    $(id).value = b?.[campo] ?? padrao;
   }
-  document.getElementById("f-inclusao").value = (b?.criterios_inclusao || []).join("\n");
-  document.getElementById("f-exclusao").value = (b?.criterios_exclusao || []).join("\n");
+  $("f-inclusao").value = (b?.criterios_inclusao || []).join("\n");
+  $("f-exclusao").value = (b?.criterios_exclusao || []).join("\n");
   const ex = b?.filtros_extra || {};
   for (const k of CAMPOS_IMOVEL) {
     const v = ex[k];
-    document.getElementById("f-im-" + k).value =
+    $("f-im-" + k).value =
       Array.isArray(v) ? v.join(", ") : (v ?? (k === "negocio" ? "aluguel" : k === "imovel" ? "qualquer" : ""));
   }
   mostrarCamposDoTipo();
 }
 
-// filtros_extra da busca de imóvel (os de carro só existem no Telegram: o painel não mexe neles)
-const CAMPOS_IMOVEL = ["negocio", "imovel", "cidade", "bairros", "quartos_min", "quartos_max", "vagas_min",
-                       "area_min", "centro", "raio_km"];
-
+// cada tipo só mostra o que vale para ele (envio e garantia não existem em imóvel)
 function mostrarCamposDoTipo() {
-  document.getElementById("grupo-imovel").hidden = document.getElementById("f-tipo").value !== "imovel";
+  const tipo = $("f-tipo").value;
+  $("grupo-imovel").hidden = tipo !== "imovel";
+  document.querySelectorAll("#form-busca [data-so]").forEach(el => {
+    el.hidden = !el.dataset.so.split(" ").includes(tipo);
+  });
+  $("dica-termo").textContent = tipo === "produto" ? "" : "(opcional)";
+  $("dica-teto").textContent = tipo === "imovel" ? "(total do mês: aluguel + condomínio + IPTU)" : "(0 = sem teto)";
 }
-document.getElementById("f-tipo").addEventListener("change", mostrarCamposDoTipo);
 
-function abrirModalNovaBusca() {
-  document.getElementById("modal-busca-titulo").textContent = "Nova Busca";
-  document.getElementById("busca-id-edit").value = "";
+// imóvel guarda ficha e métricas próprias: busca existente não troca de/para imóvel (a API recusa)
+function travarTipos(tipoAtual) {
+  for (const o of $("f-tipo").options) {
+    o.disabled = tipoAtual != null && (o.value === "imovel") !== (tipoAtual === "imovel");
+  }
+}
+
+function abrirNovaBusca() {
+  $("dlg-busca-titulo").textContent = "Nova busca";
+  $("btn-salvar-busca").textContent = "Criar busca";
+  $("busca-id-edit").value = "";
+  travarTipos(null);
   preencherForm(null);
-  document.getElementById("grupo-categorias").hidden = true;   // só existem após o 1º scan
-  abrirModal("modal-busca");
+  $("f-tipo").value = modalidade;                  // a modalidade que a pessoa está olhando
+  mostrarCamposDoTipo();
+  $("grupo-categorias").hidden = true;             // só existem após a 1ª varredura
+  abrirDialogo("dlg-busca");
+  $("f-nome").focus();
 }
 
 async function carregarCategorias(bid) {
-  const grupo = document.getElementById("grupo-categorias");
+  const grupo = $("grupo-categorias");
+  grupo.hidden = true;
   const cats = await api("GET", `/buscas/${bid}/categorias`).catch(() => []);
+  if ($("busca-id-edit").value != bid) return;      // o formulário já é de outra busca
   grupo.hidden = !cats.length;
-  document.getElementById("f-categorias").innerHTML = cats.map(c => `
+  $("f-categorias").innerHTML = cats.map(c => `
     <label class="categoria-opcao">
       <input type="checkbox" value="${esc(c.nome)}" ${c.selecionada ? "checked" : ""}>
-      ${esc(c.nome)} <span class="hint">${Number(c.n)}</span>
+      ${esc(c.nome)} <span class="conta">${Number(c.n)}</span>
     </label>`).join("");
 }
 
 function editarBusca(bid) {
   const b = buscas.find(x => x.id == bid);
   if (!b) return;
-  document.getElementById("modal-busca-titulo").textContent = "Editar Busca";
-  document.getElementById("busca-id-edit").value = bid;
+  $("dlg-busca-titulo").textContent = "Editar busca";
+  $("btn-salvar-busca").textContent = "Salvar alterações";
+  $("busca-id-edit").value = bid;
+  travarTipos(b.tipo);
   preencherForm(b);        // TODOS os campos: antes salvar apagava instruções/vendedor
   carregarCategorias(bid);
-  abrirModal("modal-busca");
+  abrirDialogo("dlg-busca");
 }
 
-async function salvarBusca() {
-  const bid = document.getElementById("busca-id-edit").value;
+// "Perto de" aceita o link do lugar no Google Maps: !3d/!4d é o lugar, @ é só o centro da tela
+function coordenadas(v) {
+  const m = v.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/) || v.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+  return m ? `${m[1]}, ${m[2]}` : v;
+}
+
+async function salvarBusca(evento) {
+  evento?.preventDefault();
+  const bid = $("busca-id-edit").value;
   const dados = {};
   for (const [id, [campo]] of Object.entries(CAMPOS)) {
-    dados[campo] = document.getElementById(id).value.trim();
+    dados[campo] = $(id).value.trim();
   }
   for (const c of ["intervalo_min", "preco_min", "preco_max"]) dados[c] = parseInt(dados[c]) || 0;
-  dados.estado = dados.estado || "brasil";
-  const linhas = id => document.getElementById(id).value.split("\n").map(s => s.trim()).filter(Boolean);
+  dados.estado = dados.estado.toLowerCase() || "brasil";
+  const linhas = id => $(id).value.split("\n").map(s => s.trim()).filter(Boolean);
   dados.criterios_inclusao = linhas("f-inclusao");
   dados.criterios_exclusao = linhas("f-exclusao");
-  if (bid && !document.getElementById("grupo-categorias").hidden) {
+  if (bid && !$("grupo-categorias").hidden) {
     dados.categorias = [...document.querySelectorAll("#f-categorias input:checked")].map(i => i.value);
   }
 
   if (dados.tipo === "imovel") {
     dados.filtros_extra = {};
     for (const k of CAMPOS_IMOVEL) {
-      const v = document.getElementById("f-im-" + k).value.trim();
+      let v = $("f-im-" + k).value.trim();
+      if (k === "centro") v = coordenadas(v);
       if (v) dados.filtros_extra[k] = k === "bairros" ? v.split(",").map(s => s.trim()).filter(Boolean) : v;
     }
   } else if (bid && buscas.find(x => x.id == bid)?.tipo === "imovel") {
     dados.filtros_extra = {};          // deixou de ser imóvel: os filtros de imóvel não valem mais
   }
-  if (!dados.nome || (!dados.termo && dados.tipo === "produto")) {
-    toast("Preencha nome e termo de busca.", "err");
-    return;
-  }
+  if (!dados.nome) return erroNoCampo("f-nome", "Dê um nome para a busca.");
+  if (!dados.termo && dados.tipo === "produto") return erroNoCampo("f-termo", "Escreva o termo de busca.");
+
+  const botao = $("btn-salvar-busca");
+  botao.disabled = true;                // duplo clique criava a busca duas vezes
   try {
-    if (bid) {
-      await api("PATCH", `/buscas/${bid}`, dados);
-      toast("Busca atualizada!", "ok");
-    } else {
-      await api("POST", "/buscas", dados);
-      toast("Busca criada! Scan em ~30 s.", "ok");
-    }
-    fecharModal("modal-busca");
-    carregarBuscas();
+    const r = await api(bid ? "PATCH" : "POST", bid ? `/buscas/${bid}` : "/buscas", dados);
+    toast(bid ? "Busca atualizada" : "Busca criada: a primeira varredura começa em até 30 s", "ok");
+    $("dlg-busca").close();
+    modalidade = dados.tipo;
+    lembrar("modalidade", modalidade);
+    await carregarBuscas();
+    const destino = "#buscas/" + (bid || r.id);
+    if (location.hash === destino) navegar(); else location.hash = destino;
   } catch (e) {
     toast("Erro: " + e.message, "err");
+  } finally {
+    botao.disabled = false;
   }
 }
 
-document.getElementById("btn-nova-busca").addEventListener("click", abrirModalNovaBusca);
+function erroNoCampo(id, msg) {
+  toast(msg, "err");
+  $(id).focus();
+}
 
-// ── MODAIS / TOAST / PROGRESSO ────────────────────────────
+// ── DIÁLOGOS / TOAST / TEMA ───────────────────────────────
 
-function abrirModal(id)  { document.getElementById(id).classList.remove("hidden"); }
-function fecharModal(id) { document.getElementById(id).classList.add("hidden"); }
+function abrirDialogo(id) {
+  const d = $(id);
+  if (!d.open) d.showModal();
+  d.querySelector(".dialogo-corpo").scrollTop = 0;
+}
 
-document.querySelectorAll(".modal-overlay").forEach(el => {
-  el.addEventListener("click", e => { if (e.target === el) fecharModal(el.id); });
-});
+// confirmação própria (o confirm() do navegador não diz o que será apagado com clareza e trava a página)
+function confirmar(texto) {
+  const d = $("dlg-confirma");
+  $("confirma-texto").textContent = texto;
+  d.returnValue = "";
+  d.showModal();
+  $("confirma-nao").focus();
+  return new Promise(resolve => d.addEventListener("close", () => resolve(d.returnValue === "sim"), { once: true }));
+}
 
 let _toastTimer = null;
 function toast(msg, tipo = "ok") {
-  const el = document.getElementById("toast");
+  const el = $("toast");
   el.textContent = msg;
   el.className = `toast ${tipo}`;
+  el.hidden = false;
   clearTimeout(_toastTimer);
-  _toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
+  _toastTimer = setTimeout(() => { el.hidden = true; }, tipo === "err" ? 6000 : 3500);
 }
 
-let _progressoTimer = null;
-function piscarFila() {
-  const el = document.getElementById("fila-count");
-  el.style.color = "var(--yellow)";
-  clearTimeout(_progressoTimer);
-  _progressoTimer = setTimeout(() => { el.style.color = ""; }, 3000);
+function alternarTema() {
+  const atual = document.documentElement.dataset.tema
+    || (matchMedia("(prefers-color-scheme: dark)").matches ? "escuro" : "claro");
+  const novo = atual === "escuro" ? "claro" : "escuro";
+  document.documentElement.dataset.tema = novo;
+  lembrar("tema", novo);
+  pintarGraficos();                     // as cores dos gráficos vêm do tema
 }
 
 // ── INIT ──────────────────────────────────────────────────
 
+function ligarEventos() {
+  $("btn-nova-busca").addEventListener("click", abrirNovaBusca);
+  $("btn-tema").addEventListener("click", alternarTema);
+  $("novidades").addEventListener("click", atualizarTela);
+  $("filtro-buscas").addEventListener("input", renderLateral);
+  $("f-tipo").addEventListener("change", mostrarCamposDoTipo);
+  $("form-busca").addEventListener("submit", salvarBusca);
+  $("confirma-sim").addEventListener("click", () => $("dlg-confirma").close("sim"));
+  $("confirma-nao").addEventListener("click", () => $("dlg-confirma").close(""));
+  document.querySelectorAll("dialog [data-fechar]").forEach(b =>
+    b.addEventListener("click", () => b.closest("dialog").close()));
+  // clicar fora fecha o detalhe (o formulário não: um clique errado perdia o que foi digitado)
+  let apertouFora = false;
+  const det = $("dlg-detalhe");
+  det.addEventListener("pointerdown", e => { apertouFora = e.target === det; });
+  det.addEventListener("click", e => { if (e.target === det && apertouFora) det.close(); });
+  // o título do cartão é um botão (teclado); o clique no cartão inteiro já abre o detalhe
+  window.addEventListener("hashchange", navegar);
+}
+
 async function init() {
-  await carregarStatus();
-  await carregarBuscas();
+  ligarEventos();
+  await Promise.all([carregarStatus(), carregarBuscas()]);
+  navegar();
   conectarWS();
   setInterval(carregarStatus, 30000);
 }
