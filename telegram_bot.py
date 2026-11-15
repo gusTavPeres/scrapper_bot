@@ -84,6 +84,7 @@ _HELP = (
     "/addaluguel estado=uf cidade=nome [opções] — imóveis para alugar\n"
     "/buscas — lista as buscas\n"
     "/top [id] — melhores achados ativos\n"
+    "/metricas &lt;id&gt; — preço, oferta e duração dos anúncios da busca ao longo dos dias\n"
     "/status — fila e buscas\n"
     "/categorias &lt;id&gt; — categorias da OLX achadas; filtre com /categorias &lt;id&gt; 1,3\n"
     "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n\n"
@@ -212,6 +213,63 @@ def tratar_callback(dados: str) -> tuple[str, dict | None]:
             teclado(aid, gostou))
 
 
+def _variacao(serie: list[dict], campo: str, dias: int) -> str:
+    """' (7 dias: +3%)' comparando o último valor com o de `dias` atrás ('' sem os dois)."""
+    from datetime import date, timedelta
+    com = [m for m in serie if m.get(campo)]
+    if len(com) < 2:
+        return ""
+    limite = (date.fromisoformat(com[-1]["dia"]) - timedelta(days=dias)).isoformat()
+    antes = [m for m in com if m["dia"] <= limite]
+    if not antes:
+        return ""
+    pct = round(100 * (com[-1][campo] - antes[-1][campo]) / antes[-1][campo])
+    return f" ({dias} dias: {pct:+d}%)"
+
+
+def texto_metricas(busca: dict, serie: list[dict], enc: dict) -> str:
+    """Resumo das métricas guardadas: cada modalidade mostra as suas."""
+    brl = avaliador._brl
+    if not serie:
+        return "Ainda sem métricas desta busca: a 1ª foto sai na faxina diária."
+    m = serie[-1]
+    v = lambda campo: "".join(_variacao(serie, campo, d) for d in (7, 30))
+    linhas = [f"📈 <b>{esc(busca['nome'])}</b> — {m['dia']}",
+              f"Ativos: {m['ativos']} (novos {m['novos']}, saíram {m['sumidos']}) · 🟢 {m['boas']} · "
+              f"🔔 {m['alertas']} alerta(s)"]
+    if busca["tipo"] == "imovel":
+        if m.get("custo_mediano"):
+            faixa = f" (metade entre {brl(m['custo_q1'])} e {brl(m['custo_q3'])})" if m.get("custo_q1") else ""
+            linhas.append(f"Custo mensal mediano: <b>{brl(m['custo_mediano'])}</b>{faixa}{v('custo_mediano')}")
+        if m.get("m2_mediano"):
+            linhas.append(f"R$/m²: {brl(m['m2_mediano'])}{v('m2_mediano')} · área mediana {m['area_mediana']:.0f} m²")
+        if m.get("distancia_mediana") is not None:
+            linhas.append(f"Distância mediana: {m['distancia_mediana']:.1f} km".replace(".", ",")
+                          + (f" · {m['sem_distancia']} sem medida" if m.get("sem_distancia") else ""))
+        if m.get("dentro_do_teto") is not None:
+            linhas.append(f"Dentro do teto: {m['dentro_do_teto']}")
+        bairros = m.get("bairros") if isinstance(m.get("bairros"), dict) else {}
+        if bairros:
+            linhas.append("Bairros: " + " · ".join(f"{esc(b)} {x['n']} ({brl(x['custo'])})"
+                                                   for b, x in list(bairros.items())[:5]))
+    else:
+        if m.get("mediana_mercado"):
+            linhas.append(f"Mercado (sem o teto): <b>{brl(m['mediana_mercado'])}</b>{v('mediana_mercado')}")
+        if m.get("preco_min"):
+            linhas.append(f"Mais barato: {brl(m['preco_min'])}"
+                          + (f" · {m['abaixo_do_teto']} dentro do teto" if m.get("abaixo_do_teto") is not None else "")
+                          + (f" · maior pechincha {m['melhor_pct']:+d}%" if m.get("melhor_pct") is not None else ""))
+        linhas.append(f"Com envio: {m['com_envio']} · particulares: {m['particulares']}")
+    if m.get("dias_no_ar") is not None:
+        linhas.append(f"No ar há {m['dias_no_ar']:.0f} dia(s) (mediana dos ativos)")
+    if enc.get("n"):
+        boas = f" (os 🟢: {enc['dias_medio_boas']:.0f})" if enc.get("dias_medio_boas") is not None else ""
+        queda = (f"; {enc['baixaram']} baixaram o preço antes (−{enc['queda_media_pct']:.0f}% em média)"
+                 if enc.get("baixaram") else "")
+        linhas.append(f"Saíram do ar em 30 dias: {enc['n']}, após {enc['dias_medio']:.0f} dia(s) em média{boas}{queda}")
+    return "\n".join(linhas)
+
+
 def tratar_comando(texto: str) -> str:
     """Interpreta um comando e retorna a resposta (testável offline)."""
     partes = texto.strip().split()
@@ -334,6 +392,16 @@ def tratar_comando(texto: str) -> str:
                           f"   🔗 <a href=\"{esc(t['url'])}\">abrir anúncio</a>")
         return "\n".join(linhas)
 
+    if cmd in ("metricas", "métricas"):
+        try:
+            bid = _id(partes[1])
+        except (IndexError, ValueError):
+            return "Uso: /metricas &lt;id da busca&gt;"
+        busca = db.obter_busca(bid)
+        if not busca:
+            return f"Busca #{bid} não existe."
+        return texto_metricas(busca, db.metricas_da_busca(bid, 40), db.resumo_encerrados(bid))
+
     if cmd == "categorias":
         try:
             bid = _id(partes[1])
@@ -428,6 +496,7 @@ async def loop_comandos():
             {"command": "addaluguel", "description": "imóveis p/ alugar: estado= cidade= bairro= quartos= max="},
             {"command": "buscas", "description": "listar buscas e contadores"},
             {"command": "top", "description": "melhores achados ativos"},
+            {"command": "metricas", "description": "tendência de preço e oferta: /metricas <id>"},
             {"command": "status", "description": "fila e buscas"},
             {"command": "categorias", "description": "categorias da OLX na busca: /categorias <id> [1,2|todas]"},
             {"command": "scan", "description": "scan imediato: /scan <id>"},

@@ -3730,6 +3730,132 @@ def test_p13_modalidades_separadas_e_links():
     assert "RTX 3090 Asus" in top and top.count("abrir anúncio</a>") == 6, top
 
 
+def test_p14_metricas_por_modalidade():
+    """Foto diária de cada busca na tabela da SUA modalidade, ficha do imóvel em
+    colunas, e o que aconteceu com os anúncios que saíram do ar."""
+    novo_banco()
+    placa = criar(nome="rtx 3090", termo="rtx 3090", preco_max=5000)
+    ap = db.criar_busca({"nome": "aluguel", "tipo": "imovel", "termo": "", "estado": "go", "preco_max": 3000,
+                         "filtros_extra": {"cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 8}})
+    db.salvar_coords_lote([("go|cidade alfa|bairro um", -10.02, -50.0), ("go|cidade alfa|bairro dois", -10.05, -50.0)])
+    sql("UPDATE buscas SET mercado=? WHERE id=?", json.dumps({"n": 20, "mediana": 6000, "variantes": {}}), placa)
+    for i, preco in enumerate((3500, 4200, 4800, 5600)):
+        aid, _, _ = db.upsert_anuncio(placa, {"url": f"https://x/p-{i}", "list_id": 500 + i, "preco": preco,
+                                               "titulo": f"RTX 3090 24GB n{i}", "envio": "com_envio" if i < 2 else "sem_envio",
+                                               "vendedor": "particular" if i else "loja"})
+        db.atualizar_descricao(aid, placa, f"Placa {i} em ótimo estado, funcionando perfeitamente, com caixa e nota fiscal.")
+    fichas = ((1500, "R$ 400", "60m²", "Cidade Alfa, Bairro Um"), (1800, "R$ 500", "70m²", "Cidade Alfa, Bairro Um"),
+              (2000, "R$ 300", "50m²", "Cidade Alfa, Bairro Dois"), (2900, "R$ 600", "", "Cidade Alfa, Bairro Dois"))
+    ids = []
+    for i, (alug, cond, area, local) in enumerate(fichas):
+        aid, _, _ = db.upsert_anuncio(ap, _ap(lid=600 + i, aluguel=alug, condominio=cond, size=area, local=local, iptu=""))
+        db.atualizar_descricao(aid, ap, f"Apartamento {i} com armários, sala ampla e cozinha planejada. Prédio com elevador.")
+        ids.append(aid)
+    rodar(avaliador.processar_fila(None))
+    # ficha em colunas, só p/ imóvel aprovado
+    f = dict(sql("SELECT * FROM imoveis WHERE anuncio_id=?", ids[0])[0])
+    assert (f["custo_total"], f["condominio"], f["area"], f["quartos"], f["vagas"], f["bairro"], f["subtipo"]) == \
+        (1900, 400, 60, 2, 1, "Bairro Um", "apartamento padrão"), f
+    assert round(f["custo_m2"], 2) == 31.67 and round(f["distancia_km"], 1) == 2.2, f
+    assert sql("SELECT COUNT(*) FROM imoveis")[0][0] == 4 and sql("SELECT area FROM imoveis WHERE anuncio_id=?", ids[3])[0][0] is None
+    # o painel ordena pela ficha
+    ordem = lambda o: [r["id"] for r in db.listar_resultados(ap, ordem=o)]
+    assert ordem("custo") == ids and ordem("perto")[:2] == ids[:2] and ordem("area") == [ids[1], ids[0], ids[2], ids[3]]
+    assert ordem("m2")[-1] == ids[3] and ordem("'; DROP TABLE x") == ordem("nota")        # ordem inválida = nota
+    # foto do dia: cada modalidade na sua tabela, com as suas colunas
+    avaliador.registrar_metricas()
+    mp = dict(sql("SELECT * FROM metricas_produto")[0])
+    assert (mp["busca_id"], mp["ativos"], mp["novos"], mp["mediana_mercado"], mp["mediana_filtro"], mp["preco_min"]) == \
+        (placa, 3, 3, 6000, 4200, 3500), mp                      # o de 5.600 (acima do teto, ignorado) não conta
+    assert (mp["abaixo_do_teto"], mp["melhor_pct"], mp["com_envio"], mp["particulares"]) == (3, -42, 2, 2), mp
+    mi = dict(sql("SELECT * FROM metricas_imovel")[0])
+    assert (mi["busca_id"], mi["ativos"], mi["custo_mediano"], mi["area_mediana"], mi["dentro_do_teto"], mi["sem_distancia"]) == \
+        (ap, 3, 2300, 60, 3, 0), mi                              # o de 3.500 no total (passa do teto) não conta
+    assert json.loads(mi["bairros"]) == {"Bairro Um": {"n": 2, "custo": 2100}, "Bairro Dois": {"n": 1, "custo": 2300}}, mi["bairros"]
+    assert round(mi["distancia_mediana"], 1) == 2.2 and mi["custo_q1"] <= mi["custo_mediano"] <= mi["custo_q3"]
+    assert len(sql("SELECT * FROM metricas_produto")) == 1 and "custo_mediano" not in mp and "mediana_mercado" not in mi
+    avaliador.registrar_metricas()                                    # 2x no mesmo dia: substitui, não duplica
+    assert len(sql("SELECT * FROM metricas_produto")) == len(sql("SELECT * FROM metricas_imovel")) == 1
+    # /metricas: cada modalidade mostra as suas, com a variação quando há dias anteriores
+    sql("INSERT INTO metricas_produto (busca_id, dia, ativos, novos, sumidos, alertas, boas, mediana_mercado) "
+        "VALUES (?, date('now','-3 hours','-8 days'), 3, 0, 0, 0, 0, 5000)", placa)
+    t = tb.tratar_comando(f"/metricas {placa}")
+    assert "Mercado (sem o teto): <b>R$ 6.000</b> (7 dias: +20%)" in t and "maior pechincha -42%" in t and "R$/m²" not in t, t
+    t = tb.tratar_comando(f"/metricas {ap}")
+    assert "Custo mensal mediano: <b>R$ 2.300</b>" in t and "Bairros: Bairro Um 2 (R$ 2.100)" in t and "Mercado" not in t, t
+    assert "Uso:" in tb.tratar_comando("/metricas") and "não existe" in tb.tratar_comando("/metricas 999")
+    # anúncio que sai do ar entra em `encerrados` com o que durou e o quanto baixou
+    db.upsert_anuncio(placa, {"url": "https://x/p-0", "list_id": 500, "preco": 3200, "titulo": "RTX 3090 24GB n0"})
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-2 days','-1 hour'), primeira_vez=datetime('now','-12 days') "
+        "WHERE busca_id=? AND titulo LIKE '%n0'", placa)
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-2 days','-1 hour'), primeira_vez=datetime('now','-6 days'), "
+        "data_postagem='' WHERE id=?", ids[0])
+    avaliador.registrar_metricas()
+    e = {r["tipo"]: dict(r) for r in sql("SELECT * FROM encerrados")}
+    assert (e["produto"]["preco_inicial"], e["produto"]["preco_final"], e["produto"]["mudancas_preco"],
+            e["produto"]["variante"], round(e["produto"]["dias_no_ar"])) == (3500, 3200, 1, "24gb", 10), e["produto"]
+    assert e["produto"]["custo_total"] is None and e["produto"]["pct_mercado"] is not None
+    assert (e["imovel"]["custo_total"], e["imovel"]["area"], e["imovel"]["bairro"], round(e["imovel"]["dias_no_ar"]),
+            e["imovel"]["variante"], e["imovel"]["pct_mercado"]) == (1900, 60, "Bairro Um", 4, None, None), e["imovel"]
+    assert dict(sql("SELECT * FROM metricas_produto ORDER BY dia DESC")[0])["sumidos"] == 1
+    r = db.resumo_encerrados(placa)
+    assert (r["n"], r["baixaram"], round(r["queda_media_pct"], 1)) == (1, 1, 8.6), r
+    assert "Saíram do ar em 30 dias: 1" in tb.tratar_comando(f"/metricas {placa}")
+    # voltou a aparecer: não está mais encerrado
+    db.upsert_anuncio(placa, {"url": "https://x/p-0", "list_id": 500, "preco": 3200, "titulo": "RTX 3090 24GB n0"})
+    avaliador.registrar_metricas()
+    assert [r["tipo"] for r in sql("SELECT tipo FROM encerrados")] == ["imovel"]
+    # imóvel que deixa de ser aprovado perde a ficha; apagar a busca leva métricas e encerrados
+    db.atualizar_busca(ap, {"filtros_extra": {"cidade": "Cidade Alfa", "quartos_min": 3}})
+    rodar(avaliador.processar_fila(None))
+    assert sql("SELECT COUNT(*) FROM imoveis")[0][0] == 0
+    db.deletar_busca(ap)
+    assert not sql("SELECT 1 FROM metricas_imovel") and not sql("SELECT 1 FROM encerrados")
+    # a faxina diária dispara a foto 1x/dia e apaga o que passou do prazo
+    sql("INSERT INTO metricas_produto (busca_id, dia, ativos) VALUES (?, date('now','-800 days'), 1)", placa)
+    chamadas = []
+    orig, avaliador.registrar_metricas = avaliador.registrar_metricas, lambda: chamadas.append(1)
+    try:
+        rodar(scheduler.ciclo())
+        rodar(scheduler.ciclo())
+    finally:
+        avaliador.registrar_metricas = orig
+    assert chamadas == [1] and not sql("SELECT 1 FROM metricas_produto WHERE dia < date('now','-730 days')")
+    # API: a série e o resumo vão junto das estatísticas da busca
+    import main
+    from fastapi.testclient import TestClient
+    main.USUARIO, main.SENHA = "u", "p"
+    c = TestClient(main.app)
+    st = c.get(f"/api/buscas/{placa}/stats", auth=("u", "p")).json()
+    assert [m["dia"] for m in st["metricas"]] == sorted(m["dia"] for m in st["metricas"]) and st["metricas"][-1]["preco_min"]
+    assert "dias_medio" in st["encerrados"]
+    assert c.get(f"/api/buscas/{placa}/resultados?ordem=preco", auth=("u", "p")).json()[0]["preco"] == 3200
+    # telas "Anúncios" e "Métricas": por modalidade, só o que vale a pena, com categoria e avaliação
+    ap2 = db.criar_busca({"nome": "aluguel 2", "tipo": "imovel", "termo": "", "estado": "go", "preco_max": 3000,
+                          "filtros_extra": {"cidade": "Cidade Alfa"}})
+    for i, cat in enumerate(("Apartamentos", "Casas")):
+        aid, _, _ = db.upsert_anuncio(ap2, _ap(lid=700 + i, aluguel=1500 + 100 * i, cat=cat))
+        db.atualizar_descricao(aid, ap2, f"Imóvel {i} com armários, sala ampla, cozinha planejada e garagem coberta.")
+    rodar(avaliador.processar_fila(None))
+    avaliador.registrar_metricas()
+    d = c.get("/api/anuncios?tipo=imovel", auth=("u", "p")).json()
+    assert [(x["nome"], x["n"]) for x in d["categorias"]] == [("Apartamentos (aluguel)", 1), ("Casas (aluguel)", 1)], d["categorias"]
+    assert len(d["anuncios"]) == 2 and all(a["busca_nome"] == "aluguel 2" and a["custo_total"] and a["score"] for a in d["anuncios"])
+    so_casas = c.get("/api/anuncios?tipo=imovel&categoria=Casas%20(aluguel)&ordem=custo", auth=("u", "p")).json()["anuncios"]
+    assert [a["categoria"] for a in so_casas] == ["Casas (aluguel)"]
+    prod = c.get("/api/anuncios?tipo=produto&ordem=preco", auth=("u", "p")).json()["anuncios"]
+    assert prod and all(a["busca_nome"] == "rtx 3090" and a["recomendacao"] != "IGNORAR" for a in prod), prod
+    assert not any(a["preco"] == 5600 for a in prod)                    # acima do teto (ignorado) não aparece
+    assert c.get("/api/anuncios?tipo=barco", auth=("u", "p")).status_code == 422
+    assert c.get("/api/anuncios", auth=("u", "x")).status_code == 401
+    mt = c.get("/api/metricas?tipo=imovel", auth=("u", "p")).json()
+    assert [b["nome"] for b in mt] == ["aluguel 2"] and mt[0]["atual"]["custo_mediano"] and mt[0]["antes"] is None, mt
+    assert isinstance(mt[0]["atual"]["bairros"], dict) and "dias_medio" in mt[0]["encerrados"]
+    mp = c.get("/api/metricas?tipo=produto", auth=("u", "p")).json()
+    assert mp[0]["atual"]["mediana_mercado"] == 6000 and mp[0]["antes"]["mediana_mercado"] == 5000, mp[0]
+    assert c.get("/api/metricas?tipo=carro", auth=("u", "p")).json() == []
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]

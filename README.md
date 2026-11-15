@@ -103,9 +103,30 @@ Telegram: `/add rtx 5060 max=1.900`, `/add rtx 3090 com defeito`,
 `/addaluguel estado=sp cidade=campinas bairro=centro,cambui quartos=2 vagas=1 max=3000 obs= aceita pet`,
 `/buscas`, `/top`, `/categorias <id>`,
 `/scan <id>`, `/pausar <id>`, `/del <id> sim`, `/help`.
-O painel web faz o mesmo e mostra o detalhe de cada avaliação. Produtos, carros
+`/metricas <id>` mostra a tendência de preço e oferta da busca.
+O painel web faz o mesmo e mostra o detalhe de cada avaliação. Ele tem três
+telas: **Buscas** (cada busca, com gráfico e ordenação), **Anúncios** (os ativos
+que valem a pena de todas as buscas da modalidade, filtrados pela categoria da
+OLX) e **Métricas** (a foto diária de cada busca, com a variação em 7 dias). Produtos, carros
 e imóveis ficam separados: abas no painel, blocos no `/buscas` e no `/top`, e o
 alerta de imóvel começa com "🏠 ALUGUEL".
+
+## O que fica guardado
+
+Além dos anúncios e das avaliações, o banco (SQLite, `data/bot.db`) guarda:
+
+- **Foto diária de cada busca**, numa tabela por modalidade, porque as métricas
+  são diferentes. Produto e carro (`metricas_produto`): mediana do mercado,
+  mediana e mínimo do que o filtro coletou, quantos cabem no teto, a maior
+  pechincha, com envio, particulares. Imóvel (`metricas_imovel`): custo total
+  mediano e faixa 25–75%, R$/m², área e distância medianas, quantos cabem no
+  teto e os 10 bairros com mais anúncios. Em comum: ativos, novos, saídos do ar,
+  alertas, boas opções e há quantos dias os anúncios estão no ar. Ficam 2 anos.
+- **Ficha do imóvel** (`imoveis`): custo total, condomínio, IPTU, área, quartos,
+  vagas, R$/m², distância e bairro em colunas, preenchidas na avaliação.
+- **Anúncios encerrados** (`encerrados`): de cada aprovado que saiu do ar, preço
+  inicial e final, quantas vezes mudou de preço, dias no ar, nota e se foi
+  alertado (mais a variante do produto ou a ficha do imóvel). Ficam 400 dias.
 
 ## Segurança
 
@@ -117,6 +138,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 104 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 105 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```

@@ -265,8 +265,9 @@ async def scan_agora(bid: int, _=Depends(verificar_auth)):
 
 @app.get("/api/buscas/{bid}/resultados")
 async def resultados(bid: int, recomendacao: Optional[str] = None,
-                     limite: int = 50, offset: int = 0, _=Depends(verificar_auth)):
-    return db.listar_resultados(bid, recomendacao, min(max(limite, 1), 1000), max(offset, 0))
+                     limite: int = 50, offset: int = 0, ordem: str = "nota",
+                     _=Depends(verificar_auth)):
+    return db.listar_resultados(bid, recomendacao, min(max(limite, 1), 1000), max(offset, 0), ordem)
 
 
 @app.get("/api/buscas/{bid}/categorias")
@@ -285,6 +286,29 @@ async def feedback(aid: int, dados: Feedback, _=Depends(verificar_auth)):
     if not db.registrar_feedback(aid, dados.gostou):
         raise HTTPException(404, "Anúncio não encontrado")
     return {"ok": True}
+
+
+_TIPOS = ("produto", "carro", "imovel")
+
+
+def _tipo(tipo: str) -> str:
+    if tipo not in _TIPOS:
+        raise HTTPException(422, "tipo deve ser produto, carro ou imovel")
+    return tipo
+
+
+@app.get("/api/anuncios")
+async def anuncios(tipo: str = "produto", categoria: Optional[str] = None, ordem: str = "nota",
+                   limite: int = 300, _=Depends(verificar_auth)):
+    """Anúncios ativos que valem a pena, de todas as buscas da modalidade."""
+    return {"categorias": db.categorias_ativas(_tipo(tipo)),
+            "anuncios": db.anuncios_ativos(tipo, categoria or None, ordem, min(max(limite, 1), 1000))}
+
+
+@app.get("/api/metricas")
+async def metricas(tipo: str = "produto", _=Depends(verificar_auth)):
+    """A última foto diária de cada busca da modalidade, com a de 7 dias antes."""
+    return db.painel_metricas(_tipo(tipo))
 
 
 @app.get("/api/buscas/{bid}/stats")

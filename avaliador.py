@@ -1183,7 +1183,7 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
         obs.append(f"Não informa {', '.join(faltam)} — confirme antes de visitar")
 
     # ── onde ──
-    sem_distancia = False
+    sem_distancia, d = False, None
     if ex.get("centro"):
         d, raio = distancia_km(item, item), ex.get("raio_km") or 0
         if d is not None:
@@ -1346,12 +1346,20 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
             + (" de tamanho parecido)" if r.get("tamanho") else ")") if pct is not None
             else " (sem referência de preço)")
     custo = f"{_brl(total)}" + ("" if venda else "/mês") + (f" ({detalhe})" if " + " in detalhe else "")
+    cidade, _, bairro = (item.get("local") or "").partition(", ")
     return Avaliacao(
         decisao="APROVADO", resumo=f"{titulo[:70]} — {custo}{base}",
         pros=pros, contras=contras, observacoes=obs, score=score,
         preco_vs_mercado_pct=pct, avaliacao_preco=avp, recomendacao=rec, alerta=alerta,
         referencia=escopo if pct is not None else "", custo=custo,
         motivo="; ".join(motivos) or "confere com o seu filtro",
+        ficha={"custo_total": total or None, "condominio": im["cond"] or None, "iptu": im["iptu"] or None,
+               "area": im["area"], "quartos": im["quartos"], "vagas": im["vagas"],
+               "custo_m2": round(total / im["area"], 2) if total and im["area"] else None,
+               "distancia_km": round(d, 2) if d is not None else None,
+               "cidade": cidade, "bairro": bairro,
+               "subtipo": m.group(1).strip() if (m := re.search(
+                   r"(?:^|· )Tipo: (?:Aluguel|Venda) - ([^·]+)", item.get("atributos") or "")) else None},
     ).model_dump()
 
 
@@ -1695,6 +1703,74 @@ def _estoque(item: dict) -> bool:
         return False
 
 
+# ── MÉTRICAS DO DIA ───────────────────────────────────────
+# 1x/dia, junto da faxina: uma linha por busca na tabela da MODALIDADE dela.
+# Produto: o que diz se é hora de comprar (mercado, o mais barato, quantos cabem no
+# teto, a maior pechincha). Imóvel: o que diz como está a oferta onde se quer morar
+# (custo total, R$/m², área, distância, por bairro). Em comum: oferta (ativos,
+# novos, sumidos), alertas e há quantos dias os anúncios estão no ar.
+
+def _mediana(vs):
+    vs = [v for v in vs if v is not None]
+    return round(statistics.median(vs), 2) if vs else None
+
+
+def _metricas_comuns(busca_id: int, rows: list[dict]) -> dict:
+    return {"ativos": len(rows), "novos": sum(1 for r in rows if r["novo"]),
+            "sumidos": db.sumidos_no_dia(busca_id),
+            "alertas": sum(1 for r in rows if r["novo"] and r["notificado"]),
+            "boas": sum(1 for r in rows if r["recomendacao"] == "COMPRAR")}
+
+
+def metricas_produto(busca: dict, rows: list[dict]) -> dict:
+    precos, teto = [r["preco"] for r in rows if r["preco"]], busca.get("preco_max") or 0
+    m = busca.get("mercado")
+    return {**_metricas_comuns(busca["id"], rows),
+            "mediana_mercado": m.get("mediana") if isinstance(m, dict) else None,
+            "mediana_filtro": _mediana(precos), "preco_min": min(precos, default=None),
+            "abaixo_do_teto": sum(1 for p in precos if p <= teto) if teto else None,
+            "melhor_pct": min((r["pct"] for r in rows if r["pct"] is not None), default=None),
+            "com_envio": sum(1 for r in rows if r["envio"] and r["envio"] != "sem_envio"),
+            "particulares": sum(1 for r in rows if r["vendedor"] == "particular"),
+            "dias_no_ar": _mediana([r["idade"] for r in rows])}
+
+
+def metricas_imovel(busca: dict, rows: list[dict]) -> dict:
+    custos, teto = [r["custo_total"] for r in rows if r["custo_total"]], busca.get("preco_max") or 0
+    q1, _, q3 = statistics.quantiles(custos, n=4) if len(custos) >= 2 else (None, None, None)
+    por_bairro: dict[str, list] = {}
+    for r in rows:
+        if r["bairro"] and r["custo_total"]:
+            por_bairro.setdefault(r["bairro"], []).append(r["custo_total"])
+    bairros = {b: {"n": len(v), "custo": _mediana(v)}
+               for b, v in sorted(por_bairro.items(), key=lambda x: -len(x[1]))[:10]}
+    return {**_metricas_comuns(busca["id"], rows),
+            "custo_mediano": _mediana(custos), "custo_q1": q1 and round(q1, 2), "custo_q3": q3 and round(q3, 2),
+            "m2_mediano": _mediana([r["custo_m2"] for r in rows]),
+            "area_mediana": _mediana([r["area"] for r in rows]),
+            "distancia_mediana": _mediana([r["distancia_km"] for r in rows]),
+            "dentro_do_teto": sum(1 for c in custos if c <= teto) if teto else None,
+            "sem_distancia": sum(1 for r in rows if r["distancia_km"] is None)
+            if _extras(busca).get("centro") else None,
+            "dias_no_ar": _mediana([r["idade"] for r in rows]),
+            "bairros": json.dumps(bairros, ensure_ascii=False)}
+
+
+def registrar_metricas():
+    """Encerra os que saíram do ar e grava a foto do dia de cada busca."""
+    novos = db.registrar_encerrados()
+    db.salvar_variantes([(v, e["id"]) for e in novos
+                         if e["tipo"] != "imovel" and (v := variante(e["titulo"], e["atributos"]))])
+    buscas = db.listar_buscas()
+    for b in buscas:
+        rows = db.ativos_para_metricas(b["id"])
+        if b["tipo"] == "imovel":
+            db.salvar_metricas("metricas_imovel", b["id"], metricas_imovel(b, rows))
+        else:
+            db.salvar_metricas("metricas_produto", b["id"], metricas_produto(b, rows))
+    logger.info(f"métricas do dia gravadas: {len(buscas)} buscas; {len(novos)} anúncios encerrados")
+
+
 ultimo_processamento: str | None = None
 # ponytail: teto fixo por busca e passada; o 1º scan de uma busca ampla (ou um
 # bug, como o fuzz que gravou 50 buscas-lixo e mandou 170 alertas) não vira
@@ -1731,6 +1807,9 @@ async def processar_fila(notifier=None):
                     logger.exception(f"falha avaliando anúncio {item['anuncio_id']}")
                     db.incrementar_tentativas(item["fila_id"])
             db.salvar_avaliacoes([(it["fila_id"], it["anuncio_id"], av) for it, av in salvar])
+            db.salvar_fichas([(it["anuncio_id"], av["ficha"]) for it, av in salvar if av.get("ficha")],
+                             [it["anuncio_id"] for it, av in salvar
+                              if it.get("tipo") == "imovel" and not av.get("ficha")])
 
             for item, av in salvar:
                 if item["prioridade"] < 0:

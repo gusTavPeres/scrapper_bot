@@ -84,7 +84,8 @@ function handleWS(msg) {
 let _debounceTimer = null;
 function debounceResultados() {
   clearTimeout(_debounceTimer);
-  _debounceTimer = setTimeout(() => carregarResultados(buscaAtiva), 2000);
+  // só na visão de buscas: nas telas Anúncios/Métricas o evento não pode trocar a tela
+  _debounceTimer = setTimeout(() => { if (visao === "buscas") carregarResultados(buscaAtiva); }, 2000);
 }
 
 // ── STATUS ────────────────────────────────────────────────
@@ -105,7 +106,7 @@ async function carregarBuscas(recarregarAberta = true) {
     if (buscaAtiva && !buscas.some(b => b.id == buscaAtiva)) {   // apagada (ex.: pelo Telegram)
       buscaAtiva = null;
       voltarLista();
-      document.getElementById("main-area").innerHTML =
+      if (visao === "buscas") document.getElementById("main-area").innerHTML =
         '<div class="welcome-screen"><div class="welcome-icon">◈</div><h2>Busca removida.</h2></div>';
     } else if (buscaAtiva && recarregarAberta) {
       debounceResultados();
@@ -171,13 +172,52 @@ async function selecionarBusca(id) {
 
 let filtroAtivo = null;
 
+// ordenações: as de imóvel usam a ficha guardada (distância, custo total, R$/m², área)
+const ORDENS = {
+  imovel: [["nota", "Melhor nota"], ["perto", "Mais perto"], ["custo", "Menor custo total"],
+           ["m2", "Menor R$/m²"], ["area", "Maior área"], ["recente", "Mais novos"]],
+  outros: [["nota", "Melhor nota"], ["preco", "Menor preço"], ["recente", "Mais novos"]],
+};
+let ordemAtiva = "nota";
+
+function mudarOrdem(bid, ordem) {
+  ordemAtiva = ordem;
+  carregarResultados(bid);
+}
+
+// cartões de resumo: cada modalidade mostra as SUAS métricas (última foto diária)
+function cartoesDeMetricas(busca, stats) {
+  const m = (stats.metricas || []).at(-1) || {};
+  const enc = stats.encerrados || {};
+  const cartao = (rotulo, valor, cls = "") =>
+    `<div class="stat-card"><div class="stat-label">${rotulo}</div>
+       <div class="stat-value ${cls}" style="font-size:18px">${valor}</div></div>`;
+  const dias = v => v != null ? Number(v).toFixed(0) + " d" : "—";
+  if (busca.tipo === "imovel") {
+    return cartao("NO FILTRO", Number(stats.total) || 0, "accent")
+      + cartao("BOAS OPÇÕES", Number(stats.qtd_comprar) || 0, "green")
+      + cartao("CUSTO MEDIANO", brl(m.custo_mediano))
+      + cartao("R$/m²", m.m2_mediano ? brl(m.m2_mediano) : "—")
+      + cartao("DISTÂNCIA MEDIANA", m.distancia_mediana != null ? Number(m.distancia_mediana).toFixed(1).replace(".", ",") + " km" : "—")
+      + cartao("SAEM DO AR EM", dias(enc.dias_medio));
+  }
+  return cartao("DO PRODUTO", Number(stats.total) || 0, "accent")
+    + cartao("COMPRAR", Number(stats.qtd_comprar) || 0, "green")
+    + cartao("VER", Number(stats.qtd_ver) || 0, "yellow")
+    + cartao("MERCADO", brl(m.mediana_mercado || stats.preco_medio))
+    + cartao("MAIS BARATO", brl(m.preco_min))
+    + cartao("SAEM DO AR EM", dias(enc.dias_medio));
+}
+
 async function carregarResultados(bid, rec = filtroAtivo) {
   filtroAtivo = rec;
   const busca = buscas.find(b => b.id == bid);
   if (!busca) return;
+  const ordens = ORDENS[busca.tipo === "imovel" ? "imovel" : "outros"];
+  if (!ordens.some(([o]) => o === ordemAtiva)) ordemAtiva = "nota";
 
   const [lista, stats] = await Promise.all([
-    api("GET", `/buscas/${bid}/resultados?limite=300${rec ? '&recomendacao=' + rec : ''}`),
+    api("GET", `/buscas/${bid}/resultados?limite=300&ordem=${ordemAtiva}${rec ? '&recomendacao=' + rec : ''}`),
     api("GET", `/buscas/${bid}/stats`),
   ]);
   resultados = lista;
@@ -201,22 +241,11 @@ async function carregarResultados(bid, rec = filtroAtivo) {
         </div>
       </div>
 
-      <div class="stats-row">
-        <div class="stat-card"><div class="stat-label">DO PRODUTO</div>
-          <div class="stat-value accent">${Number(stats.total) || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">COMPRAR</div>
-          <div class="stat-value green">${Number(stats.qtd_comprar) || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">VER</div>
-          <div class="stat-value yellow">${Number(stats.qtd_ver) || 0}</div></div>
-        <div class="stat-card"><div class="stat-label">SCORE MÉDIO</div>
-          <div class="stat-value">${stats.score_medio ? Number(stats.score_medio).toFixed(1) : '—'}</div></div>
-        <div class="stat-card"><div class="stat-label">PREÇO MÉDIO</div>
-          <div class="stat-value" style="font-size:18px">${brl(stats.preco_medio)}</div></div>
-      </div>
+      <div class="stats-row">${cartoesDeMetricas(busca, stats)}</div>
 
       <div class="charts-row">
         <div class="chart-card">
-          <div class="chart-title">HISTÓRICO DE PREÇOS (30 DIAS)</div>
+          <div class="chart-title">${busca.tipo === "imovel" ? "CUSTO MENSAL MEDIANO (POR DIA)" : "MEDIANA DO MERCADO (POR DIA)"}</div>
           <canvas id="chart-precos" height="140"></canvas>
         </div>
         <div class="chart-card">
@@ -231,7 +260,10 @@ async function carregarResultados(bid, rec = filtroAtivo) {
                   onclick="carregarResultados(${Number(bid)}, ${r ? "'" + r + "'" : null})">
             ${r || 'Todos'}
           </button>`).join('')}
-        <span style="color:var(--text3);font-size:12px;margin-left:auto">${lista.length} anúncios</span>
+        <select class="filtro-btn" style="margin-left:auto;width:auto" onchange="mudarOrdem(${Number(bid)}, this.value)">
+          ${ordens.map(([o, nome]) => `<option value="${o}" ${o === ordemAtiva ? "selected" : ""}>${nome}</option>`).join("")}
+        </select>
+        <span style="color:var(--text3);font-size:12px">${lista.length} anúncios</span>
       </div>
 
       <div class="resultados-grid" id="resultados-grid">
@@ -241,8 +273,148 @@ async function carregarResultados(bid, rec = filtroAtivo) {
       </div>
     </div>`;
 
-  renderChartPrecos(stats.historico_precos || []);
+  // a série diária da modalidade; busca recém-criada (sem foto ainda) usa o histórico de preços
+  const campo = busca.tipo === "imovel" ? "custo_mediano" : "mediana_mercado";
+  const serie = (stats.metricas || []).filter(m => m[campo]).map(m => ({ dia: m.dia, preco_medio: m[campo] }));
+  renderChartPrecos(serie.length >= 2 ? serie.reverse() : (stats.historico_precos || []));
   renderChartScores(stats.distribuicao_scores || []);
+}
+
+// ── VISÕES: Buscas · Anúncios (todas as buscas da modalidade) · Métricas ──
+
+let visao = "buscas", categoriaAtiva = "", ordemGeral = "nota";
+
+function botoesDeModalidade(funcao) {
+  return `<div class="filtros-row">${MODALIDADES.filter(([t]) => buscas.some(b => b.tipo === t)).map(([t, nome]) => `
+    <button class="filtro-btn ${t === modalidade ? 'ativo' : ''}" onclick="${funcao}('${t}')">${nome}</button>`).join("")}</div>`;
+}
+
+function abrirVisao(v) {
+  visao = v;
+  for (const n of ["buscas", "anuncios", "metricas"])
+    document.getElementById("nav-" + n).classList.toggle("ativo", n === v);
+  document.body.classList.toggle("sem-lista", v !== "buscas");
+  if (v === "anuncios") return carregarAnuncios();
+  if (v === "metricas") return carregarMetricas();
+  if (buscaAtiva) return selecionarBusca(buscaAtiva);
+  document.getElementById("main-area").innerHTML =
+    '<div class="welcome-screen"><div class="welcome-icon">◈</div><h2>Escolha uma busca na lista.</h2></div>';
+}
+
+function trocarModalidadeDaVisao(tipo) {
+  modalidade = tipo;
+  localStorage.setItem("modalidade", tipo);
+  categoriaAtiva = "";
+  renderSidebar();
+  abrirVisao(visao);
+}
+
+async function carregarAnuncios(categoria = categoriaAtiva, ordem = ordemGeral) {
+  categoriaAtiva = categoria; ordemGeral = ordem;
+  const ordens = ORDENS[modalidade === "imovel" ? "imovel" : "outros"];
+  if (!ordens.some(([o]) => o === ordemGeral)) ordemGeral = "nota";
+  const d = await api("GET", `/anuncios?tipo=${modalidade}&ordem=${ordemGeral}`
+                             + (categoriaAtiva ? "&categoria=" + encodeURIComponent(categoriaAtiva) : ""));
+  resultados = d.anuncios;                                   // o detalhe do cartão lê daqui
+  const total = d.categorias.reduce((s, c) => s + c.n, 0);
+  document.getElementById("main-area").innerHTML = `
+    <div class="busca-detalhe">
+      <div class="detalhe-nome">Anúncios ativos</div>
+      <div class="detalhe-termo mono">os que valem a pena, de todas as buscas da modalidade, com a avaliação</div>
+      ${botoesDeModalidade("trocarModalidadeDaVisao")}
+      <div class="filtros-row" id="chips-categoria">
+        <button class="filtro-btn ${categoriaAtiva ? '' : 'ativo'}" data-cat="">Todas <span class="hint">${total}</span></button>
+        ${d.categorias.map(c => `<button class="filtro-btn ${c.nome === categoriaAtiva ? 'ativo' : ''}" data-cat="${esc(c.nome)}">
+            ${esc(c.nome)} <span class="hint">${Number(c.n)}${c.boas ? " · ▲" + Number(c.boas) : ""}</span></button>`).join("")}
+        <select class="filtro-btn" style="margin-left:auto;width:auto" onchange="carregarAnuncios(categoriaAtiva, this.value)">
+          ${ordens.map(([o, nome]) => `<option value="${o}" ${o === ordemGeral ? "selected" : ""}>${nome}</option>`).join("")}
+        </select>
+        <span style="color:var(--text3);font-size:12px">${d.anuncios.length} anúncios</span>
+      </div>
+      <div class="resultados-grid">
+        ${d.anuncios.length ? d.anuncios.map(renderCard).join("")
+          : '<div class="empty-state" style="grid-column:1/-1">Nenhum anúncio ativo nesta modalidade.</div>'}
+      </div>
+    </div>`;
+  document.querySelectorAll("#chips-categoria button[data-cat]").forEach(b =>
+    b.addEventListener("click", () => carregarAnuncios(b.dataset.cat)));
+}
+
+// colunas da tabela de métricas: [título, função(busca) -> texto]. Cada modalidade tem as suas
+const num = v => v == null ? "—" : Number(v).toLocaleString("pt-BR", { maximumFractionDigits: 1 });
+function variacao(b, campo) {
+  const a = b.atual?.[campo], x = b.antes?.[campo];
+  if (!a || !x) return "";
+  const pct = Math.round(100 * (a - x) / x);
+  return ` <span class="${pct < 0 ? 'pct-bom' : pct > 0 ? 'pct-caro' : ''}">${pct > 0 ? "+" : ""}${pct}%</span>`;
+}
+const COLUNAS_COMUNS = [
+  ["Ativos", b => num(b.atual.ativos)], ["Novos", b => num(b.atual.novos)],
+  ["Boas", b => num(b.atual.boas)], ["Alertas", b => num(b.atual.alertas)],
+];
+const COLUNAS = {
+  imovel: [...COLUNAS_COMUNS,
+    ["Custo mediano", b => brl(b.atual.custo_mediano) + variacao(b, "custo_mediano")],
+    ["Faixa (25–75%)", b => b.atual.custo_q1 ? brl(b.atual.custo_q1) + " – " + brl(b.atual.custo_q3) : "—"],
+    ["R$/m²", b => (b.atual.m2_mediano ? brl(b.atual.m2_mediano) : "—") + variacao(b, "m2_mediano")],
+    ["Área", b => b.atual.area_mediana ? num(b.atual.area_mediana) + " m²" : "—"],
+    ["Distância", b => b.atual.distancia_mediana != null ? num(b.atual.distancia_mediana) + " km" : "—"],
+    ["No teto", b => num(b.atual.dentro_do_teto)],
+    ["Dias no ar", b => num(b.atual.dias_no_ar)],
+    ["Duram (dias)", b => num(b.encerrados?.dias_medio)],
+  ],
+  outros: [...COLUNAS_COMUNS,
+    ["Mercado", b => brl(b.atual.mediana_mercado) + variacao(b, "mediana_mercado")],
+    ["Seu teto", b => brl(b.preco_max)],
+    ["Mais barato", b => brl(b.atual.preco_min)],
+    ["No teto", b => num(b.atual.abaixo_do_teto)],
+    ["Maior pechincha", b => b.atual.melhor_pct != null ? b.atual.melhor_pct + "%" : "—"],
+    ["Com envio", b => num(b.atual.com_envio)],
+    ["Dias no ar", b => num(b.atual.dias_no_ar)],
+    ["Duram (dias)", b => num(b.encerrados?.dias_medio)],
+    ["Baixaram o preço", b => num(b.encerrados?.baixaram)],
+  ],
+};
+
+async function carregarMetricas() {
+  const dados = await api("GET", `/metricas?tipo=${modalidade}`);
+  const com = dados.filter(b => b.atual);
+  const colunas = COLUNAS[modalidade === "imovel" ? "imovel" : "outros"];
+  const soma = campo => com.reduce((s, b) => s + (Number(b.atual[campo]) || 0), 0);
+  const cartao = (rotulo, valor, cls = "") =>
+    `<div class="stat-card"><div class="stat-label">${rotulo}</div><div class="stat-value ${cls}">${valor}</div></div>`;
+  const bairros = modalidade !== "imovel" ? "" : com.filter(b => b.atual.bairros && Object.keys(b.atual.bairros).length).map(b => `
+      <div class="chart-card" style="margin-top:16px">
+        <div class="chart-title">BAIRROS — ${esc(b.nome)}</div>
+        <table class="tabela-metricas"><thead><tr><th>Bairro</th><th>Anúncios</th><th>Custo mediano</th></tr></thead>
+        <tbody>${Object.entries(b.atual.bairros).map(([nome, x]) =>
+          `<tr><td>${esc(nome)}</td><td>${Number(x.n)}</td><td>${brl(x.custo)}</td></tr>`).join("")}</tbody></table>
+      </div>`).join("");
+  document.getElementById("main-area").innerHTML = `
+    <div class="busca-detalhe">
+      <div class="detalhe-nome">Métricas</div>
+      <div class="detalhe-termo mono">a foto diária de cada busca${com[0] ? " · " + esc(com[0].atual.dia) : ""} · a variação compara com 7 dias antes</div>
+      ${botoesDeModalidade("trocarModalidadeDaVisao")}
+      <div class="stats-row">
+        ${cartao("BUSCAS", dados.length, "accent")}${cartao("ANÚNCIOS ATIVOS", soma("ativos"))}
+        ${cartao("NOVOS HOJE", soma("novos"))}${cartao("BOAS OPÇÕES", soma("boas"), "green")}
+        ${cartao("ALERTAS HOJE", soma("alertas"), "yellow")}
+        ${cartao("SAÍRAM EM 30 DIAS", dados.reduce((s, b) => s + (b.encerrados?.n || 0), 0))}
+      </div>
+      <div class="chart-card" style="margin-top:16px;overflow-x:auto">
+        ${com.length ? `<table class="tabela-metricas">
+          <thead><tr><th>Busca</th>${colunas.map(([t]) => `<th>${t}</th>`).join("")}</tr></thead>
+          <tbody>${com.map(b => `<tr onclick="abrirBuscaDaTabela(${Number(b.id)})">
+            <td>${esc(b.nome)}</td>${colunas.map(([, f]) => `<td>${f(b)}</td>`).join("")}</tr>`).join("")}</tbody>
+        </table>` : '<div class="empty-state">Ainda sem métricas: a 1ª foto sai na faxina diária.</div>'}
+      </div>
+      ${bairros}
+    </div>`;
+}
+
+function abrirBuscaDaTabela(bid) {
+  buscaAtiva = bid;
+  abrirVisao("buscas");
 }
 
 function voltarLista() {
@@ -279,7 +451,13 @@ function renderCard(a) {
           <div class="anuncio-titulo">${esc(a.titulo || 'Sem título')}</div>
           <div class="score-badge ${scoreClass}">${a.feedback === 1 ? '👍' : a.feedback === 0 ? '👎' : (score ?? '?')}</div>
         </div>
-        <div class="anuncio-preco">${brl(a.preco)}${pctHtml}</div>
+        ${a.busca_nome ? `<div class="anuncio-busca">${esc(a.busca_nome)}</div>` : ""}
+        <div class="anuncio-preco">${a.custo_total ? brl(a.custo_total) + (/aluguel/.test(a.categoria || "") ? "/mês" : "") : brl(a.preco)}${pctHtml}</div>
+        ${a.custo_total ? `<div class="anuncio-meta">${[
+            a.quartos != null && a.quartos + " qto(s)", a.area && Math.round(a.area) + " m²",
+            a.vagas != null && a.vagas + " vaga(s)", a.custo_m2 && brl(a.custo_m2) + "/m²",
+            a.distancia_km != null && "a " + Number(a.distancia_km).toFixed(1).replace(".", ",") + " km",
+          ].filter(Boolean).map(esc).join(" · ")}</div>` : ""}
         <div class="anuncio-meta">${esc(a.local)}${a.categoria && /aluguel|venda/.test(a.categoria) ? "" : " · " + esc(a.envio)}${vend}</div>
         <a class="anuncio-link" href="${urlSegura(a.url)}" target="_blank" rel="noopener noreferrer"
            onclick="event.stopPropagation()">Abrir anúncio na OLX ↗</a>
@@ -289,7 +467,7 @@ function renderCard(a) {
     ${a.alerta === 'negociar' ? '<div class="anuncio-rec rec-negociar">VALE NEGOCIAR</div>'
       : a.alerta === 'suspeita' ? '<div class="anuncio-rec rec-negociar">PECHINCHA SUSPEITA</div>'
       : a.alerta === 'novo' ? '<div class="anuncio-rec rec-negociar">NOVO NO FILTRO</div>'
-      : rec ? `<div class="anuncio-rec rec-${rec.toLowerCase()}">${rec}</div>` : ''}
+      : rec ? `<div class="anuncio-rec rec-${rec.toLowerCase()}">${a.custo_total && rec === "COMPRAR" ? "BOA OPÇÃO" : rec}</div>` : ''}
   </div>`;
 }
 
@@ -319,7 +497,7 @@ function verDetalhe(anuncioId) {
       <div class="detalhe-preco-row">
         <div class="detalhe-preco-val">${brl(item.preco)}</div>
         ${pctHtml}
-        <span class="badge badge-${esc(rec || 'pendente')}" style="margin-left:auto">${item.alerta === 'negociar' ? 'VALE NEGOCIAR' : item.alerta === 'suspeita' ? 'PECHINCHA SUSPEITA' : item.alerta === 'novo' ? 'NOVO NO FILTRO' : esc(item.recomendacao || 'SEM ANÁLISE')}</span>
+        <span class="badge badge-${esc(rec || 'pendente')}" style="margin-left:auto">${item.alerta === 'negociar' ? 'VALE NEGOCIAR' : item.alerta === 'suspeita' ? 'PECHINCHA SUSPEITA' : item.alerta === 'novo' ? 'NOVO NO FILTRO' : item.custo_total && item.recomendacao === 'COMPRAR' ? 'BOA OPÇÃO' : esc(item.recomendacao || 'SEM ANÁLISE')}</span>
         ${item.score ? `<span class="mono" style="font-size:20px;font-weight:700">${Number(item.score)}/10</span>` : ''}
       </div>
       <div>

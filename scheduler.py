@@ -904,7 +904,8 @@ async def ciclo(timeout_busca: float = 900):
     if time.monotonic() >= max(_canario_proximo, _olx_pausa_ate):
         await _canario()
     await avaliador.processar_fila(notifier)
-    db.manutencao_diaria()
+    if db.manutencao_diaria():
+        avaliador.registrar_metricas()
     if buscas:
         _vigiar_ram()
 

@@ -680,3 +680,23 @@ textarea { resize: vertical; min-height: 70px; }
 .aba-modalidade.ativa { color: var(--accent); border-color: var(--accent); }
 .anuncio-link { display: inline-block; margin-top: 4px; font-size: 12px; color: var(--accent); text-decoration: none; }
 .anuncio-link:hover { text-decoration: underline; }
+
+/* navegação entre as visões e a tabela de métricas */
+.header-nav { display: flex; gap: 4px; }
+.nav-btn {
+  padding: 6px 14px; font-size: 13px; cursor: pointer; background: transparent;
+  color: var(--text2); border: 1px solid transparent; border-radius: var(--radius);
+}
+.nav-btn:hover { color: var(--accent); }
+.nav-btn.ativo { color: var(--accent); border-color: var(--accent); }
+body.sem-lista .layout { grid-template-columns: 1fr; }
+body.sem-lista .sidebar { display: none; }
+body.sem-lista .main-area { display: block; }
+.anuncio-busca { font-size: 11px; color: var(--text3); margin-top: 2px; }
+.tabela-metricas { width: 100%; border-collapse: collapse; font-size: 12px; }
+.tabela-metricas th, .tabela-metricas td { padding: 8px 10px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); }
+.tabela-metricas th { color: var(--text3); font-weight: 600; font-size: 11px; }
+.tabela-metricas th:first-child, .tabela-metricas td:first-child { text-align: left; }
+.tabela-metricas tbody tr[onclick] { cursor: pointer; }
+.tabela-metricas tbody tr[onclick]:hover { background: rgba(91,141,238,.08); }
+@media (max-width: 700px) { .header-title { display: none; } .nav-btn { padding: 6px 8px; } }

@@ -61,6 +61,8 @@ class Avaliacao(BaseModel):
     referencia:          Literal["", "teto", "mercado", "bairro", "cidade"] = ""
     # imóvel: "R$ 3.264/mês (aluguel R$ 2.350 + cond. R$ 500 + IPTU R$ 414)" (não vai p/ o banco)
     custo:               str = ""
+    # imóvel: a ficha em números (custo total, área, distância...) -> tabela `imoveis`
+    ficha:               dict = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def coerencia_recomendacao(self):

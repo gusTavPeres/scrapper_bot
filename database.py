@@ -147,6 +147,64 @@ def init_db():
         );
         -- 👍/👎 do usuário. Guarda CÓPIA do texto: o aprendizado sobrevive à
         -- remoção da busca/anúncio (anuncio_id vira NULL)
+        -- ficha do imóvel em colunas (preenchida na avaliação): o painel filtra e
+        -- ordena por elas e as métricas diárias saem daqui, sem reler o texto
+        CREATE TABLE IF NOT EXISTS imoveis (
+            anuncio_id   INTEGER PRIMARY KEY REFERENCES anuncios(id) ON DELETE CASCADE,
+            custo_total  REAL,      -- aluguel + condomínio + IPTU (ou o preço, em venda)
+            condominio   REAL, iptu REAL,
+            area         REAL, quartos INTEGER, vagas INTEGER,
+            custo_m2     REAL,
+            distancia_km REAL,      -- ao ponto de referência da busca (NULL = não medida)
+            cidade       TEXT, bairro TEXT,
+            subtipo      TEXT       -- "apartamento padrão", "casa em rua pública", "kitchenette"...
+        );
+        -- foto diária de cada busca: uma tabela por modalidade, porque o que importa
+        -- num produto (mercado, pechinchas, envio) não é o que importa num aluguel
+        -- (custo total, R$/m², distância, bairros)
+        CREATE TABLE IF NOT EXISTS metricas_produto (
+            busca_id        INTEGER NOT NULL REFERENCES buscas(id) ON DELETE CASCADE,
+            dia             TEXT NOT NULL,         -- data de Brasília
+            ativos          INTEGER, novos INTEGER, sumidos INTEGER,
+            alertas         INTEGER, boas INTEGER,  -- boas = COMPRAR ativos
+            mediana_mercado REAL,      -- a busca SEM o teto (o mercado de verdade)
+            mediana_filtro  REAL,      -- os que o filtro coletou
+            preco_min       REAL,
+            abaixo_do_teto  INTEGER,
+            melhor_pct      INTEGER,   -- o mais abaixo do mercado, em %
+            com_envio       INTEGER, particulares INTEGER,
+            dias_no_ar      REAL,      -- mediana dos ativos
+            PRIMARY KEY (busca_id, dia)
+        );
+        CREATE TABLE IF NOT EXISTS metricas_imovel (
+            busca_id          INTEGER NOT NULL REFERENCES buscas(id) ON DELETE CASCADE,
+            dia               TEXT NOT NULL,
+            ativos            INTEGER, novos INTEGER, sumidos INTEGER,
+            alertas           INTEGER, boas INTEGER,
+            custo_mediano     REAL, custo_q1 REAL, custo_q3 REAL,
+            m2_mediano        REAL,     -- R$/m² do custo total
+            area_mediana      REAL,
+            distancia_mediana REAL,
+            dentro_do_teto    INTEGER,
+            sem_distancia     INTEGER,
+            dias_no_ar        REAL,
+            bairros           TEXT,     -- JSON {bairro: {"n": .., "custo": mediana}}, os 10 com mais anúncios
+            PRIMARY KEY (busca_id, dia)
+        );
+        -- o que aconteceu com cada anúncio aprovado que saiu do ar (o anúncio em si
+        -- é apagado depois; isto fica 400 dias): quanto durou, quanto baixou
+        CREATE TABLE IF NOT EXISTS encerrados (
+            anuncio_id     INTEGER PRIMARY KEY,
+            busca_id       INTEGER NOT NULL REFERENCES buscas(id) ON DELETE CASCADE,
+            tipo           TEXT, titulo TEXT, local TEXT,
+            preco_inicial  REAL, preco_final REAL, mudancas_preco INTEGER,
+            publicado_em   TEXT, visto_ate TEXT, dias_no_ar REAL,
+            score          INTEGER, recomendacao TEXT, alertado INTEGER,
+            variante       TEXT, pct_mercado INTEGER,                    -- produto
+            custo_total    REAL, area REAL, quartos INTEGER,             -- imóvel
+            bairro         TEXT, distancia_km REAL
+        );
+        CREATE INDEX IF NOT EXISTS idx_encerrados_busca ON encerrados(busca_id, visto_ate);
         -- centro de cada bairro (geocodificado 1x); lat NULL = não encontrado
         CREATE TABLE IF NOT EXISTS locais (
             chave TEXT PRIMARY KEY, lat REAL, lon REAL
@@ -209,14 +267,19 @@ def _migrar_v1(conn):
                         SELECT id, busca_id, -1 FROM anuncios""")
 
 
-def manutencao_diaria():
-    """1x/dia: apaga o que não serve mais e faz backup consistente (VACUUM INTO
-    em data/bot.db.bak). Descartado não visto há 30 dias e qualquer anúncio não
-    visto há 180 saem — antes o banco só crescia (8,8 mil anúncios, 97% lixo).
-    Anúncio com 👍/👎 fica: o classificador guarda cópia, mas o painel mostra."""
+def manutencao_diaria() -> bool:
+    """1x/dia (True quando rodou): apaga o que não serve mais e faz backup
+    consistente (VACUUM INTO em data/bot.db.bak). Descartado não visto há 30 dias
+    e qualquer anúncio não visto há 180 saem — antes o banco só crescia (8,8 mil
+    anúncios, 97% lixo). Anúncio com 👍/👎 fica: o classificador guarda cópia, mas
+    o painel mostra. Métricas ficam 2 anos; anúncios encerrados, 400 dias."""
     bak = DB_PATH.with_suffix(".db.bak")
     if bak.exists() and 0 <= time.time() - bak.stat().st_mtime < 86400:   # futuro = relógio voltou
-        return
+        return False
+    with get_conn() as conn:
+        conn.execute("DELETE FROM encerrados WHERE visto_ate < datetime('now','-400 days')")
+        for tabela in ("metricas_produto", "metricas_imovel"):
+            conn.execute(f"DELETE FROM {tabela} WHERE dia < date('now','-730 days')")
     with get_conn() as conn:
         apagados = conn.execute("""
             DELETE FROM anuncios WHERE id NOT IN (SELECT anuncio_id FROM feedback
@@ -233,6 +296,189 @@ def manutencao_diaria():
     ram = f"; RAM {r} MB" if (r := ram_mb()) else ""     # tendência visível sem ferramenta
     logger.info(f"faxina diária: {apagados} anúncios velhos apagados; backup {bak.name} "
                 f"({bak.stat().st_size // 1024} KB){ram}")
+    return True
+
+
+# ── MÉTRICAS, FICHAS E ENCERRADOS ─────────────────────────
+
+_CAMPOS_FICHA = ("custo_total", "condominio", "iptu", "area", "quartos", "vagas", "custo_m2",
+                 "distancia_km", "cidade", "bairro", "subtipo")
+
+
+def salvar_fichas(fichas: list[tuple[int, dict]], sem_ficha: list[int] = ()):
+    """Fichas de imóvel da leva avaliada; `sem_ficha` = anúncios que deixaram de
+    ser aprovados (a ficha velha sairia nas métricas)."""
+    with get_conn() as conn:
+        conn.executemany(
+            f"INSERT OR REPLACE INTO imoveis (anuncio_id, {', '.join(_CAMPOS_FICHA)}) "
+            f"VALUES (?, {', '.join('?' * len(_CAMPOS_FICHA))})",
+            [(aid, *(f.get(k) for k in _CAMPOS_FICHA)) for aid, f in fichas])
+        conn.executemany("DELETE FROM imoveis WHERE anuncio_id=?", [(a,) for a in sem_ficha])
+
+
+def hoje() -> str:
+    """Data de Brasília (o dia das métricas)."""
+    with get_conn() as conn:
+        return conn.execute("SELECT date('now','-3 hours')").fetchone()[0]
+
+
+_IDADE = "julianday('now') - julianday(COALESCE(datetime(NULLIF(a.data_postagem,'')), a.primeira_vez))"
+
+
+def ativos_para_metricas(busca_id: int) -> list[dict]:
+    """Anúncios ativos da busca que valem a pena (aprovados e não ignorados: fora
+    o que passou do teto, o golpe e o produto com defeito grave), com o que as
+    métricas do dia usam."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(f"""
+            SELECT a.preco, a.envio, a.vendedor, a.notificado,
+                   (a.primeira_vez >= datetime('now','-1 day')) AS novo, {_IDADE} AS idade,
+                   an.recomendacao, an.preco_vs_mercado_pct AS pct,
+                   im.custo_total, im.area, im.custo_m2, im.distancia_km, im.bairro
+            FROM anuncios a JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
+                 AND an.recomendacao != 'IGNORAR'
+            LEFT JOIN imoveis im ON im.anuncio_id = a.id
+            WHERE a.busca_id=? AND a.ultima_vez >= datetime('now','-2 days')""", (busca_id,))]
+
+
+def salvar_metricas(tabela: str, busca_id: int, m: dict):
+    assert tabela in ("metricas_produto", "metricas_imovel")
+    campos = ["busca_id", "dia", *m]
+    with get_conn() as conn:
+        conn.execute(f"INSERT OR REPLACE INTO {tabela} ({', '.join(campos)}) "
+                     f"VALUES ({', '.join('?' * len(campos))})", (busca_id, hoje(), *m.values()))
+
+
+def metricas_da_busca(busca_id: int, dias: int = 60) -> list[dict]:
+    """A série diária da busca (a mais antiga primeiro), da tabela da modalidade dela."""
+    with get_conn() as conn:
+        b = conn.execute("SELECT tipo FROM buscas WHERE id=?", (busca_id,)).fetchone()
+        if not b:
+            return []
+        tabela = "metricas_imovel" if b["tipo"] == "imovel" else "metricas_produto"
+        rows = conn.execute(f"SELECT * FROM {tabela} WHERE busca_id=? ORDER BY dia DESC LIMIT ?",
+                            (busca_id, dias)).fetchall()
+        return [_row_to_dict(r) for r in reversed(rows)]
+
+
+_ATIVO_BOM = """a.ultima_vez >= datetime('now','-2 days') AND an.decisao = 'APROVADO'
+                AND an.recomendacao != 'IGNORAR'"""
+
+
+def anuncios_ativos(tipo: str, categoria: str = None, ordem: str = "nota", limite: int = 300) -> list[dict]:
+    """Anúncios ativos que valem a pena, de TODAS as buscas de uma modalidade,
+    com a avaliação (e a ficha, em imóvel) — a tela "Anúncios" do painel."""
+    filtro = "AND a.categoria=?" if categoria else ""
+    with get_conn() as conn:
+        rows = conn.execute(f"""
+            SELECT a.*, an.decisao, an.resumo, an.pros, an.contras, an.observacoes, an.score,
+                   an.preco_vs_mercado_pct, an.avaliacao_preco, an.recomendacao, an.motivo,
+                   an.gerado_em, an.alerta, 1 AS ativo, b.nome AS busca_nome,
+                   (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback,
+                   im.custo_total, im.area, im.quartos, im.vagas, im.custo_m2, im.distancia_km, im.subtipo
+            FROM anuncios a
+            JOIN buscas b ON b.id = a.busca_id AND b.tipo = ?
+            JOIN analises an ON an.anuncio_id = a.id
+            LEFT JOIN imoveis im ON im.anuncio_id = a.id
+            WHERE {_ATIVO_BOM} {filtro}
+            ORDER BY {_ORDENS.get(ordem, _ORDENS["nota"])} LIMIT ?
+        """, [tipo] + ([categoria] if categoria else []) + [limite]).fetchall()
+        return [_row_to_dict(r) for r in rows]
+
+
+def categorias_ativas(tipo: str) -> list[dict]:
+    """Categorias da OLX entre os anúncios ativos da modalidade, com contagem e boas opções."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(f"""
+            SELECT a.categoria AS nome, COUNT(*) AS n, SUM(an.recomendacao = 'COMPRAR') AS boas
+            FROM anuncios a
+            JOIN buscas b ON b.id = a.busca_id AND b.tipo = ?
+            JOIN analises an ON an.anuncio_id = a.id
+            WHERE {_ATIVO_BOM} AND a.categoria != ''
+            GROUP BY a.categoria ORDER BY n DESC, a.categoria""", (tipo,))]
+
+
+def painel_metricas(tipo: str) -> list[dict]:
+    """Por busca da modalidade: a última foto diária (`atual`), a de 7+ dias antes
+    (`antes`, p/ a variação) e o resumo dos encerrados — a tela "Métricas"."""
+    tabela = "metricas_imovel" if tipo == "imovel" else "metricas_produto"
+    out = []
+    with get_conn() as conn:
+        buscas = conn.execute("SELECT id, nome, preco_max, status FROM buscas WHERE tipo=? ORDER BY nome",
+                              (tipo,)).fetchall()
+        for b in buscas:
+            atual = conn.execute(f"SELECT * FROM {tabela} WHERE busca_id=? ORDER BY dia DESC LIMIT 1",
+                                 (b["id"],)).fetchone()
+            antes = atual and conn.execute(
+                f"SELECT * FROM {tabela} WHERE busca_id=? AND dia <= date(?, '-7 days') ORDER BY dia DESC LIMIT 1",
+                (b["id"], atual["dia"])).fetchone()
+            out.append({**dict(b), "atual": _row_to_dict(atual) if atual else None,
+                        "antes": _row_to_dict(antes) if antes else None})
+    for b in out:
+        b["encerrados"] = resumo_encerrados(b["id"])
+    return out
+
+
+def registrar_encerrados() -> list[dict]:
+    """Aprovados que saíram do ar (2 dias sem aparecer) entram em `encerrados`; quem
+    voltou a aparecer sai de lá. Devolve os recém-encerrados (id, título, atributos)
+    p/ o chamador completar o que só o avaliador sabe (variante do produto)."""
+    with get_conn() as conn:
+        conn.execute("DELETE FROM encerrados WHERE anuncio_id IN "
+                     "(SELECT id FROM anuncios WHERE ultima_vez >= datetime('now','-2 days'))")
+        novos = [dict(r) for r in conn.execute("""
+            SELECT a.id, a.titulo, a.atributos, b.tipo FROM anuncios a
+            JOIN buscas b ON b.id = a.busca_id
+            JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
+            WHERE a.ultima_vez < datetime('now','-2 days')
+              AND a.id NOT IN (SELECT anuncio_id FROM encerrados)""")]
+        conn.execute(f"""
+            INSERT OR IGNORE INTO encerrados
+              (anuncio_id, busca_id, tipo, titulo, local, preco_inicial, preco_final, mudancas_preco,
+               publicado_em, visto_ate, dias_no_ar, score, recomendacao, alertado, pct_mercado,
+               custo_total, area, quartos, bairro, distancia_km)
+            SELECT a.id, a.busca_id, b.tipo, a.titulo, a.local,
+                   COALESCE((SELECT preco FROM historico_precos WHERE anuncio_id=a.id AND preco > 0
+                             ORDER BY id LIMIT 1), a.preco),
+                   a.preco,
+                   MAX(0, (SELECT COUNT(*) FROM historico_precos WHERE anuncio_id=a.id) - 1),
+                   COALESCE(datetime(NULLIF(a.data_postagem,'')), a.primeira_vez), a.ultima_vez,
+                   MAX(0, julianday(a.ultima_vez)
+                          - julianday(COALESCE(datetime(NULLIF(a.data_postagem,'')), a.primeira_vez))),
+                   an.score, an.recomendacao, a.notificado,
+                   CASE WHEN b.tipo != 'imovel' THEN an.preco_vs_mercado_pct END,
+                   im.custo_total, im.area, im.quartos, im.bairro, im.distancia_km
+            FROM anuncios a
+            JOIN buscas b ON b.id = a.busca_id
+            JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
+            LEFT JOIN imoveis im ON im.anuncio_id = a.id
+            WHERE a.ultima_vez < datetime('now','-2 days')""")
+        return novos
+
+
+def salvar_variantes(pares: list[tuple[str, int]]):
+    with get_conn() as conn:
+        conn.executemany("UPDATE encerrados SET variante=? WHERE anuncio_id=?", pares)
+
+
+def sumidos_no_dia(busca_id: int) -> int:
+    with get_conn() as conn:
+        return conn.execute("SELECT COUNT(*) FROM encerrados WHERE busca_id=? "
+                            "AND visto_ate >= datetime('now','-3 days')", (busca_id,)).fetchone()[0]
+
+
+def resumo_encerrados(busca_id: int, dias: int = 30) -> dict:
+    """Quanto duram e quanto baixam os anúncios da busca que saíram do ar."""
+    with get_conn() as conn:
+        r = conn.execute("""
+            SELECT COUNT(*) AS n, AVG(dias_no_ar) AS dias_medio,
+                   AVG(CASE WHEN recomendacao='COMPRAR' THEN dias_no_ar END) AS dias_medio_boas,
+                   SUM(preco_final < preco_inicial) AS baixaram,
+                   AVG(CASE WHEN preco_final < preco_inicial AND preco_inicial > 0
+                            THEN 100.0 * (preco_inicial - preco_final) / preco_inicial END) AS queda_media_pct
+            FROM encerrados WHERE busca_id=? AND visto_ate >= datetime('now', ?)""",
+                         (busca_id, f"-{int(dias)} days")).fetchone()
+        return dict(r)
 
 
 def ram_mb() -> int | None:
@@ -739,8 +985,20 @@ def marcar_notificado(anuncio_id: int):
         conn.execute("UPDATE anuncios SET notificado=1 WHERE id=?", (anuncio_id,))
 
 
+# ordenações do painel; as de imóvel usam a ficha (NULL sempre por último)
+_ORDENS = {
+    "nota":    "an.score DESC NULLS LAST, a.primeira_vez DESC",
+    "recente": "a.primeira_vez DESC",
+    "preco":   "a.preco = 0, a.preco ASC",
+    "perto":   "im.distancia_km IS NULL, im.distancia_km ASC",
+    "custo":   "im.custo_total IS NULL, im.custo_total ASC",
+    "m2":      "im.custo_m2 IS NULL, im.custo_m2 ASC",
+    "area":    "im.area IS NULL, im.area DESC",
+}
+
+
 def listar_resultados(busca_id: int, recomendacao: str = None,
-                      limite: int = 50, offset: int = 0) -> list[dict]:
+                      limite: int = 50, offset: int = 0, ordem: str = "nota") -> list[dict]:
     with get_conn() as conn:
         filtro = "AND an.recomendacao=?" if recomendacao else ""
         params = [busca_id]
@@ -753,11 +1011,13 @@ def listar_resultados(busca_id: int, recomendacao: str = None,
                    an.observacoes, an.score, an.preco_vs_mercado_pct,
                    an.avaliacao_preco, an.recomendacao, an.motivo, an.gerado_em, an.alerta,
                    (a.ultima_vez >= datetime('now','-2 days')) AS ativo,
-                   (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback
+                   (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback,
+                   im.custo_total, im.area, im.quartos, im.vagas, im.custo_m2, im.distancia_km, im.subtipo
             FROM anuncios a
             LEFT JOIN analises an ON an.anuncio_id = a.id
+            LEFT JOIN imoveis im ON im.anuncio_id = a.id
             WHERE a.busca_id=? {filtro}
-            ORDER BY ativo DESC, an.score DESC NULLS LAST, a.primeira_vez DESC
+            ORDER BY ativo DESC, {_ORDENS.get(ordem, _ORDENS["nota"])}
             LIMIT ? OFFSET ?
         """, params).fetchall()
         return [_row_to_dict(r) for r in rows]
@@ -803,11 +1063,13 @@ def stats_busca(busca_id: int) -> dict:
             ORDER BY an.score
         """, (busca_id,)).fetchall()
 
-        return {
-            **_row_to_dict(stats),
-            "historico_precos": [_row_to_dict(r) for r in historico],
-            "distribuicao_scores": [_row_to_dict(r) for r in scores],
-        }
+    return {
+        **_row_to_dict(stats),
+        "historico_precos": [_row_to_dict(r) for r in historico],
+        "distribuicao_scores": [_row_to_dict(r) for r in scores],
+        "metricas": metricas_da_busca(busca_id),          # série diária da modalidade
+        "encerrados": resumo_encerrados(busca_id),
+    }
 
 
 def top_analises(busca_id: int = None, n: int = 5) -> list[dict]:
@@ -875,7 +1137,7 @@ def _row_to_dict(row) -> dict:
         return {}
     d = dict(row)
     for k in ("pros", "contras", "observacoes", "criterios_inclusao", "criterios_exclusao",
-              "filtros_extra", "categorias", "mercado"):
+              "filtros_extra", "categorias", "mercado", "bairros"):
         if k in d and isinstance(d[k], str):
             try:
                 d[k] = json.loads(d[k])
