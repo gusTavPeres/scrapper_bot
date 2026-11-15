@@ -356,7 +356,7 @@ function renderCard(a) {
     </div>
     <p class="cartao-veredito">
       <strong>${rotulo}</strong>${novo ? '<span class="etiqueta novo">novo</span>' : ""}${
-        a.ativo === 0 ? '<span class="etiqueta fora">fora do ar há 2+ dias</span>' : ""}
+        a.ativo === 0 ? '<span class="etiqueta fora">sumiu da busca há 2+ dias</span>' : ""}
       ${a.motivo ? `<span>${esc(a.motivo)}</span>` : ""}
     </p>
     <div class="cartao-rodape" onclick="event.stopPropagation()">
@@ -605,7 +605,7 @@ async function carregarBusca(minha) {
       </label>
     </div>
     ${stats.fora_do_ar ? `<label class="marcar"><input type="checkbox" id="fora-do-ar" ${comForaDoAr ? "checked" : ""}
-        onchange="alternarForaDoAr(this.checked)"> Mostrar também os ${Number(stats.fora_do_ar)} que saíram do ar</label>` : ""}
+        onchange="alternarForaDoAr(this.checked)"> Mostrar também os ${Number(stats.fora_do_ar)} que sumiram da busca da OLX há 2 dias ou mais</label>` : ""}
     <div class="grade-cartoes" id="grade"></div>
     <div class="mais" id="mais"></div>`;
 
@@ -688,7 +688,7 @@ function verDetalhe(anuncioId) {
           item.score ? ` <span class="nota">nota ${Number(item.score)} de 10</span>` : ""}</p>
         ${fatos.filter(Boolean).length ? `<div class="cartao-fatos">${fatos.filter(Boolean).map(f => `<span>${esc(f)}</span>`).join("")}</div>` : ""}
         <p class="sub fraco">${meta.map(esc).join(", ")}</p>
-        ${item.ativo === 0 ? '<p class="sub fraco">Não aparece na OLX há 2 dias ou mais: provavelmente saiu do ar.</p>' : ""}
+        ${item.ativo === 0 ? '<p class="sub fraco">Não aparece na busca da OLX há 2 dias ou mais (a página dele ainda existia na última conferência).</p>' : ""}
         <div class="detalhe-acoes">
           <a class="btn primario" href="${urlSegura(item.url)}" target="_blank" rel="noopener noreferrer">Abrir na OLX</a>
           ${visao !== "buscas" && item.busca_id ? `<a class="btn" href="#buscas/${Number(item.busca_id)}" onclick="$('dlg-detalhe').close()">Ver a busca${

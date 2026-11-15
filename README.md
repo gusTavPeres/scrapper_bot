@@ -129,9 +129,19 @@ Além dos anúncios e das avaliações, o banco (SQLite, `data/bot.db`) guarda:
 - **Ficha do imóvel** (`imoveis`): custo total, condomínio, IPTU, área, quartos,
   vagas, R$/m², distância e bairro em colunas, preenchidas na avaliação.
 - **Anúncios encerrados** (`encerrados`): de cada anúncio que valia a pena e saiu
-  do ar (2 dias sem aparecer, com a busca varrida por completo depois disso), preço
-  inicial e final, quantas vezes mudou de preço, dias no ar, nota e se foi
+  do ar, preço inicial e final, quantas vezes mudou de preço, dias no ar, nota e se foi
   alertado (mais a variante do produto ou a ficha do imóvel). Ficam 400 dias.
+
+**Anúncio removido da OLX some do painel.** A listagem da OLX só diz "não
+apareceu" (e as páginas do fundo só são relidas na varredura completa diária),
+então o bot confere pelo cabeçalho da página (HEAD, sem baixar nada): 410 =
+removido. Ele confere quem não apareceu na última varredura completa e as boas
+opções sem prova de vida há 12 h, até 30 por volta. Removido confirmado vira só
+uma linha em `encerrados` e sai do banco; se a listagem (que demora a se
+atualizar) ainda o trouxer, ele não volta como novo. Antes de apagar, o bot
+confere um anúncio sabidamente no ar: se ele também der 410, não apaga nada.
+Anúncio que só sumiu da busca há 2 dias, mas cuja página ainda existe, sai da
+lista de disponíveis e fica na caixa "sumiram da busca".
 
 ## Segurança
 
@@ -143,6 +153,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 107 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 108 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```

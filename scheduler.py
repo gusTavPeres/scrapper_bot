@@ -59,6 +59,10 @@ class LocalDesconhecido(Exception):
     """A OLX não reconheceu a cidade da busca de imóvel."""
 
 
+class AnuncioRemovido(Exception):
+    """A página do anúncio respondeu 410 (Gone): o anúncio saiu da OLX."""
+
+
 # ── EXTRAÇÃO ──────────────────────────────────────────────
 
 _RE_SCRIPT = re.compile(r"<script[^>]*>(.*?)</script>", re.S)
@@ -224,8 +228,65 @@ async def _baixar(sessao, url: str, **kw):
     r = await sessao.get(url, timeout=30, **kw)
     if r.status_code in (403, 429):
         raise OlxIndisponivel(f"{r.status_code} ({'bloqueio' if r.status_code == 403 else 'limite de requisições'}) em {url}")
+    if r.status_code == 410:
+        raise AnuncioRemovido(url)
     r.raise_for_status()
     return r
+
+
+async def _status_anuncio(sessao, url: str) -> int | None:
+    """Só o cabeçalho da página do anúncio (HEAD: 0 bytes, contra 500-750 KB da
+    página). 410 = removido; 200 = no ar; None = rede falhou (tenta outra hora)."""
+    try:
+        r = await sessao.head(url, timeout=15, allow_redirects=False)
+    except Exception as e:
+        logger.debug(f"conferência {url[:60]}: {e!r}")
+        return None
+    if r.status_code in (403, 429):
+        raise OlxIndisponivel(f"{r.status_code} ({'bloqueio' if r.status_code == 403 else 'limite de requisições'}) em {url}")
+    return r.status_code
+
+
+async def _apagar_removidos(sessao, ids: list[int], origem: str):
+    """Apaga (guardando as métricas) os que a OLX disse removidos, depois de conferir
+    um anúncio sabidamente no ar: se ele também der 410, a OLX está respondendo
+    errado (manutenção, bloqueio disfarçado) e apagar tudo seria um desastre: os
+    anúncios voltariam na próxima listagem como novos e gerariam alertas repetidos."""
+    if not ids:
+        return
+    controle = db.controle_no_ar(ids)
+    if controle and await _status_anuncio(sessao, controle) != 200:
+        logger.warning(f"conferência ({origem}): o anúncio de controle também não respondeu "
+                       f"200; nada apagado ({len(ids)} pareciam removidos)")
+        return
+    encerrados = avaliador.encerrar_removidos(ids)
+    logger.info(f"{len(ids)} anúncio(s) removido(s) da OLX apagado(s) ({origem}); "
+                f"{len(encerrados)} guardado(s) nas métricas")
+
+
+async def _conferir_no_ar(limite: int = 30):
+    """Confere pelo cabeçalho os anúncios que o painel mostra como disponíveis e que
+    perderam a prova de vida (db.para_conferir). Sem isto, anúncio removido
+    continuava "disponível" até 3 dias: a listagem só diz "não apareceu", e as
+    páginas do fundo só são relidas na varredura completa diária."""
+    pendentes = db.para_conferir(limite)
+    if not pendentes:
+        return
+    removidos, vivos = [], []
+    try:
+        async with _sessao() as sessao:
+            for a in pendentes:
+                st = await _status_anuncio(sessao, a["url"])
+                if st == 410:
+                    removidos.append(a["id"])
+                elif st is not None and st < 400:      # 200, ou redirecionado p/ o endereço novo
+                    vivos.append(a["id"])
+                await asyncio.sleep(1.0)
+            db.marcar_conferidos(vivos)
+            await _apagar_removidos(sessao, removidos, "conferência")
+    except Exception as e:                      # bloqueio/rede: nada apagado, tenta na próxima volta
+        _bloqueio(e)
+        logger.info(f"conferência dos anúncios no ar interrompida: {e!r}")
 
 
 def _faltando(texto: str, lidos: int, url: str) -> str | None:
@@ -647,7 +708,7 @@ async def _preencher_descricoes(busca: dict, limite: int = 60):
     pendentes = db.anuncios_sem_descricao(busca["id"], limite)
     if not pendentes and not (avaliador._extras(busca).get("centro") and db.ceps_sem_coords(busca["id"], 1)):
         return
-    ok = 0
+    ok, removidos = 0, []
     async with _sessao() as sessao:
         for a in pendentes:
             try:
@@ -659,9 +720,12 @@ async def _preencher_descricoes(busca: dict, limite: int = 60):
                 ok += 1
             except OlxIndisponivel:
                 raise
+            except AnuncioRemovido:               # saiu da OLX entre a listagem e agora
+                removidos.append(a["id"])
             except Exception as e:                # tenta de novo no próximo ciclo
                 logger.debug(f"descrição {a['url'][:60]}: {e}")
             await asyncio.sleep(1.0)              # pausa também após falha (sem rajada)
+        await _apagar_removidos(sessao, removidos, f"descrição, {busca.get('nome')}")
     # CEPs lidos enquanto o serviço estava no limite: localiza agora e reavalia
     # (em silêncio) os anúncios deles — o que estiver fora do raio sai
     for cep in db.ceps_sem_coords(busca["id"]) if avaliador._extras(busca).get("centro") else []:
@@ -901,6 +965,12 @@ async def ciclo(timeout_busca: float = 900):
             logger.error(f"[{busca['nome']}] estourou {timeout_busca:.0f} s — "
                          "próxima tentativa no intervalo")
             db.registrar_erro(busca["id"], busca["intervalo_min"])
+    if time.monotonic() >= _olx_pausa_ate:
+        ultimo_ciclo = time.monotonic()
+        try:
+            await asyncio.wait_for(_conferir_no_ar(), 300)
+        except asyncio.TimeoutError:
+            logger.warning("conferência dos anúncios no ar passou de 5 min; continua na próxima volta")
     if time.monotonic() >= max(_canario_proximo, _olx_pausa_ate):
         await _canario()
     await avaliador.processar_fila(notifier)
@@ -953,7 +1023,7 @@ async def processar_busca(busca: dict):
     try:
         produtos = await raspar_busca(busca, fase)
         brutos = len(produtos)
-        produtos = filtrar_produtos(busca, produtos)
+        produtos = db.sem_removidos(bid, filtrar_produtos(busca, produtos))
         logger.info(f"[{nome}] {len(produtos)} anúncios coletados"
                     + (f" ({brutos - len(produtos)} filtrados)" if brutos != len(produtos) else ""))
 

@@ -288,7 +288,7 @@ async def categorias(bid: int, _=Depends(verificar_auth)):
 async def feedback(aid: int, dados: Feedback, _=Depends(verificar_auth)):
     """👍/👎 do painel: alimenta o classificador (mesmo efeito do botão no Telegram)."""
     if not db.registrar_feedback(aid, dados.gostou):
-        raise HTTPException(404, "Anúncio não encontrado")
+        raise HTTPException(404, "esse anúncio saiu da OLX e não está mais no banco")
     return {"ok": True}
 
 

@@ -1759,11 +1759,21 @@ def metricas_imovel(busca: dict, rows: list[dict]) -> dict:
             "bairros": json.dumps(bairros, ensure_ascii=False)}
 
 
+def _variantes(encerrados: list[dict]) -> list[dict]:
+    """Completa o que só o avaliador sabe dos encerrados: a variante do produto."""
+    db.salvar_variantes([(v, e["id"]) for e in encerrados
+                         if e["tipo"] != "imovel" and (v := variante(e["titulo"], e["atributos"]))])
+    return encerrados
+
+
+def encerrar_removidos(ids: list[int]) -> list[dict]:
+    """A OLX confirmou: saíram do ar. Ficam só as métricas; o anúncio sai do banco."""
+    return _variantes(db.remover_anuncios(ids))
+
+
 def registrar_metricas():
     """Encerra os que saíram do ar e grava a foto do dia de cada busca."""
-    novos = db.registrar_encerrados()
-    db.salvar_variantes([(v, e["id"]) for e in novos
-                         if e["tipo"] != "imovel" and (v := variante(e["titulo"], e["atributos"]))])
+    _variantes(db.registrar_encerrados())
     # busca sem scan há 2 dias (pausada, com erro, OLX bloqueada) fica sem foto no dia:
     # não dá p/ saber o que está no ar, e gravar "0 ativos" sujava a série
     varridas, falhas = db.buscas_varridas(), []
@@ -1778,7 +1788,7 @@ def registrar_metricas():
         except Exception:                   # uma busca com dado estranho não tira a foto das outras
             logger.exception(f"métricas da busca {b['id']} falharam")
             falhas.append(b["id"])
-    logger.info(f"métricas do dia gravadas: {len(buscas) - len(falhas)} buscas; {len(novos)} anúncios encerrados")
+    logger.info(f"métricas do dia gravadas: {len(buscas) - len(falhas)} buscas")
     if falhas:
         raise RuntimeError(f"métricas falharam nas buscas {falhas}")      # o chamador tenta de novo
 

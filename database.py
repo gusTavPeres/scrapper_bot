@@ -130,6 +130,9 @@ def init_db():
             conn.execute("ALTER TABLE anuncios ADD COLUMN cep TEXT DEFAULT ''")
         if "mercado" not in {r[1] for r in conn.execute("PRAGMA table_info(buscas)")}:
             conn.execute("ALTER TABLE buscas ADD COLUMN mercado TEXT DEFAULT ''")
+        # última vez que a página do anúncio respondeu "no ar" (conferência pelo cabeçalho)
+        if "verificado_em" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
+            conn.execute("ALTER TABLE anuncios ADD COLUMN verificado_em TEXT")
         versao = conn.execute("PRAGMA user_version").fetchone()[0]
         if versao < 1:
             _migrar_v1(conn)
@@ -205,6 +208,15 @@ def init_db():
             bairro         TEXT, distancia_km REAL
         );
         CREATE INDEX IF NOT EXISTS idx_encerrados_busca ON encerrados(busca_id, visto_ate);
+        -- anúncios que a OLX confirmou removidos (410) e o bot apagou: se a listagem
+        -- da OLX (que demora a se atualizar) ainda os trouxer, não voltam como novos
+        -- nem geram alerta de novo
+        CREATE TABLE IF NOT EXISTS removidos (
+            busca_id  INTEGER NOT NULL REFERENCES buscas(id) ON DELETE CASCADE,
+            hash      TEXT NOT NULL,
+            em        TEXT DEFAULT (datetime('now')),
+            PRIMARY KEY (busca_id, hash)
+        );
         -- centro de cada bairro (geocodificado 1x); lat NULL = não encontrado
         CREATE TABLE IF NOT EXISTS locais (
             chave TEXT PRIMARY KEY, lat REAL, lon REAL
@@ -282,6 +294,7 @@ def manutencao_diaria() -> bool:
         return False
     with get_conn() as conn:
         conn.execute("DELETE FROM encerrados WHERE visto_ate < datetime('now','-400 days')")
+        conn.execute("DELETE FROM removidos WHERE em < datetime('now','-30 days')")
         for tabela in ("metricas_produto", "metricas_imovel"):
             conn.execute(f"DELETE FROM {tabela} WHERE dia < date('now','-730 days')")
     with get_conn() as conn:
@@ -460,14 +473,20 @@ def registrar_encerrados() -> list[dict]:
         conn.execute("""DELETE FROM encerrados WHERE recomendacao = 'IGNORAR' OR anuncio_id IN
                         (SELECT anuncio_id FROM analises
                           WHERE decisao != 'APROVADO' OR recomendacao = 'IGNORAR')""")
-        novos = [dict(r) for r in conn.execute(f"""
+        return _encerrar(conn, _SAIU_DO_AR)
+
+
+def _encerrar(conn, onde: str, params=()) -> list[dict]:
+    """Grava em `encerrados` os aprovados (não descartados) que casam com `onde` e
+    devolve os que entraram agora (id, título, atributos, tipo)."""
+    novos = [dict(r) for r in conn.execute(f"""
             SELECT a.id, a.titulo, a.atributos, b.tipo FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
                  AND an.recomendacao != 'IGNORAR'
-            WHERE {_SAIU_DO_AR}
-              AND a.id NOT IN (SELECT anuncio_id FROM encerrados)""")]
-        conn.execute(f"""
+            WHERE {onde}
+              AND a.id NOT IN (SELECT anuncio_id FROM encerrados)""", params)]
+    conn.execute(f"""
             INSERT OR IGNORE INTO encerrados
               (anuncio_id, busca_id, tipo, titulo, local, preco_inicial, preco_final, mudancas_preco,
                publicado_em, visto_ate, dias_no_ar, score, recomendacao, alertado, pct_mercado,
@@ -491,8 +510,79 @@ def registrar_encerrados() -> list[dict]:
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
                  AND an.recomendacao != 'IGNORAR'
             LEFT JOIN imoveis im ON im.anuncio_id = a.id
-            WHERE {_SAIU_DO_AR}""")
-        return novos
+            WHERE {onde}""", params)
+    return novos
+
+
+# ── ANÚNCIO REMOVIDO DA OLX ───────────────────────────────
+# A listagem só diz "não apareceu"; a página do anúncio diz "removido" (HTTP 410).
+# Removido de verdade: fica só o resumo em `encerrados` (as métricas) e o anúncio
+# sai do banco, levando avaliação, ficha, histórico e fila (ON DELETE CASCADE).
+
+_EVIDENCIA = "MAX(a.ultima_vez, COALESCE(a.verificado_em, ''))"     # última prova de que estava no ar
+
+
+def para_conferir(limite: int = 30) -> list[dict]:
+    """Anúncios que o painel mostra (ou mostrou) como opção e precisam da conferência:
+    1. não apareceram na última varredura completa da busca (a maioria já saiu do ar).
+       A margem de 15 min é o teto de duração de uma varredura (timeout por busca):
+       quem foi visto nela tem `ultima_vez` depois disso. Os que já sumiram da
+       listagem há 2 dias são conferidos uma vez só;
+    2. boas opções sem nenhuma prova de vida há 12 h (o monitor só relê as
+       primeiras páginas; as do fundo só a varredura completa diária renova)."""
+    with get_conn() as conn:
+        return [dict(r) for r in conn.execute(f"""
+            SELECT a.id, a.url FROM anuncios a
+            JOIN buscas b ON b.id = a.busca_id
+            JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
+                 AND an.recomendacao != 'IGNORAR'
+            WHERE a.url LIKE 'https://%'
+              AND (({_EVIDENCIA} < datetime(b.ultimo_scan_full, '-15 minutes')
+                    AND (a.ultima_vez >= datetime('now','-2 days') OR a.verificado_em IS NULL))
+                OR (an.recomendacao = 'COMPRAR' AND a.ultima_vez >= datetime('now','-2 days')
+                    AND {_EVIDENCIA} < datetime('now','-12 hours')))
+            -- primeiro o que o painel mostra como disponível (o que engana), depois o resto
+            ORDER BY a.ultima_vez >= datetime('now','-2 days') DESC,
+                     {_EVIDENCIA} < datetime(b.ultimo_scan_full, '-15 minutes') DESC, {_EVIDENCIA}
+            LIMIT ?""", (limite,))]
+
+
+def controle_no_ar(exceto: list[int]) -> str | None:
+    """URL do anúncio visto por último numa listagem: se ELE também der "removido",
+    a OLX está respondendo errado e nada é apagado."""
+    with get_conn() as conn:
+        r = conn.execute(f"""SELECT url FROM anuncios WHERE url LIKE 'https://%'
+                             AND id NOT IN ({','.join('?' * len(exceto))})
+                             ORDER BY ultima_vez DESC LIMIT 1""", exceto).fetchone()
+        return r[0] if r else None
+
+
+def marcar_conferidos(ids: list[int]):
+    with get_conn() as conn:
+        conn.executemany("UPDATE anuncios SET verificado_em=datetime('now') WHERE id=?", [(i,) for i in ids])
+
+
+def remover_anuncios(ids: list[int]) -> list[dict]:
+    """Removidos da OLX: resumo em `encerrados` (se valiam a pena), marca p/ a
+    listagem atrasada não os trazer de volta e apaga. Devolve os encerrados agora."""
+    if not ids:
+        return []
+    marcas = ",".join("?" * len(ids))
+    with get_conn() as conn:
+        novos = _encerrar(conn, f"a.id IN ({marcas})", ids)
+        conn.execute(f"INSERT OR IGNORE INTO removidos (busca_id, hash) "
+                     f"SELECT busca_id, hash FROM anuncios WHERE id IN ({marcas})", ids)
+        conn.execute(f"DELETE FROM anuncios WHERE id IN ({marcas})", ids)
+    return novos
+
+
+def sem_removidos(busca_id: int, produtos: list[dict]) -> list[dict]:
+    """Tira da listagem o que a OLX já confirmou removido (o índice de busca dela atrasa)."""
+    if not produtos:
+        return produtos
+    with get_conn() as conn:
+        fora = {r[0] for r in conn.execute("SELECT hash FROM removidos WHERE busca_id=?", (busca_id,))}
+    return [p for p in produtos if hash_anuncio(p.get("url", ""), p.get("list_id")) not in fora] if fora else produtos
 
 
 def salvar_variantes(pares: list[tuple[str, int]]):
@@ -808,8 +898,9 @@ def conhecidos(busca_id: int, anuncios: list[dict]) -> set[str]:
         return set()
     with get_conn() as conn:
         return {r[0] for r in conn.execute(
-            f"SELECT hash FROM anuncios WHERE busca_id=? AND hash IN ({','.join('?' * len(hashes))})",
-            [busca_id, *hashes])}
+            f"SELECT hash FROM anuncios WHERE busca_id=? AND hash IN ({','.join('?' * len(hashes))}) "
+            f"UNION SELECT hash FROM removidos WHERE busca_id=? AND hash IN ({','.join('?' * len(hashes))})",
+            [busca_id, *hashes, busca_id, *hashes])}
 
 
 def anuncios_sem_descricao(busca_id: int, limite: int = 30) -> list[dict]:

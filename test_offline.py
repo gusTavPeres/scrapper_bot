@@ -106,6 +106,14 @@ class OlxFalsa:
                     raise RuntimeError(f"HTTP {st}")
         return R()
 
+    async def head(self, url, timeout=None, allow_redirects=True):
+        self.pedidos.append("HEAD " + url)
+        st = next((v for k, v in self.rotas.items() if k in url), (200, ""))[0]
+
+        class R:
+            status_code = st
+        return R()
+
     ignora_rsc = False
 
     def paginas(self):
@@ -4016,6 +4024,98 @@ def test_p15_edicao_durante_a_varredura():
     aid = sql("SELECT id FROM anuncios")[0][0]
     assert sql("SELECT decisao FROM analises WHERE anuncio_id=?", aid)[0][0] != "APROVADO"   # triado pela regra velha
     assert [f["anuncio_id"] for f in db.obter_fila_pendente()] == [aid]                         # mas volta p/ a fila
+
+
+def test_p16_anuncio_removido_da_olx():
+    """Removido da OLX (a página responde 410): sai do painel na hora, fica só nas
+    métricas, e a listagem atrasada da OLX não o traz de volta como novo."""
+    novo_banco()
+    preencher = scheduler._preencher_descricoes          # o de verdade (o runner restaura após o teste)
+    bid = criar(nome="rtx", termo="rtx 3090", preco_max=5000)
+    an = lambda rec: {"decisao": "APROVADO", "resumo": "", "score": 8, "avaliacao_preco": "bom",
+                      "recomendacao": rec, "motivo": ""}
+    def anuncio(lid, rec, ultima, verificado=None):
+        aid, _, _ = db.upsert_anuncio(bid, {"url": f"https://sp.olx.com.br/x/rtx-{lid}", "list_id": lid,
+                                            "titulo": f"RTX 3090 n{lid}", "preco": 4000})
+        db.salvar_analise(aid, an(rec))
+        sql(f"UPDATE anuncios SET ultima_vez=datetime('now', ?), verificado_em={'datetime(\'now\', ?)' if verificado else 'NULL'} "
+            "WHERE id=?", *([ultima, verificado] if verificado else [ultima]), aid)
+        return aid
+    # varredura completa há 13 h (terminou ali; quem foi visto nela tem ultima_vez até 15 min antes)
+    sql("UPDATE buscas SET ultimo_scan_full=datetime('now','-13 hours'), ultimo_scan=datetime('now')")
+    visto      = anuncio(9900001, "COMPRAR", "-5 minutes")               # monitor acabou de ver
+    sumiu      = anuncio(9900002, "VER", "-20 hours")                     # não apareceu na varredura completa
+    boa_velha  = anuncio(9900003, "COMPRAR", "-13 hours")                 # vista na completa, nada depois
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-13 hours','-5 minutes') WHERE id=?", boa_velha)
+    expirado   = anuncio(9900004, "COMPRAR", "-3 days")                   # sumiu da listagem há 3 dias
+    descartado = anuncio(9900005, "IGNORAR", "-20 hours")                 # descartado: não aparece, não confere
+    conferido  = anuncio(9900006, "VER", "-20 hours", "-1 hour")          # já conferido depois da completa
+    velho_ok   = anuncio(9900007, "VER", "-3 days", "-2 days")            # expirado e já conferido uma vez
+    vem_lixo   = anuncio(9900008, "VER", "-1 hour")                       # vista agora, nada a conferir
+    assert [c["id"] for c in db.para_conferir()] == [sumiu, boa_velha, expirado]   # o que engana no painel primeiro
+    assert db.para_conferir(2) == db.para_conferir()[:2]
+
+    olx = OlxFalsa({"rtx-9900002": (410, ""), "rtx-9900004": (410, ""), "rtx-9900003": (200, "")})
+    scheduler._sessao = olx
+    db.salvar_analise(visto, an("COMPRAR"))
+    rodar(scheduler._conferir_no_ar())
+    # 3 conferidos + o de controle (o visto por último), só cabeçalho
+    assert [p.split(" ")[0] for p in olx.pedidos] == ["HEAD"] * 4 and olx.pedidos[-1].endswith("rtx-9900001"), olx.pedidos
+    ids = {r[0] for r in sql("SELECT id FROM anuncios")}
+    assert sumiu not in ids and expirado not in ids and {visto, boa_velha, descartado, conferido} <= ids
+    assert not sql("SELECT 1 FROM analises WHERE anuncio_id IN (?, ?)", sumiu, expirado)       # saiu tudo junto
+    enc = {r["anuncio_id"]: dict(r) for r in sql("SELECT * FROM encerrados")}
+    assert set(enc) == {sumiu, expirado} and enc[sumiu]["titulo"] == "RTX 3090 n9900002" and enc[sumiu]["preco_final"] == 4000
+    assert sql("SELECT verificado_em IS NOT NULL FROM anuncios WHERE id=?", boa_velha)[0][0] == 1
+    assert db.para_conferir() == []                                         # nada fica girando
+    # o painel não mostra mais (nem na caixa "sumiram da busca")
+    assert {a["id"] for a in db.anuncios_ativos("produto")} == {visto, boa_velha, conferido, vem_lixo}
+    assert sumiu not in {r["id"] for r in db.listar_resultados(bid, limite=100)}
+    assert db.stats_busca(bid)["fora_do_ar"] == 1                           # só o velho_ok (página existia)
+    # métricas do dia: o removido conta como saído do ar
+    avaliador.registrar_metricas()
+    assert set(r[0] for r in sql("SELECT anuncio_id FROM encerrados")) >= {sumiu, expirado}
+    assert sql("SELECT sumidos FROM metricas_produto")[0][0] >= 1
+
+    # a listagem da OLX atrasa: o removido ainda vem nela, mas não volta como novo (nem alerta)
+    scheduler.raspar_busca = _fake_raspar([
+        {"url": "https://sp.olx.com.br/x/rtx-9900002", "list_id": 9900002, "titulo": "RTX 3090 n9900002", "preco": 3900},
+        {"url": "https://sp.olx.com.br/x/rtx-9900010", "list_id": 9900010, "titulo": "RTX 3090 24GB nova", "preco": 4100}])
+    scheduler._preencher_descricoes = _sem_espera
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    titulos = [r[0] for r in sql("SELECT titulo FROM anuncios")]
+    assert "RTX 3090 n9900002" not in titulos and "RTX 3090 24GB nova" in titulos
+    assert db.conhecidos(bid, [{"url": "https://sp.olx.com.br/x/rtx-9900002", "list_id": 9900002}])  # o monitor para nele
+
+    # trava: se o anúncio de controle (visto agora) também der 410, a OLX está errada: nada é apagado
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-20 hours'), verificado_em=NULL WHERE id=?", conferido)
+    scheduler._sessao = OlxFalsa({"rtx-99000": (410, "")})
+    rodar(scheduler._conferir_no_ar())
+    assert conferido in {r[0] for r in sql("SELECT id FROM anuncios")} and not sql("SELECT 1 FROM encerrados WHERE anuncio_id=?", conferido)
+    # bloqueio (403): pausa todas as leituras e não apaga nem marca nada
+    scheduler._sessao = OlxFalsa({"rtx-99000": (403, "")})
+    rodar(scheduler._conferir_no_ar())
+    assert scheduler._olx_pausa_ate > time.monotonic() and conferido in {r[0] for r in sql("SELECT id FROM anuncios")}
+    assert sql("SELECT verificado_em FROM anuncios WHERE id=?", conferido)[0][0] is None
+    scheduler._olx_pausa_ate = 0.0
+
+    # descrição: a página deu 410 entre a listagem e a visita -> apagado (antes: baixada de novo a cada volta)
+    sql("UPDATE anuncios SET ultima_vez=datetime('now') WHERE id=?", visto)
+    novo_id = sql("SELECT id FROM anuncios WHERE titulo='RTX 3090 24GB nova'")[0][0]
+    olx = OlxFalsa({"rtx-9900010": (410, "")})
+    scheduler._sessao = olx
+    rodar(preencher(db.obter_busca(bid)))
+    assert "HTML https://sp.olx.com.br/x/rtx-9900010" in olx.pedidos and olx.pedidos[-1].startswith("HEAD "), olx.pedidos
+    assert novo_id not in {r[0] for r in sql("SELECT id FROM anuncios")}
+    assert sql("SELECT COUNT(*) FROM removidos WHERE busca_id=?", bid)[0][0] == 3
+    # a faxina esquece a marca depois de 30 dias
+    sql("UPDATE removidos SET em=datetime('now','-31 days')")
+    db.manutencao_diaria()
+    assert not sql("SELECT 1 FROM removidos")
+    # apagar a busca leva as marcas junto
+    db.remover_anuncios([visto])
+    db.deletar_busca(bid)
+    assert not sql("SELECT 1 FROM removidos")
 
 
 if __name__ == "__main__":
