@@ -297,6 +297,13 @@ function veredito(a) {
 
 function textoPct(a) {
   const pct = a.preco_vs_mercado_pct;
+  // até 10% acima do teto o anúncio aparece e avisa, com nota pior: o rótulo diz isso
+  // ("negociavel" = análise gravada antes dessa regra)
+  if (a.avaliacao_preco === "acima_teto" || a.avaliacao_preco === "negociavel") {
+    const m = /(\d+)% acima do seu teto/.exec(a.motivo || "");
+    return `<span class="pct caro" title="até 10% acima do teto entra, com nota menor">⬆ ${
+      m ? m[1] + "% " : ""}acima do teto</span>`;
+  }
   if (pct == null) return "";
   const cls = pct <= -20 ? "bom" : pct > 15 ? "caro" : "";
   const txt = pct < 0 ? `${-Number(pct)}% abaixo` : pct > 0 ? `${Number(pct)}% acima` : "na média";
@@ -974,7 +981,8 @@ function mostrarCamposDoTipo() {
     el.hidden = !el.dataset.so.split(" ").includes(tipo);
   });
   $("dica-termo").textContent = tipo === "produto" ? "" : "(opcional)";
-  $("dica-teto").textContent = tipo === "imovel" ? "(total do mês: aluguel + condomínio + IPTU)" : "(0 = sem teto)";
+  $("dica-teto").textContent = tipo === "imovel" ? "(total do mês: aluguel + condomínio + IPTU; até 10% acima também avisa)"
+    : "(0 = sem teto; até 10% acima também avisa)";
 }
 
 // imóvel guarda ficha e métricas próprias: busca existente não troca de/para imóvel (a API recusa)

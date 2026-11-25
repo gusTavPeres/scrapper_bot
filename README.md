@@ -18,10 +18,14 @@ navegador) e avisa no Telegram quando aparece uma oportunidade.
   12 marcações, 4 de cada lado, e ignora especificação do produto). Busca com teto: 1x/dia
   o bot lê a busca SEM o teto e guarda a mediana do mercado (por memória: 8 GB e
   16 GB são mercados diferentes); dentro do teto só é 🟢 o que está 20%+ abaixo
-  dela (pechincha), e metade do mercado é tratado como suspeito.
+  dela (pechincha), e metade do mercado é tratado como suspeito. **Até 10% acima
+  do teto** o anúncio também é coletado, avaliado e avisado pelos mesmos
+  critérios, com nota pior por ser mais caro (−1 até 5% acima, −2 de 5% a 10%) e
+  o aviso "⬆️ N% acima do seu teto" no alerta e no painel; mais que isso fica de
+  fora. Em imóvel a conta é sobre o custo total do mês.
 - **Alertas:** 🟢 COMPRAR (produto certo, sem problema, preço bom), 🟡 VALE
-  NEGOCIAR (o preço compensa uma ressalva, ou o vendedor aceita proposta um pouco
-  acima do teto), ⚠️ PECHINCHA SUSPEITA (40%+ abaixo do mercado com contato fora
+  NEGOCIAR (o preço compensa uma ressalva, inclusive estar até 10% acima do
+  teto), ⚠️ PECHINCHA SUSPEITA (40%+ abaixo do mercado com contato fora
   da OLX, pressa ou descrição curta, ou metade do mercado: padrão comum de golpe)
   e 💸 queda de preço /
   entrou no teto. Só depois de ler a
@@ -51,7 +55,8 @@ navegador) e avisa no Telegram quando aparece uma oportunidade.
   novo/reformado, mobília (ser dos mais baratos não soma nota quando há teto;
   ser dos mais caros desconta); barracão, lote dividido, kitnet em busca
   de 2+ quartos e restrição de morador ("só moças", "só 1 pessoa") descem a nota.
-  Com teto, todo anúncio novo que cabe no filtro avisa: 🟢 BOA OPÇÃO (nota 8+),
+  Com teto, todo anúncio novo que cabe no filtro (ou passa até 10% do teto no
+  total) avisa: 🟢 BOA OPÇÃO (nota 8+),
   🏠 NOVO NO SEU FILTRO ou ⚠️ BARATO DEMAIS (golpe clássico de aluguel). Sem
   conseguir medir a distância num filtro com raio, o anúncio aparece no painel
   mas não avisa. Temporada/diária, ponto comercial, quarto em moradia coletiva e

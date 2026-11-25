@@ -25,7 +25,8 @@ _AVP_EMOJI = {
     "caro":     "🔴 Caro",
     "suspeito": "⚠️ Preço suspeito",
     "sem_base": "📊 Sem referência",
-    "negociavel": "🤝 Pede acima do teto, mas aceita proposta",
+    "acima_teto": "⬆️ Acima do seu teto",
+    "negociavel": "⬆️ Acima do seu teto",        # análise gravada antes da regra dos 10%
 }
 
 
@@ -140,6 +141,10 @@ async def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
     ref  = {"teto": "seu teto", "bairro": "mediana do bairro",
             "cidade": "mediana da cidade"}.get(avaliacao.get("referencia"), "mercado")
     pct_txt = f" ({pct:+d}% vs {ref})" if pct is not None else ""
+    # até 10% acima do teto avisa como o que cabe, mas tem de estar escrito
+    acima = avaliacao.get("acima_do_teto") or 0
+    if acima:
+        pct_txt = ("" if ref == "seu teto" else pct_txt) + f" · ⬆️ {acima}% acima do seu teto"
     cabecalho = {"negociar": "🟡 <b>VALE NEGOCIAR</b> — o preço compensa as ressalvas",
                  "suspeita": "⚠️ <b>PECHINCHA SUSPEITA</b> — barato demais, com sinal de golpe: confira antes",
                  "novo": "🏠 <b>NOVO NO SEU FILTRO</b>",
@@ -156,7 +161,8 @@ async def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
         f"💰 {esc(avaliacao.get('custo')) if avaliacao.get('custo') else _brl(anuncio.get('preco'))}{pct_txt}",
         f"📍 {esc(anuncio.get('local') or 'N/A')}" + (
             "" if imovel else f" · 📦 {esc((anuncio.get('envio') or 'N/A').replace('_', ' '))}"),
-        f"💲 {_AVP_EMOJI.get(avaliacao.get('avaliacao_preco'), '')}",
+        f"💲 {_AVP_EMOJI.get(avaliacao.get('avaliacao_preco'), '')}" + (
+            " — nota menor por ser mais caro" if acima else ""),
     ]
     for titulo, itens, n in (("✅ <b>A favor:</b>", avaliacao.get("pros"), 4),
                              ("❌ <b>Ressalvas:</b>", avaliacao.get("contras"), 4),

@@ -494,8 +494,22 @@ NEGOCIACAO = ("aceito proposta", "aceito oferta", "aceito contraproposta", "nego
 # o vendedor recusou negociar ("não aceito proposta" = NEGOCIACAO negada, também conta)
 PRECO_FIXO = ("valor fixo", "preco fixo", "sem negociacao", "nao negocio", "nao baixo",
               "sem desconto", "nao faco desconto", "inegociavel")
-MARGEM_NEGOCIACAO = 0.15     # busca com teto coleta até 15% acima (se aceitar proposta)
-MARGEM_SILENCIOSA = 0.08     # sem dizer nada sobre negociar, só até 8% acima aparece
+ACIMA_DO_TETO = 0.10         # até 10% acima do teto o anúncio é coletado, avaliado e avisado
+
+
+def excesso_do_teto(valor: float, teto: float):
+    """Quanto o valor passa do teto: 0 = cabe (ou não há teto) · 1 = até 5% acima ·
+    2 = de 5% a 10% acima (é o desconto na nota) · None = fora, mais de 10% acima.
+    Até 10% acima o anúncio é avaliado e avisado como o que cabe, com nota pior e o
+    aviso "N% acima do seu teto"; "aceito proposta" é só um ponto a favor."""
+    if not teto or not valor or valor <= teto:
+        return 0
+    passa = round(valor / teto - 1, 9)
+    return 1 if passa <= ACIMA_DO_TETO / 2 else 2 if passa <= ACIMA_DO_TETO else None
+
+
+def _pct_acima(valor: float, teto: float) -> int:
+    return max(1, round((valor - teto) / teto * 100))        # R$ 4 acima de 1.995 não é "0% acima"
 
 
 def _pede(procurado: list[str], chave: str) -> bool:
@@ -1344,24 +1358,16 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
     # barato demais = bem abaixo do PISO dos comparáveis (60% do 10º percentil), não
     # um % da mediana: kitnet de 650 num bairro de flats de 2.600 é real, e saía ⚠️
     piso = 0.6 * (r.get("p10") or r.get("min") or 0)
-    acima_do_teto = False
+    # até 10% acima do teto (no TOTAL) vale como o que cabe, com nota pior; além disso, fora
+    excesso = excesso_do_teto(total, teto)
+    fora, acima = excesso is None, _pct_acima(total, teto) if excesso != 0 else 0
+    if acima and preco <= teto:
+        obs.append(f"O aluguel cabe no seu teto, mas com condomínio/IPTU o total passa {acima}%")
     if not total:
         obs.append("Preço a combinar")
-    elif teto and total > teto:
-        acima_do_teto = True
-        acima = round((total - teto) / teto * 100)
-        if preco <= teto:
-            obs.append(f"O aluguel cabe no seu teto, mas com condomínio/IPTU o total passa {acima}%")
-        if total <= teto * (1 + MARGEM_NEGOCIACAO) and negocia:
-            avp = "negociavel"
-            obs.append(f"Total {acima}% acima do seu teto, mas aceita proposta")
-            motivos.append("negociável até o seu teto")
-        elif total <= teto * (1 + MARGEM_SILENCIOSA):
-            avp = "caro"
-            motivos.append(f"total {acima}% acima do seu teto")
-        else:
-            score, avp = min(score - 2, 4), "caro"
-            motivos.append(f"total {acima}% acima do seu teto de {_brl(teto)}")
+    elif fora:
+        score, avp = min(score - 2, 4), "caro"
+        motivos.append(f"total {acima}% acima do seu teto de {_brl(teto)}")
     else:
         if teto:
             score += 1
@@ -1390,9 +1396,15 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
             elif m2[0] >= m2[2]:
                 score -= 1
                 contras.append(f"caro por m² ({_brl(m2[0])}/m²)")
+        if excesso:
+            motivos.insert(0, f"total {acima}% acima do seu teto")
+            contras.insert(0, f"⬆️ total {acima}% acima do seu teto de {_brl(teto)}")
+            if negocia:
+                obs.append(f"Aceita proposta — ofereça até {_brl(teto)} no total")
 
+    rotulo = "acima_teto" if excesso and not suspeita else avp      # o que aparece como preço
     if modelo:
-        delta, porque = modelo.ajuste({**item, "avaliacao_preco": avp})
+        delta, porque = modelo.ajuste({**item, "avaliacao_preco": rotulo})
         if delta:
             score += delta
             (pros if delta > 0 else contras).append(porque)
@@ -1403,19 +1415,20 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
             obs.append(f"As regras descartariam ({descartado}) — mantido pelo seu 👍")
     if probs or sem_desc or suspeita or restricoes:
         score = min(score, 7)
-    if precario and not (probs or restricoes or golpe or acima_do_teto):
+    if precario and not (probs or restricoes or golpe or fora):
         score = max(score, 5)        # barracão no orçamento desce na lista, mas não some
     if sem_distancia:
         score = min(score, 6)
     if golpe:
         score = min(score, 4)
-    score = max(1, min(10, score))
-    rec = "COMPRAR" if score >= 8 and not acima_do_teto else "VER" if score >= 5 else "IGNORAR"
-    cabe = bool(total) and (not teto or total <= teto)
+    # até 10% acima do teto: -1 até 5%, -2 de 5% a 10%, tirados da nota FINAL (mais caro =
+    # sempre pior que o mesmo imóvel dentro do teto; antes dos limites o 10 engolia o desconto)
+    score = max(1, min(10, score) - (excesso or 0))
+    rec = "COMPRAR" if score >= 8 and not fora else "VER" if score >= 5 else "IGNORAR"
+    cabe = bool(total) and not fora          # no teto, ou até 10% acima dele
     # restrição de morador (só moças, só 1 pessoa, sem crianças): aparece, não avisa
     alerta = ("" if golpe or rec == "IGNORAR" or sem_distancia or restricoes
               else "suspeita" if suspeita
-              else "negociar" if avp == "negociavel"
               else "comprar" if rec == "COMPRAR" and (teto or avp == "bom")
               else "novo" if teto and cabe
               else "")
@@ -1427,8 +1440,8 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
     return Avaliacao(
         decisao="APROVADO", resumo=f"{titulo[:70]} — {custo}{base}",
         pros=pros, contras=contras, observacoes=obs, score=score,
-        preco_vs_mercado_pct=pct, avaliacao_preco=avp, recomendacao=rec, alerta=alerta,
-        referencia=escopo if pct is not None else "", custo=custo,
+        preco_vs_mercado_pct=pct, avaliacao_preco=rotulo, recomendacao=rec, alerta=alerta,
+        referencia=escopo if pct is not None else "", custo=custo, acima_do_teto=acima if excesso else 0,
         motivo="; ".join(motivos) or "confere com o seu filtro",
         ficha={"custo_total": total or None, "condominio": im["cond"] or None, "iptu": im["iptu"] or None,
                "area": im["area"], "quartos": im["quartos"], "vagas": im["vagas"],
@@ -1580,7 +1593,10 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
     # quebrado barato é coerente; "com problema na vram" a -60% também (não é golpe)
     barato_ok = condicao == "defeito" or bool(graves or moderados)
     ref_m, n_m = referencia_mercado(item) if condicao != "defeito" else (None, 0)
-    vs_mercado = bool(teto and 0 < preco <= teto and ref_m)
+    # até 10% acima do teto vale como o que cabe (mesmos critérios), com nota pior; além disso, fora
+    excesso = excesso_do_teto(preco, teto)
+    fora, acima = excesso is None, _pct_acima(preco, teto) if excesso != 0 else 0
+    vs_mercado = bool(teto and preco > 0 and not fora and ref_m)
     if vs_mercado:
         # dentro do teto, com a mediana do MERCADO (sem o teto): a nota mede a pechincha
         ref, n, pct = ref_m, n_m, round((preco - ref_m) / ref_m * 100)
@@ -1613,7 +1629,8 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
                     + " — veja pessoalmente ou use a garantia da OLX, nunca pague adiantado")
         elif pct <= 15:
             avp = "justo"
-            obs.append(f"Cabe no seu teto, mas é o preço normal do mercado ({_brl(ref_m)}): não é pechincha")
+            obs.append(("É" if excesso else "Cabe no seu teto, mas é")
+                       + f" o preço normal do mercado ({_brl(ref_m)}): não é pechincha")
             motivos.append(f"preço de mercado ({pct:+d}%)")
         else:
             score, avp = score - 1, "caro"
@@ -1623,20 +1640,9 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         # seria enviesada (só se coleta o que está abaixo do teto) e quase sempre
         # sem os 5 comparáveis -> nada viraria COMPRAR
         ref, pct = teto, round((preco - teto) / teto * 100)
-        if preco > teto:
-            na_margem = preco <= teto * (1 + MARGEM_NEGOCIACAO)
-            if na_margem and negocia:          # aceita proposta: alerta "vale negociar"
-                avp = "negociavel"
-                obs.append(f"Pede {pct}% acima do seu teto, mas aceita proposta — "
-                           f"ofereça até {_brl(teto)}")
-                motivos.append("negociável até o seu teto")
-            elif preco <= teto * (1 + MARGEM_SILENCIOSA) and not fixo:   # não disse nada: aparece, sem alerta
-                score, avp = score - 1, "caro"
-                obs.append(f"Pede {pct}% acima do seu teto — na OLX costuma dar p/ negociar")
-                motivos.append(f"{pct}% acima do seu teto (sem preço fixo)")
-            else:                              # "valor fixo" ou longe do teto
-                score, avp = score - 2, "caro"
-                motivos.append(f"{pct}% acima do seu teto de {_brl(teto)}" + (" — preço fixo" if fixo else ""))
+        if fora:                               # mais de 10% acima: não é para este teto
+            score, avp = score - 2, "caro"
+            motivos.append(f"{pct}% acima do seu teto de {_brl(teto)}")
         elif preco < 0.45 * teto and (not barato_ok or preco < 0.15 * teto):   # R$ 1 de placeholder
             score, avp = score - 2, "suspeito"
             obs.append(f"Preço {abs(pct)}% abaixo do seu teto — confira se não é golpe ou outro produto")
@@ -1644,7 +1650,8 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         else:
             forte = preco <= 0.8 * teto
             score, avp = score + (3 if forte else 2), "bom"
-            motivos.append(f"dentro do seu teto de {_brl(teto)}")
+            if not excesso:
+                motivos.append(f"dentro do seu teto de {_brl(teto)}")
     elif ref and preco > 0:
         pct = round((preco - ref) / ref * 100)
         if pct < -40 and (not barato_ok or pct < -85):
@@ -1661,13 +1668,20 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
             score, avp = score - (1 if pct <= 35 else 2), "caro"
             motivos.append(f"{pct}% acima da mediana")
 
+    if excesso:
+        motivos.append(f"{acima}% acima do seu teto")
+        contras.append(f"⬆️ {acima}% acima do seu teto de {_brl(teto)}")
+        if negocia:
+            obs.append(f"Aceita proposta — ofereça até {_brl(teto)}")
+        elif fixo:
+            obs.append("O vendedor diz que o preço é fixo")
     if gmax == 2 and vs_mercado and pct < MERCADO_SUSPEITO:       # só com mercado medido: teto folgado não é sinal
         # ressalva "moderada" a preço de sucata: o preço diz que o problema é sério.
         # Antes saía como PECHINCHA SUSPEITA ("Rtx 3060 com problema na vram", -60%)
         gmax = 3
         motivos.append("preço de peça com problema declarado")
     if modelo:
-        delta, porque = modelo.ajuste({**item, "avaliacao_preco": avp})
+        delta, porque = modelo.ajuste({**item, "avaliacao_preco": "acima_teto" if excesso else avp})
         if delta:
             score += delta
             (pros if delta > 0 else contras).append(porque)
@@ -1688,27 +1702,30 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         score = min(score, 7)        # ressalva: no máximo VER (e alerta "vale negociar")
     if condicao == "defeito" and any("não menciona defeito" in c for c in contras):
         score = min(score, 4)        # quem caça peça quebrada não quer a funcionando
-    if golpe or (teto and avp == "caro" and (fixo or preco > teto * (1 + MARGEM_SILENCIOSA))):
-        score = min(score, 4)        # golpe, ou acima do teto com preço fixo
+    if golpe or fora or (teto and avp == "caro" and fixo):
+        score = min(score, 4)        # golpe, fora do teto, ou caro p/ o mercado com preço fixo
     elif teto and avp == "caro":
-        score = min(score, 6)        # pouco acima do teto, sem preço fixo: VER, sem alerta
+        score = min(score, 6)        # caro p/ o mercado: VER, sem alerta
     if so_troca:
         score = min(score, 6)        # VER, sem alerta: aparece no /top p/ perguntar se vende
     if suspeita:
         score, avp = min(score, 7), "suspeito"   # alerta, mas como ⚠️, nunca 🟢
-    score = max(1, min(10, score))
+    # até 10% acima do teto: -1 até 5%, -2 de 5% a 10%, tirados da nota FINAL (mais caro =
+    # sempre pior que o mesmo anúncio dentro do teto; antes dos limites o 10 engolia o desconto)
+    score = max(1, min(10, score) - (excesso or 0))
     rec = "COMPRAR" if score >= 8 else "VER" if score >= 5 else "IGNORAR"
     # COMPRAR = produto certo + sem problema relevante + preço COMPROVADAMENTE bom
     if rec == "COMPRAR" and avp != "bom":
         rec = "VER"
     # VALE NEGOCIAR = o preço compensa uma ressalva (problema moderado, detalhes,
-    # sem descrição, pede um pouco acima do teto mas aceita proposta). Grave e
-    # golpe nunca alertam
+    # sem descrição, até 10% acima do teto). Grave e golpe nunca alertam
     alerta = ("suspeita" if suspeita and not golpe and gmax < 3 and not so_troca and rec != "IGNORAR"
               else "comprar" if rec == "COMPRAR"
-              else "negociar" if rec == "VER" and avp in ("bom", "negociavel") and gmax < 3
+              else "negociar" if rec == "VER" and avp == "bom" and gmax < 3
               and not golpe and not so_troca
               else "")
+    if excesso and avp != "suspeito":
+        avp = "acima_teto"           # o rótulo de preço diz o que mais importa: passou do teto
     base = (f" ({pct:+d}% vs mercado {_brl(ref)} de {n} anúncios)" if vs_mercado
             else f" ({pct:+d}% vs seu teto)" if teto and pct is not None
             else f" ({pct:+d}% vs mediana {_brl(ref)} de {n} anúncios)" if pct is not None
@@ -1719,6 +1736,7 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         pros=pros, contras=contras, observacoes=obs, score=score,
         preco_vs_mercado_pct=pct, avaliacao_preco=avp, recomendacao=rec, alerta=alerta,
         referencia="mercado" if vs_mercado else "teto" if teto and pct is not None else "",
+        acima_do_teto=acima if excesso else 0,
         motivo="; ".join(motivos) or "produto confere, sem sinais relevantes",
     ).model_dump()
 

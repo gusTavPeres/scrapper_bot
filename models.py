@@ -50,7 +50,8 @@ class Avaliacao(BaseModel):
     observacoes:         list[str]     = Field(default_factory=list)
     score:               int           = Field(ge=1, le=10)
     preco_vs_mercado_pct: Optional[int] = None
-    avaliacao_preco:     Literal["bom", "justo", "caro", "suspeito", "sem_base", "negociavel"]
+    # "acima_teto" = até 10% acima do teto do usuário (avisa, com nota pior)
+    avaliacao_preco:     Literal["bom", "justo", "caro", "suspeito", "sem_base", "acima_teto"]
     recomendacao:        Literal["COMPRAR", "VER", "IGNORAR"]
     motivo:              str
     # o que vira alerta no Telegram: "comprar" (🟢) ou "negociar" (🟡: o preço
@@ -61,6 +62,8 @@ class Avaliacao(BaseModel):
     referencia:          Literal["", "teto", "mercado", "bairro", "cidade"] = ""
     # imóvel: "R$ 3.264/mês (aluguel R$ 2.350 + cond. R$ 500 + IPTU R$ 414)" (não vai p/ o banco)
     custo:               str = ""
+    # % acima do teto, quando o anúncio só entra pela margem de 10% (0 = cabe; não vai p/ o banco)
+    acima_do_teto:       int = 0
     # imóvel: a ficha em números (custo total, área, distância...) -> tabela `imoveis`
     ficha:               dict = Field(default_factory=dict)
 

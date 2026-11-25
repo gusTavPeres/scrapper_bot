@@ -57,7 +57,8 @@ _AJUDA_ADDCARRO = (
 _AJUDA_ADDALUGUEL = (
     "🏠 <b>/addaluguel estado=uf cidade=nome [opções]</b> — imóveis para alugar\n"
     "O teto (<code>max=</code>) vale para o TOTAL do mês: aluguel + condomínio + IPTU. "
-    "Com teto, todo anúncio novo que cabe nos filtros é avisado; o preço é comparado "
+    "Com teto, todo anúncio novo que cabe nos filtros é avisado (até 10% acima do teto "
+    "também, com nota menor e o aviso); o preço é comparado "
     "com a mediana do mesmo bairro e nº de quartos.\n\n"
     "<code>estado=sp</code> — obrigatório\n"
     "<code>cidade=campinas</code> — espaço vira _ (sao_jose_dos_campos)\n"
@@ -97,7 +98,7 @@ _ENVIO = {"gratis": "frete_gratis", "frete": "frete_gratis", "frete_gratis": "fr
           "com_envio": "com_envio", "sem_envio": "sem_envio", "qualquer": "qualquer"}
 _GARANTIA = {"olx": "pay", "sim": "pay", "entrega": "pay_entrega", "nao": "", "não": ""}
 _PRECO_TXT = {"bom": "preço bom", "justo": "preço justo", "caro": "caro", "suspeito": "preço suspeito",
-              "sem_base": "sem referência", "negociavel": "negociável"}
+              "sem_base": "sem referência", "acima_teto": "acima do teto", "negociavel": "acima do teto"}
 
 
 def _inteiro(v: str) -> int:

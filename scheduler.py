@@ -352,9 +352,9 @@ def _montar_url(busca: dict, pagina: int, teto: bool = True) -> str:
     # monitor só faz sentido por data.
     params = "&sf=1"
     if preco_min > 0: params += f"&ps={int(preco_min)}"
-    # até 15% acima do teto: quem aceita proposta ainda pode caber no seu preço
+    # até 10% acima do teto também é coletado e avisado (com nota pior)
     if preco_max > 0 and teto:          # sem teto: medição do mercado (_atualizar_mercado)
-        params += f"&pe={round(preco_max * (1 + avaliador.MARGEM_NEGOCIACAO))}"
+        params += f"&pe={round(preco_max * (1 + avaliador.ACIMA_DO_TETO))}"
     # semântica REAL da OLX (verificada): f=p -> particular, f=c -> loja/comercial
     if vendedor == "particular": params += "&f=p"
     elif vendedor == "loja":     params += "&f=c"
@@ -424,7 +424,7 @@ def filtrar_produtos(busca: dict, produtos: list[dict]) -> list[dict]:
         if preco:                       # preço 0 = "a combinar" -> deixa o avaliador julgar
             if pmin and preco < pmin:
                 continue
-            if pmax and preco > pmax * (1 + avaliador.MARGEM_NEGOCIACAO):
+            if avaliador.excesso_do_teto(preco, pmax) is None:      # mais de 10% acima do teto
                 continue
         if busca.get("tipo") == "imovel":
             if not avaliador.passa_filtros_imovel(busca, p)[0]:
@@ -786,10 +786,10 @@ async def _atualizar_mercado_imovel(busca: dict):
     golpe. O que interessa é qual é barato ENTRE os que cabem no filtro."""
     amostra = [c for c in db.anuncios_comparaveis(busca["id"]) if avaliador.triagem(busca, c)[0]]
     if (teto := busca.get("preco_max") or 0):
-        # só o que cabe (ou quase) no teto: o coletado vai até +15% no ALUGUEL, e com
+        # só o que cabe (ou quase) no teto: o coletado vai até +10% no ALUGUEL, e com
         # condomínio passa muito do teto — puxava a mediana e metade virava "barato"
         amostra = [c for c in amostra
-                   if avaliador.custo_imovel(c)[0] <= teto * (1 + avaliador.MARGEM_NEGOCIACAO)]
+                   if avaliador.excesso_do_teto(avaliador.custo_imovel(c)[0], teto) is not None]
     if _editada(busca, db._MUDA_MERCADO):
         return
     resumo = avaliador.resumo_mercado_imovel(amostra)
@@ -1098,7 +1098,7 @@ async def processar_busca(busca: dict):
                 an = db.analise_de(anuncio_id) or {}
                 teto = busca.get("preco_max") or 0
                 # >=3% E >=R$50 num anúncio já aprovado; ou cruzou o teto do usuário
-                # (estava acima, coletado pela margem de negociação, e agora cabe)
+                # (estava acima, coletado pela margem de 10%, e agora cabe)
                 if (queda >= 0.03 * preco_antigo and queda >= 50
                         and an.get("recomendacao") in ("COMPRAR", "VER")) \
                         or (teto and busca.get("tipo") != "imovel" and preco_antigo > teto >= p["preco"]

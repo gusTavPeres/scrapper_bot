@@ -206,7 +206,7 @@ def test_p1_url():
     assert "olx_pay_and_ship" not in u({"termo": "x", "garantia": "pay"}, 1)  # N7: ignorado
     assert "&f=p" in u({"termo": "x", "filtro_vendedor": "particular"}, 1)
     assert "&f=c" in u({"termo": "x", "filtro_vendedor": "loja"}, 1)
-    assert "&ps=100&pe=230" in u({"termo": "x", "preco_min": 100, "preco_max": 200}, 1)   # +15% p/ negociar
+    assert "&ps=100&pe=220" in u({"termo": "x", "preco_min": 100, "preco_max": 200}, 1)   # até 10% acima do teto
     c = u({"termo": "punto", "tipo": "carro", "estado": "go"}, 1)
     assert "carros-vans-e-utilitarios/estado-go?q=punto" in c
     assert u({"termo": "", "tipo": "carro", "filtros_extra": {"ano_min": 2010, "ano_max": 2014}},
@@ -743,15 +743,15 @@ CASOS_RESSALVA = [
     ("Sem defeitos, sem riscos, nunca foi aberta. Nota fiscal e caixa.", 1800, "COMPRAR", "comprar"),
     # golpe nunca alerta, mesmo barato
     ("Placa nova. Pagamento antecipado via pix, envio pelos correios.", 1500, "IGNORAR", ""),
-    # negociação acima do teto (coletado pela margem de 15%)
+    # até 10% acima do teto (aqui 8%): avisa pelos mesmos critérios de quem cabe, com nota
+    # pior (🟡), aceite proposta ou não — "aceito proposta" é só um ponto a favor
     ("Placa perfeita, com caixa. Aceito proposta.", 2050, "VER", "negociar"),
-    ("Placa perfeita, com caixa. Valor fixo.", 2050, "IGNORAR", ""),
-    ("Placa perfeita, com caixa. Não aceito propostas.", 2050, "IGNORAR", ""),
-    # pouco acima do teto e o vendedor não disse nada: aparece (VER), sem alerta
-    ("Placa perfeita, com caixa, retirada em mãos.", 2050, "VER", ""),
-    # 13% acima sem dizer nada: fora (de 8% a 15% só com "aceito proposta")
+    ("Placa perfeita, com caixa. Valor fixo.", 2050, "VER", "negociar"),
+    ("Placa perfeita, com caixa. Não aceito propostas.", 2050, "VER", "negociar"),
+    ("Placa perfeita, com caixa, retirada em mãos.", 2050, "VER", "negociar"),
+    # 13% acima: fora, com ou sem "aceito proposta"
     ("Placa perfeita, com caixa, retirada em mãos.", 2150, "IGNORAR", ""),
-    ("Placa perfeita, com caixa. Aceito proposta.", 2150, "VER", "negociar"),
+    ("Placa perfeita, com caixa. Aceito proposta.", 2150, "IGNORAR", ""),
     # preço suspeito (< 45% do teto) e limpo: nunca COMPRAR
     ("Placa nova lacrada, envio imediato.", 700, "VER", ""),
 ]
@@ -773,7 +773,7 @@ def test_p3_ressalvas_e_negociacao():
     assert "⚠️ barulho" in av["contras"]
     neg = avaliar(_item(termo="rtx 5060", titulo="RTX 5060", preco_max=1900, preco=2050,
                         descricao="Aceito proposta. Com caixa."), [])
-    assert neg["avaliacao_preco"] == "negociavel" and any("ofereça até R$ 1.900" in o for o in neg["observacoes"])
+    assert neg["avaliacao_preco"] == "acima_teto" and any("ofereça até R$ 1.900" in o for o in neg["observacoes"])
 
 
 class NotifierFalso:
@@ -830,8 +830,8 @@ def test_p3_fila_notifica_certo():
 
 
 def test_p3_alerta_negociar_e_teto():
-    """Ponta a ponta: acima do teto + 'aceito proposta' -> 🟡 notificado; o preço
-    cai p/ dentro do teto -> alerta 'entrou no seu teto'."""
+    """Ponta a ponta: até 10% acima do teto -> 🟡 notificado; o preço cai p/ dentro
+    do teto -> alerta 'entrou no seu teto'."""
     novo_banco()
     bid = criar(termo="rtx 5060", preco_max=1900)
     p = {"url": "https://x/a-9100001", "list_id": 9100001, "titulo": "RTX 5060 Galax", "preco": 2050}
@@ -2103,7 +2103,7 @@ _MERC_3090 = {"n": 40, "mediana": 7200, "variantes": {}}
 def test_p11_nota_pelo_mercado():
     """Com teto, só PECHINCHA alerta: no teto (6.000) com o mercado a 7.200 é o
     preço normal (VER, sem alerta); bem abaixo do mercado é pechincha; metade
-    do mercado é suspeito. Acima do teto continua a regra do teto."""
+    do mercado é suspeito. Até 10% acima do teto vale a mesma régua, com nota pior."""
     it = lambda **kw: _item(preco_max=6000, mercado=_MERC_3090, **kw)
     normal = avaliar(it(preco=6000), [])
     assert normal["recomendacao"] == "VER" and not normal["alerta"] and normal["avaliacao_preco"] == "justo", normal
@@ -2122,8 +2122,11 @@ def test_p11_nota_pelo_mercado():
     r80 = {p: avaliar(_item(termo="rtx 5080", titulo="RTX 5080 16GB Gigabyte", preco=p,
                             preco_max=6300, mercado=m80), []) for p in (2800, 4000, 6000, 6300)}
     assert [r80[p]["alerta"] for p in (2800, 4000, 6000, 6300)] == ["", "suspeita", "suspeita", "comprar"], r80
-    acima = avaliar(it(preco=6500, descricao=_item()["descricao"] + " Aceito proposta."), [])
-    assert acima["avaliacao_preco"] == "negociavel" and acima["referencia"] == "teto" and "vs seu teto" in acima["resumo"]
+    acima = avaliar(it(preco=6500, descricao=_item()["descricao"] + " Aceito proposta."), [])   # 8% acima do teto
+    assert acima["avaliacao_preco"] == "acima_teto" and acima["referencia"] == "mercado" and "vs mercado" in acima["resumo"]
+    assert acima["alerta"] == "" and "8% acima do seu teto" in acima["motivo"], acima      # -10% do mercado: preço normal
+    longe = avaliar(it(preco=6700), [])                             # 12% acima: fora, pela regra do teto
+    assert longe["recomendacao"] == "IGNORAR" and longe["referencia"] == "teto" and "vs seu teto" in longe["resumo"], longe
     sem = avaliar(_item(preco_max=6000, preco=6000), [])            # sem medição: regra do teto
     assert sem["recomendacao"] == "COMPRAR" and sem["referencia"] == "teto", sem
     defeito = avaliar(it(preco=2000, termo="rtx 3090 com defeito",
@@ -2163,7 +2166,7 @@ def test_p11_nota_pelo_mercado():
         rodar(notifier.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 6500}, acima))
     finally:
         notifier._enviar_foto = foto
-    assert "-24% vs mercado" in textos[0] and "+8% vs seu teto" in textos[1], textos
+    assert "-24% vs mercado" in textos[0] and "(-10% vs mercado) · ⬆️ 8% acima do seu teto" in textos[1], textos
     rodar(notifier.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 4000}, sus))
     assert "PECHINCHA SUSPEITA" in textos[2] and "COMPRAR" not in textos[2], textos[2]
 
@@ -3018,7 +3021,7 @@ def test_p13_aluguel_url_e_filtros():
     varios = u({"cidade": "Vila Açaí", "bairros": ["Bairro Um", "Centro"], "quartos_min": 3, "vagas_min": 2,
                 "area_min": 70}, preco_max=2000, filtro_vendedor="particular", termo="kitnet")
     assert "/estado-go/vila-acai?q=kitnet&" in varios and "bairro" not in varios        # vários bairros: filtro local
-    assert varios.endswith("&pe=2300&f=p&ros=3&ros=4&ros=5&gsp=2&gsp=3&gsp=4&gsp=5&ss=70"), varios
+    assert varios.endswith("&pe=2200&f=p&ros=3&ros=4&ros=5&gsp=2&gsp=3&gsp=4&gsp=5&ss=70"), varios
     assert "/imoveis/aluguel/estado-go?" in u({"imovel": "quarto"})                     # quarto: categoria no filtro local
     # ficha + custo
     a = _ap()
@@ -3132,10 +3135,12 @@ def test_p13_aluguel_avaliacao():
     # teto vale p/ o TOTAL: aluguel 2.900 cabe, mas com condomínio e IPTU passa 17%
     acima = avaliar(item(aluguel=2900), [])
     assert acima["alerta"] == "" and acima["recomendacao"] == "IGNORAR" and "O aluguel cabe" in acima["observacoes"][0], acima
-    pouco = avaliar(item(aluguel=2500), [])                              # total 3.100: 3% acima, sem falar em negociar
-    assert pouco["alerta"] == "" and pouco["recomendacao"] == "VER", pouco
-    negocia = avaliar(item(aluguel=2700, descricao=desc + " Aceito proposta."), [])
-    assert negocia["alerta"] == "negociar" and negocia["avaliacao_preco"] == "negociavel", negocia
+    pouco = avaliar(item(aluguel=2500), [])                              # total 3.100: 3% acima do teto: avisa, nota pior
+    assert (pouco["alerta"], pouco["recomendacao"], pouco["avaliacao_preco"]) == ("novo", "VER", "acima_teto"), pouco
+    assert pouco["contras"][0] == "⬆️ total 3% acima do seu teto de R$ 3.000" and pouco["score"] < normal["score"], pouco
+    negocia = avaliar(item(aluguel=2700, descricao=desc + " Aceito proposta."), [])   # total 3.300: 10% acima
+    assert negocia["avaliacao_preco"] == "acima_teto" and negocia["acima_do_teto"] == 10, negocia   # proposta: só ponto a favor
+    assert any("ofereça até R$ 3.000" in o for o in negocia["observacoes"]) and negocia["score"] < pouco["score"], negocia
     # sem teto: só o barato de verdade avisa; sem mercado e com teto: "novo"
     assert avaliar(item(aluguel=2250, preco_max=0), [])["alerta"] == ""
     assert avaliar(item(aluguel=1750, preco_max=0), [])["alerta"] == "comprar"
@@ -3209,18 +3214,19 @@ def test_p13_aluguel_ponta_a_ponta():
                          garage_spaces="1"),
              _imovel_olx(9004, "Apartamento por temporada", 1800, rooms="2", garage_spaces="1")]
     # a referência de preço são os próprios anúncios do filtro: nenhuma requisição a mais
-    olx = OlxFalsa({"o=1&sf=1&pe=3450": (200, pagina(busca + mercado)), "anuncio-": (200, pagina_anuncio(desc))})
+    olx = OlxFalsa({"o=1&sf=1&pe=3300": (200, pagina(busca + mercado)), "anuncio-": (200, pagina_anuncio(desc))})
     scheduler._sessao = olx
     textos = []
     notifier._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
     rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
     urls = olx.paginas()
-    assert any("/imoveis/aluguel/apartamentos/estado-go/cidade-alfa?o=1&sf=1&pe=3450&ros=2" in u for u in urls), urls
-    assert all("pe=3450" in u or "anuncio-" in u for u in urls), urls
+    assert any("/imoveis/aluguel/apartamentos/estado-go/cidade-alfa?o=1&sf=1&pe=3300&ros=2" in u for u in urls), urls
+    assert all("pe=3300" in u or "anuncio-" in u for u in urls), urls
     assert all(p.startswith("RSC ") and p.endswith("&_rsc") for p in olx.pedidos if "anuncio-" not in p), olx.pedidos
     assert sql("SELECT COUNT(*) FROM anuncios")[0][0] == 13, sql("SELECT titulo FROM anuncios")   # o de outro bairro nem é gravado
     m = db.obter_busca(b["id"])["mercado"]
-    assert m["n"] == 12 and len(m["amostras"]["cidade alfa|bairro um|2"]) == 12, m      # o de temporada fica fora
+    # o de temporada fica fora, e o de total 3.400 (13% acima do teto) também
+    assert m["n"] == 11 and len(m["amostras"]["cidade alfa|bairro um|2"]) == 11, m
     rodar(avaliador.processar_fila(notifier))
     an = {r[0]: r[1:] for r in sql("SELECT a.titulo, an.decisao, an.alerta, an.avaliacao_preco FROM analises an "
                                    "JOIN anuncios a ON a.id = an.anuncio_id")}
@@ -3237,7 +3243,7 @@ def test_p13_aluguel_ponta_a_ponta():
     sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute')")
     rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
     rodar(avaliador.processar_fila(notifier))
-    assert len([t for t in textos if "Ver anúncio" in t]) == avaliador.MAX_ALERTAS and all("pe=3450" in u for u in olx.pedidos[n:]), olx.pedidos[n:]
+    assert len([t for t in textos if "Ver anúncio" in t]) == avaliador.MAX_ALERTAS and all("pe=3300" in u for u in olx.pedidos[n:]), olx.pedidos[n:]
     # cidade que a OLX não reconhece (ela ignora e devolveria o estado inteiro): erro claro, na hora
     avisos = []
     notifier.alertar = lambda chave, texto, horas=12: avisos.append((chave, texto)) or True
@@ -3469,7 +3475,7 @@ def test_p13_aluguel_raio_e_quartos_max():
     b = db.listar_buscas()[0]
     assert b["nome"] == "aluguel 1-1q cidade alfa" and b["filtros_extra"]["centro"] == [-10.0, -50.0], b
     u = scheduler._montar_url(b, 1)
-    assert u.endswith("&pe=1725&ros=1") and "ros=2" not in u, u
+    assert u.endswith("&pe=1650&ros=1") and "ros=2" not in u, u
     assert scheduler._montar_url({**b, "filtros_extra": {"quartos_max": 3, "quartos_min": 2}}, 1).endswith("&ros=2&ros=3")
     for ruim, erro in (("perto=abc raio=8", "latitude,longitude"), ("perto=-10,-50", "raio exige"), ("raio=8", "raio exige"),
                        ("quartos=3-2", "quartos_min maior"), ("perto=-100,-50 raio=8", "latitude,longitude")):
@@ -4283,7 +4289,7 @@ def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
     e o `notificado` ainda calava a avaliação. Vale só p/ quem o teto descartou.
     O veredito é o do avaliador de verdade: se o texto do motivo mudar, isto avisa."""
     novo_banco()
-    bid = criar(preco_max=6000)
+    bid = criar(preco_max=7000)
     scheduler._preencher_descricoes = _sem_espera
     defeito = "Placa com defeito, não liga e não dá vídeo. Vendo no estado, para retirada de peças."
     quedas = []
@@ -4291,9 +4297,12 @@ def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
         quedas.append((p["list_id"], antigo, p["preco"]))
         return True
     notifier.enviar_queda = queda
-    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 6500), _placa18(1803002, 6500, defeito),
+    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 6700), _placa18(1803002, 6700, defeito),
                                            _placa18(1803003, 6800, "Placa em perfeito estado. Preço fixo, não aceito propostas.")])
     rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    # mais de 10% acima do teto nem é coletado: o teto só "descarta" quem já estava no banco
+    # quando o usuário o baixou (7.000 -> 6.000 deixa os três 12-13% acima)
+    db.atualizar_busca(bid, {"preco_max": 6000})
     rodar(avaliador.processar_fila(None))
     vistos = {r["url"][-7:]: dict(r) for r in sql(
         "SELECT a.url, an.decisao, an.recomendacao, an.motivo FROM anuncios a JOIN analises an ON an.anuncio_id = a.id")}
@@ -4303,14 +4312,14 @@ def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
     scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 5900), _placa18(1803002, 5900, defeito),
                                            _placa18(1803003, 5950)])
     rodar(scheduler.processar_busca(db.obter_busca(bid)))
-    assert quedas == [(1803001, 6500, 5900), (1803003, 6800, 5950)], quedas
+    assert quedas == [(1803001, 6700, 5900), (1803003, 6800, 5950)], quedas
     assert sql("SELECT notificado FROM anuncios WHERE url LIKE '%1803002'")[0][0] == 0   # o do defeito: sem aviso...
     rodar(avaliador.processar_fila(None))                                              # ...e a avaliação segue dizendo não
     assert sql("SELECT an.recomendacao FROM analises an JOIN anuncios a ON a.id = an.anuncio_id "
                "WHERE a.url LIKE '%1803002'")[0][0] == "IGNORAR"
-    # quem já era opção acima do teto (VER: negociável) continua avisando ao cruzar
+    # quem já era opção acima do teto (VER: até 10% acima) continua avisando ao cruzar
     aid = sql("SELECT id FROM anuncios WHERE url LIKE '%1803002'")[0][0]
-    db.salvar_analise(aid, _an18("VER", "negociável até o seu teto"))
+    db.salvar_analise(aid, _an18("VER", "2% acima do seu teto"))
     sql("UPDATE anuncios SET preco=6100 WHERE id=?", aid)
     scheduler.raspar_busca = _fake_raspar([_placa18(1803002, 6000, defeito)])           # 6.100 -> 6.000: cruzou
     rodar(scheduler.processar_busca(db.obter_busca(bid)))
@@ -4722,16 +4731,20 @@ def test_p19_bairro_citado_na_descricao():
 
 def test_p19_proposta_de_troca_nao_e_negociar():
     """"Aceito propostas de troca" não é aceitar proposta de preço (16922: R$ 1.900
-    com teto de 1.750 saiu como 🟡 "negociável até o seu teto")."""
+    com teto de 1.750 saiu como "negociável até o seu teto")."""
     it = lambda frase: _item(termo="rtx 3070", titulo="Troco ou vendo RTX 3070", preco=1900, preco_max=1750,
                              descricao="VENDO OU TROCO - RTX 3070 ZOTAC OC 8GB. Tenho interesse em venda ou troca por "
                                        "placa AMD de desempenho equivalente. " + frase)
     troca = avaliar(it("Aceito propostas de troca, sem volta!"), [])
-    assert troca["alerta"] == "" and "aceita negociação" not in troca["pros"], troca
-    assert avaliar(it("Aceito oferta de troca."), [])["alerta"] == ""
-    assert avaliar(it("Aceito propostas."), [])["alerta"] == "negociar"
+    assert "aceita negociação" not in troca["pros"] and not any("ofereça" in o for o in troca["observacoes"]), troca
+    assert "aceita negociação" not in avaliar(it("Aceito oferta de troca."), [])["pros"]
+    prop = avaliar(it("Aceito propostas."), [])
+    assert "aceita negociação" in prop["pros"] and any("ofereça até R$ 1.750" in o for o in prop["observacoes"]), prop
+    # desde a regra dos 10% o alerta não depende de aceitar proposta: 9% acima avisa nos dois casos
+    assert troca["alerta"] == prop["alerta"] == "negociar"
     # recusar troca não é preço fixo
-    assert "preço fixo" not in avaliar(it("Não aceito propostas de troca."), [])["motivo"]
+    assert not any("preço é fixo" in o for o in avaliar(it("Não aceito propostas de troca."), [])["observacoes"])
+    assert any("preço é fixo" in o for o in avaliar(it("Valor fixo."), [])["observacoes"])
 
 
 def test_p19_temporada_e_quarto_na_descricao():
@@ -4881,6 +4894,188 @@ def test_p19_fila_relida_por_lote():
     assert len(chamadas) == 250 and db.tamanho_fila() == 3, (len(chamadas), db.tamanho_fila())     # cada um 1 vez só
     assert [r[0] for r in sql("SELECT tentativas FROM fila")] == [1, 1, 1]
     _erros_de_log.clear()                            # o logger.exception da falha simulada é esperado
+
+
+# ── P20: até 10% acima do teto é coletado e avisado, com nota pior ──
+# Pedido do dono: "10% acima é mapeado e enviado, descrito como acima do teto e com
+# nota pior por ser mais caro". Uma constante só (avaliador.ACIMA_DO_TETO) no lugar
+# da margem de negociação de 15% e do limite de 8% sem alerta.
+
+_DESC20 = ("Placa em perfeito estado, funcionando normalmente, usada apenas em jogos leves, "
+           "retirada em mãos no centro da cidade.")
+
+
+def _p20(preco, mercado=3000, **kw):
+    """RTX 3060 com teto de R$ 2.000 (mercado a 3.000 por padrão: tudo é pechincha, só o teto muda)."""
+    return avaliar(_item(**{"termo": "rtx 3060", "titulo": "RTX 3060 12GB Galax", "preco": preco, "preco_max": 2000,
+                            "descricao": _DESC20, "mercado": {"n": 50, "mediana": mercado, "variantes": {}} if mercado else "",
+                            **kw}), [])
+
+
+def test_p20_ate_10_por_cento_acima_do_teto_avisa_com_nota_pior():
+    assert avaliador.ACIMA_DO_TETO == 0.10
+    assert not hasattr(avaliador, "MARGEM_NEGOCIACAO") and not hasattr(avaliador, "MARGEM_SILENCIOSA")
+    faixa = lambda v: avaliador.excesso_do_teto(v, 2000)
+    assert [faixa(v) for v in (0, 1500, 2000, 2001, 2100, 2101, 2200, 2201, 3000)] == [0, 0, 0, 1, 1, 2, 2, None, None]
+    assert avaliador.excesso_do_teto(5000, 0) == 0                      # sem teto não há "acima"
+    dentro, mais3, mais5, mais7, mais10, mais11 = (_p20(v) for v in (2000, 2060, 2100, 2140, 2200, 2220))
+    # dentro do teto: como sempre, sem falar em "acima"
+    assert (dentro["recomendacao"], dentro["alerta"], dentro["avaliacao_preco"], dentro["acima_do_teto"]) == \
+        ("COMPRAR", "comprar", "bom", 0) and "acima do seu teto" not in dentro["motivo"] and not dentro["contras"], dentro
+    # +3% e +5%: mesmos critérios (pechincha de 30% = alerta), 1 ponto a menos, e está escrito
+    for av, pct in ((mais3, 3), (mais5, 5)):
+        assert (av["recomendacao"], av["alerta"], av["avaliacao_preco"], av["acima_do_teto"]) == \
+            ("COMPRAR", "comprar", "acima_teto", pct), av
+        assert av["score"] == dentro["score"] - 1 and f"{pct}% acima do seu teto" in av["motivo"], av
+        assert av["contras"] == [f"⬆️ {pct}% acima do seu teto de R$ 2.000"] and "pechincha" in av["motivo"], av
+    # +7% e +10% exatos: 2 pontos a menos; ainda avisa (🟡: o preço compensa a ressalva)
+    for av, pct in ((mais7, 7), (mais10, 10)):
+        assert (av["recomendacao"], av["alerta"], av["avaliacao_preco"], av["acima_do_teto"]) == \
+            ("VER", "negociar", "acima_teto", pct), av
+        assert av["score"] == _p20(2000, mercado=2800)["score"] - 2 and f"{pct}% acima do seu teto" in av["motivo"], av
+    # +11%: fora, sem alerta, com o motivo que o aviso "ENTROU NO SEU TETO" reconhece
+    assert (mais11["recomendacao"], mais11["alerta"], mais11["avaliacao_preco"], mais11["acima_do_teto"]) == \
+        ("IGNORAR", "", "caro", 0), mais11
+    assert mais11["motivo"] == "11% acima do seu teto de R$ 2.000" and scheduler._SO_TETO.fullmatch(mais11["motivo"])
+    assert mais11["referencia"] == "teto" and "(+11% vs seu teto)" in mais11["resumo"], mais11
+    # "aceito proposta" não decide mais nada: é um ponto a favor (e "valor fixo", uma observação)
+    prop, fixo = _p20(2140, descricao=_DESC20 + " Aceito proposta."), _p20(2140, descricao=_DESC20 + " Valor fixo.")
+    assert prop["alerta"] == fixo["alerta"] == mais7["alerta"] and prop["score"] == fixo["score"] == mais7["score"]
+    assert "aceita negociação" in prop["pros"] and any("ofereça até R$ 2.000" in o for o in prop["observacoes"]), prop
+    assert any("preço é fixo" in o for o in fixo["observacoes"]) and "aceita negociação" not in fixo["pros"], fixo
+    assert not any("ofereça" in o for o in _p20(2220, descricao=_DESC20 + " Aceito proposta.")["observacoes"])
+    # R$ 4 acima do teto não é "0% acima"
+    assert _p20(2004)["acima_do_teto"] == 1 and "1% acima do seu teto" in _p20(2004)["motivo"]
+
+
+def test_p20_acima_do_teto_usa_os_mesmos_criterios_de_quem_cabe():
+    """O que não alertaria dentro do teto não alerta acima dele; o que tem ressalva
+    ou golpe segue a regra de sempre; a nota nunca fica igual à de quem cabe."""
+    # preço normal do mercado: VER sem alerta, dentro ou acima (o texto não diz "cabe")
+    normal, acima = _p20(2000, mercado=2200), _p20(2060, mercado=2200)
+    assert (normal["alerta"], normal["avaliacao_preco"]) == ("", "justo") and any("Cabe no seu teto" in o for o in normal["observacoes"])
+    assert (acima["alerta"], acima["avaliacao_preco"], acima["score"]) == ("", "acima_teto", normal["score"] - 1), acima
+    assert not any("Cabe no seu teto" in o for o in acima["observacoes"]) and "3% acima do seu teto" in acima["motivo"], acima
+    # sem mercado medido a régua é o teto: dentro é 🟢; até 10% acima, 🟡 com a nota menor
+    dentro, mais3, mais7, mais11 = (_p20(v, mercado=0) for v in (2000, 2060, 2140, 2220))
+    assert (dentro["alerta"], dentro["motivo"]) == ("comprar", "dentro do seu teto de R$ 2.000"), dentro
+    assert [(a["alerta"], a["score"] - dentro["score"], a["motivo"]) for a in (mais3, mais7)] == \
+        [("negociar", -1, "3% acima do seu teto"), ("negociar", -2, "7% acima do seu teto")], (mais3, mais7)
+    assert mais3["referencia"] == "teto" and mais11["recomendacao"] == "IGNORAR" and mais11["alerta"] == ""
+    # o desconto sai da nota final: nem o teto de 10 nem os limites o engolem
+    rica = _DESC20 + " Com nota fiscal, garantia e na caixa."
+    assert _p20(2000, descricao=rica)["score"] == 10 and _p20(2060, descricao=rica)["score"] == 9
+    assert _p20(2200, descricao=rica)["score"] == 8 and _p20(2200, descricao=rica)["alerta"] == "comprar"
+    assert _p20(2000, descricao="")["score"] == 7 and _p20(2140, descricao="")["score"] == 5      # sem descrição: máx. 7
+    # defeito grave e golpe não passam a alertar por causa da margem
+    assert _p20(2100, descricao=_DESC20 + " Placa não dá vídeo, para reparo.")["alerta"] == ""
+    assert _p20(2100, descricao=_DESC20 + " Envio mediante pix antecipado.")["alerta"] == ""
+    # metade do mercado continua ⚠️ (o rótulo do golpe vale mais que o do teto)
+    sus = _p20(2100, mercado=4400)
+    assert (sus["alerta"], sus["avaliacao_preco"], sus["acima_do_teto"]) == ("suspeita", "suspeito", 5), sus
+    # carro: a mesma regra
+    carro = lambda preco: avaliar(_item(tipo="carro", termo="linea", titulo="Fiat Linea 1.8 2013", preco=preco, preco_max=30000,
+                                        atributos="Ano: 2013 · Quilometragem: 90000", descricao=_DESC20.replace("Placa", "Carro")), [])
+    assert (carro(31500)["avaliacao_preco"], carro(31500)["score"]) == ("acima_teto", carro(30000)["score"] - 1)
+    assert carro(33000)["acima_do_teto"] == 10 and carro(33500)["recomendacao"] == "IGNORAR"
+
+
+def test_p20_imovel_acima_do_teto_pelo_custo_total():
+    """Em imóvel a conta é sobre o TOTAL do mês (aluguel + condomínio + IPTU): até
+    10% acima avisa como o que cabe, com nota pior; além disso, fora."""
+    desc = "Apartamento de 2 quartos com armários, sala ampla e uma vaga de garagem coberta. Prédio com elevador e portaria 24 horas."
+    def ap(aluguel, texto=desc, **kw):                       # condomínio 500 + IPTU 100; teto 3.000; sem referência de preço
+        return avaliar({**_BUSCA_AP, "anuncio_id": 1, "busca_id": 1, "nome": "aluguel", "instrucoes": "", "criterios_inclusao": [],
+                        "criterios_exclusao": [], **_ap(aluguel=aluguel), "descricao": texto, "mercado": "", **kw}, [])
+    no_teto, mais3, mais5, mais8, mais10, mais12 = (ap(v) for v in (2400, 2500, 2550, 2650, 2700, 2750))
+    assert (no_teto["alerta"], no_teto["avaliacao_preco"], no_teto["acima_do_teto"], no_teto["contras"]) == ("novo", "sem_base", 0, []), no_teto
+    for av, pct, menos in ((mais3, 3, 1), (mais5, 5, 1), (mais8, 8, 2), (mais10, 10, 2)):
+        assert (av["alerta"], av["avaliacao_preco"], av["acima_do_teto"]) == ("novo", "acima_teto", pct), av
+        assert av["score"] == no_teto["score"] - menos and av["motivo"] == f"total {pct}% acima do seu teto", av
+        assert av["contras"] == [f"⬆️ total {pct}% acima do seu teto de R$ 3.000"], av
+        assert av["observacoes"] == [f"O aluguel cabe no seu teto, mas com condomínio/IPTU o total passa {pct}%"], av
+    assert (mais12["recomendacao"], mais12["alerta"], mais12["avaliacao_preco"]) == ("IGNORAR", "", "caro"), mais12
+    assert mais12["motivo"] == "total 12% acima do seu teto de R$ 3.000" and mais12["acima_do_teto"] == 0, mais12
+    # o 🟢 segue a nota: reformado e mobiliado é 8 no teto (🟢) e 7 a 3% acima (🏠, com o aviso)
+    bom = desc + " Todo reformado e mobiliado."
+    assert [(ap(v, bom)["alerta"], ap(v, bom)["score"]) for v in (2400, 2500)] == [("comprar", 8), ("novo", 7)]
+    # "aceito proposta" só soma a observação
+    prop = ap(2500, desc + " Aceito proposta.")
+    assert prop["alerta"] == "novo" and prop["score"] == mais3["score"] and "Aceita proposta — ofereça até R$ 3.000 no total" in prop["observacoes"]
+    # restrição de morador e golpe continuam sem avisar
+    assert ap(2500, desc + " Somente para moças.")["alerta"] == "" and ap(2500, desc + " Estou no exterior, envio as chaves.")["alerta"] == ""
+    # venda: o teto é o próprio preço
+    venda = lambda preco: avaliar({**_BUSCA_AP, "anuncio_id": 1, "busca_id": 1, "nome": "v", "instrucoes": "", "criterios_inclusao": [],
+                                   "criterios_exclusao": [], **_ap(negocio="Venda", aluguel=preco), "descricao": desc, "mercado": "",
+                                   "preco_max": 400000, "filtros_extra": {**_BUSCA_AP["filtros_extra"], "negocio": "venda"}}, [])
+    assert (venda(420000)["alerta"], venda(420000)["acima_do_teto"], venda(450000)["recomendacao"]) == ("novo", 5, "IGNORAR")
+
+
+def test_p20_alerta_e_painel_dizem_acima_do_teto():
+    """O alerta do Telegram traz "⬆️ N% acima do seu teto" na linha do preço e o rótulo
+    de preço; o /top e a análise antiga ("negociavel") não quebram."""
+    textos, foto = [], notifier._enviar_foto
+    notifier._enviar_foto = lambda *a, **k: False
+    notifier._enviar = lambda t, b=None: textos.append(t) or True
+    try:
+        base = {"preco_max": 2000, "titulo": "RTX 3060 12GB Galax", "termo": "rtx 3060"}
+        rodar(notifier.enviar_resultado({**base, "preco": 2060}, _p20(2060)))                    # mercado medido
+        rodar(notifier.enviar_resultado({**base, "preco": 2140}, _p20(2140, mercado=0)))         # só o teto
+        rodar(notifier.enviar_resultado({**base, "preco": 2000}, _p20(2000)))
+        velha = {**_p20(2060), "avaliacao_preco": "negociavel", "acima_do_teto": 0}             # gravada pela regra antiga
+        rodar(notifier.enviar_resultado({**base, "preco": 2060}, velha))
+        desc = "Apartamento de 2 quartos com armários, sala ampla e uma vaga de garagem coberta. Prédio com elevador."
+        ap = {**_BUSCA_AP, "anuncio_id": 1, "busca_id": 1, "nome": "aluguel", "instrucoes": "", "criterios_inclusao": [],
+              "criterios_exclusao": [], **_ap(aluguel=2500), "descricao": desc, "mercado": ""}
+        rodar(notifier.enviar_resultado(ap, avaliar(ap, [])))
+    finally:
+        notifier._enviar_foto = foto
+    assert "🟢 <b>COMPRAR</b>" in textos[0] and "💰 R$ 2.060 (-31% vs mercado) · ⬆️ 3% acima do seu teto" in textos[0], textos[0]
+    assert "💲 ⬆️ Acima do seu teto — nota menor por ser mais caro" in textos[0] and "• ⬆️ 3% acima do seu teto de R$ 2.000" in textos[0]
+    assert "VALE NEGOCIAR" in textos[1] and "💰 R$ 2.140 · ⬆️ 7% acima do seu teto" in textos[1] and "vs seu teto" not in textos[1], textos[1]
+    assert "acima do seu teto" not in textos[2] and "💚 Bom preço" in textos[2], textos[2]
+    assert "💲 ⬆️ Acima do seu teto" in textos[3], textos[3]
+    assert "🏠 ALUGUEL · 🏠 <b>NOVO NO SEU FILTRO</b>" in textos[4] and "💰 R$ 3.100/mês" in textos[4] and \
+        "· ⬆️ 3% acima do seu teto" in textos[4] and "💲 ⬆️ Acima do seu teto" in textos[4], textos[4]
+    assert tb._PRECO_TXT["acima_teto"] == tb._PRECO_TXT["negociavel"] == "acima do teto"
+    # painel: o cartão troca o "% vs mercado" pelo rótulo do teto, com o percentual do motivo
+    js = (Path(scheduler.__file__).parent / "frontend" / "app.js").read_text()
+    assert 'a.avaliacao_preco === "acima_teto"' in js and "% acima do seu teto/" in js and "acima do teto</span>" in js
+
+
+def test_p20_coleta_ate_10_por_cento_e_avisa():
+    """Ponta a ponta: a URL pede até teto+10%, o pós-filtro corta o resto, e o
+    anúncio 3% acima é avisado sem "aceito proposta" — com o aviso no texto."""
+    assert "&pe=2200" in scheduler._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1)
+    assert "pe=" not in scheduler._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1, teto=False)     # medição do mercado
+    passa = [p["preco"] for p in scheduler.filtrar_produtos({"preco_max": 2000}, [{"preco": v} for v in (0, 1900, 2000, 2200, 2201, 2300)])]
+    assert passa == [0, 1900, 2000, 2200], passa
+    assert "&pe=3300" in scheduler._montar_url({"tipo": "imovel", "estado": "go", "termo": "", "preco_max": 3000,
+                                                "filtros_extra": {"cidade": "Cidade Alfa"}}, 1)
+    novo_banco()
+    bid = criar(termo="rtx 3060", preco_max=2000)
+    db.salvar_mercado(bid, {"n": 50, "mediana": 3000, "variantes": {}})
+    sql("UPDATE buscas SET criado_em=datetime('now','-3 days'), ultimo_scan_full=datetime('now')")
+    scheduler._preencher_descricoes = _sem_espera
+    scheduler.raspar_busca = _fake_raspar([
+        {"url": f"https://sp.olx.com.br/x/placa-{2000000 + v}", "list_id": 2000000 + v, "titulo": "RTX 3060 12GB Galax", "preco": v,
+         "descricao": _DESC20, "local": f"Cidade {v}", "vendedor": "particular", "envio": "sem_envio"} for v in (2060, 2200, 2250)])
+    textos = []
+    notifier._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
+    notifier.TOKEN, notifier.CHAT_ID = "t", "1"
+    try:
+        rodar(scheduler.processar_busca(db.obter_busca(bid)))
+        rodar(avaliador.processar_fila(notifier))
+    finally:
+        notifier.CHAT_ID = ""
+    vistos = {r["preco"]: (r["notificado"], r["recomendacao"], r["alerta"], r["avaliacao_preco"]) for r in sql(
+        "SELECT a.preco, a.notificado, an.recomendacao, an.alerta, an.avaliacao_preco FROM anuncios a JOIN analises an ON an.anuncio_id = a.id")}
+    assert vistos == {2060: (1, "COMPRAR", "comprar", "acima_teto"), 2200: (1, "VER", "negociar", "acima_teto")}, vistos   # 2.250 nem entra
+    alertas = [t for t in textos if "Ver anúncio" in t]
+    assert len(alertas) == 2 and "⬆️ 3% acima do seu teto" in alertas[0] and "⬆️ 10% acima do seu teto" in alertas[1], alertas
+    # a listagem do painel e o /top leem o rótulo novo
+    assert {a["avaliacao_preco"] for a in db.anuncios_ativos("produto")} == {"acima_teto"}
+    assert "(acima do teto)" in tb.tratar_comando("/top")
 
 
 if __name__ == "__main__":
