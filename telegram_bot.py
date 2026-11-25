@@ -149,6 +149,9 @@ def _parse_add(args: list[str], tipo: str = "produto"):
             elif k in ("condicao", "condição"):
                 dados["condicao"] = v
             elif k in ("tipo", "categoria"):
+                if v == "imovel" and tipo != "imovel":
+                    # criava busca de imóvel sem cidade, bairro, quartos nem raio
+                    return None, "Imóvel tem comando próprio: /addaluguel (envie vazio p/ ver as opções)"
                 dados["tipo"] = v
             elif k == "intervalo":
                 dados["intervalo_min"] = max(5, min(1440, int(v)))

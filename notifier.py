@@ -119,9 +119,16 @@ def _enviar_foto(foto_url: str, legenda: str, botoes: dict | None = None) -> boo
 
 
 async def _enviar_com_foto(texto: str, foto_url: str, anuncio_id=None) -> bool:
+    global falha_de_rede
     botoes = teclado(anuncio_id)
+    falha_de_rede = False          # sem foto o _post nem roda: o valor seria o do envio anterior
     if await asyncio.to_thread(_enviar_foto, foto_url, texto, botoes):
         return True
+    if falha_de_rede:
+        # rede/Telegram fora (ou tempo esgotado com a foto talvez já entregue): tentar o
+        # texto em seguida gastava outro timeout e podia entregar o alerta em dobro,
+        # além da cópia do reenvio. O chamador reenvia na próxima volta
+        return False
     return await asyncio.to_thread(_enviar, texto, botoes)
 
 

@@ -291,7 +291,7 @@ function veredito(a) {
   if (a.alerta === "novo")     return ["ver", "Novo no seu filtro"];
   if (rec === "COMPRAR")       return ["comprar", "Boa opção"];
   if (rec === "VER")           return ["ver", "Vale olhar"];
-  if (rec === "IGNORAR" || a.decisao === "REPROVADO") return ["ignorar", "Descartado"];
+  if (rec === "IGNORAR") return ["ignorar", "Descartado"];
   return ["pendente", "Aguardando avaliação"];
 }
 
@@ -304,7 +304,7 @@ function textoPct(a) {
   return `<span class="pct ${cls}" title="${ref}">${txt}</span>`;
 }
 
-const ENVIO = { com_envio: "com envio", sem_envio: "sem envio", frete_gratis: "frete grátis", entrega_facil: "entrega fácil" };
+const ENVIO = { com_envio: "com envio", sem_envio: "sem envio" };
 const envioDe = a => a.envio ? (ENVIO[a.envio] || String(a.envio).replace(/_/g, " ")) : "";
 const ehAluguel = a => /aluguel/i.test(a.categoria || "");
 const precoDe = a => a.custo_total ? brl(a.custo_total) + (ehAluguel(a) ? "/mês" : "") : brl(a.preco);
@@ -748,8 +748,8 @@ function pintarGraficos() {
   $("area-precos").innerHTML = '<canvas id="chart-precos"></canvas>';
   $("area-scores").innerHTML = '<canvas id="chart-scores"></canvas>';
   if (typeof Chart === "undefined") {
-    semGrafico("area-precos", "Gráfico indisponível: a biblioteca não carregou (sem internet?).");
-    semGrafico("area-scores", "Gráfico indisponível: a biblioteca não carregou (sem internet?).");
+    semGrafico("area-precos", "Gráfico indisponível: a biblioteca não carregou.");
+    semGrafico("area-scores", "Gráfico indisponível: a biblioteca não carregou.");
     return;
   }
   const eixo = { ticks: { color: cor("--tinta-suave"), font: { size: 11 } }, grid: { color: cor("--linha") } };

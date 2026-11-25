@@ -382,57 +382,36 @@ def test_p2_erro_agenda_retentativa():
     assert b["status"] == "erro" and not db.buscas_para_processar() and alertas == []
 
 
-def test_p2_migracao_v1():
-    """Banco da era LLM/Xianyu: status 'monitor', JSON duplo, llm_fila, llm_cache."""
-    db.DB_PATH = Path(tempfile.mkdtemp(dir=_tmp.name)) / "velho.db"
+def test_p2_busca_nova_em_banco_com_default_antigo():
+    """O banco de produção nasceu com `status DEFAULT 'pendente'` (a migração da era
+    LLM/Xianyu saiu do código: nenhum banco passa mais por ela). Busca nova grava o
+    status explícito; pelo DEFAULT ela ficava fora de buscas_para_processar."""
+    db.DB_PATH = Path(tempfile.mkdtemp(dir=_tmp.name)) / "producao.db"
     c = sqlite3.connect(db.DB_PATH)
     c.executescript("""
-    CREATE TABLE buscas (id INTEGER PRIMARY KEY AUTOINCREMENT, nome TEXT, tipo TEXT DEFAULT 'produto',
-      plataforma TEXT NOT NULL DEFAULT 'olx', termo TEXT, criterios_inclusao TEXT DEFAULT '[]',
-      criterios_exclusao TEXT DEFAULT '[]', estado TEXT DEFAULT 'brasil', preco_min INT DEFAULT 0,
-      preco_max INT DEFAULT 0, filtro_envio TEXT DEFAULT 'qualquer', ordenacao TEXT DEFAULT 'sf=3',
-      garantia TEXT DEFAULT '', intervalo_min INT DEFAULT 30, status TEXT DEFAULT 'pendente',
-      fase TEXT DEFAULT 'scan',
-      criado_em TEXT, ultimo_scan TEXT, proximo_scan TEXT, filtro_vendedor TEXT DEFAULT 'qualquer',
-      instrucoes TEXT DEFAULT '', filtros_extra TEXT DEFAULT '{}', ultimo_scan_full TEXT);
-    CREATE TABLE anuncios (id INTEGER PRIMARY KEY, busca_id INT REFERENCES buscas(id) ON DELETE CASCADE,
-      url TEXT, hash TEXT, titulo TEXT, preco REAL, local TEXT, data_postagem TEXT, envio TEXT,
-      descricao TEXT, imagem TEXT DEFAULT '', vendedor TEXT DEFAULT '', atributos TEXT DEFAULT '',
-      primeira_vez TEXT, ultima_vez TEXT, notificado INT DEFAULT 0, UNIQUE(busca_id, hash));
-    CREATE TABLE analises (id INTEGER PRIMARY KEY, anuncio_id INT, decisao TEXT, resumo TEXT,
-      pros TEXT, contras TEXT, observacoes TEXT, score INT, preco_vs_mercado_pct INT,
-      avaliacao_preco TEXT, recomendacao TEXT, motivo TEXT, gerado_em TEXT, UNIQUE(anuncio_id));
-    CREATE TABLE llm_fila (id INTEGER PRIMARY KEY, anuncio_id INT, busca_id INT,
-      prioridade INT DEFAULT 0, tentativas INT DEFAULT 0, criado_em TEXT, UNIQUE(anuncio_id));
-    CREATE TABLE llm_cache (hash TEXT PRIMARY KEY, resultado TEXT, gerado_em TEXT);
-    INSERT INTO buscas (id, nome, termo, status, fase, criterios_inclusao, plataforma) VALUES
-      (3, 'a', 'rtx 5090', 'monitorando', 'monitor', '"[\\"lacrada\\"]"', 'olx'),
-      (4, 'x', 'rtx 5090', 'monitorando', 'scan', '"[]"', 'xianyu'),
-      (7, 'b', 'rtx 3090', 'monitor', 'monitor', '[]', 'olx'),
-      (8, 'c', 'punto', 'pausada', 'monitor', '[]', 'olx');
-    INSERT INTO anuncios (id, busca_id, url, hash, titulo, preco, descricao) VALUES
-      (1, 3, 'u1', 'h1', 'RTX 5090', 15000, '(sem descrição)'), (2, 7, 'u2', 'h2', 'RTX 3090', 4000, 'ok');
-    INSERT INTO llm_fila (anuncio_id, busca_id, prioridade) VALUES (2, 7, 2);
+    CREATE TABLE buscas (id INTEGER PRIMARY KEY AUTOINCREMENT, nome TEXT NOT NULL,
+      tipo TEXT NOT NULL DEFAULT 'produto', termo TEXT NOT NULL, criterios_inclusao TEXT DEFAULT '[]',
+      criterios_exclusao TEXT DEFAULT '[]', estado TEXT DEFAULT 'brasil', preco_min INTEGER DEFAULT 0,
+      preco_max INTEGER DEFAULT 0, filtro_envio TEXT DEFAULT 'qualquer', garantia TEXT DEFAULT '',
+      intervalo_min INTEGER DEFAULT 30, status TEXT DEFAULT 'pendente', fase TEXT DEFAULT 'scan',
+      criado_em TEXT DEFAULT (datetime('now')), ultimo_scan TEXT, proximo_scan TEXT,
+      filtro_vendedor TEXT DEFAULT 'qualquer', instrucoes TEXT DEFAULT '', filtros_extra TEXT DEFAULT '{}',
+      ultimo_scan_full TEXT, condicao TEXT DEFAULT 'funcionando', categorias TEXT DEFAULT '[]',
+      mercado TEXT DEFAULT '');
+    INSERT INTO buscas (id, nome, termo, status, fase) VALUES (7, 'b', 'rtx 3090', 'ativa', 'monitor');
+    PRAGMA user_version=1;
     """)
     c.commit()
     c.close()
     db.init_db()
     db.init_db()                                                       # idempotente
-    buscas = {b["id"]: b for b in db.listar_buscas()}
-    assert set(buscas) == {3, 7, 8}                                    # xianyu removido
-    assert buscas[7]["status"] == "ativa" and buscas[8]["status"] == "pausada"
-    assert buscas[3]["criterios_inclusao"] == ["lacrada"]
-    assert "plataforma" not in buscas[3] and "ordenacao" not in buscas[3]
-    tabelas = {r[0] for r in sql("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert "fila" in tabelas and not {"llm_fila", "llm_cache"} & tabelas
-    assert dict(sql("SELECT anuncio_id, prioridade FROM fila")) == {1: -1, 2: 2}
-    assert sql("SELECT descricao FROM anuncios WHERE id=1")[0][0] == ""
     assert sql("PRAGMA user_version")[0][0] == db.VERSAO_SCHEMA
-    # busca criada DEPOIS da migração, num banco cujo DEFAULT de status era 'pendente'
+    assert "'pendente'" in sql("SELECT sql FROM sqlite_master WHERE name='buscas'")[0][0]
     sql("UPDATE buscas SET proximo_scan=datetime('now','+20 minutes')")    # dentro do intervalo
     nova = criar(termo="rtx 5070")
     assert db.obter_busca(nova)["status"] == "ativa"
     assert [b["id"] for b in db.buscas_para_processar()] == [nova]
+    assert not hasattr(db, "_migrar_v1")
 
 
 def test_p2_manutencao_diaria():
@@ -1086,7 +1065,7 @@ def test_p5_api():
     assert c.post("/api/anuncios/999999/feedback", auth=A, json={"gostou": False}).status_code == 404
     st = c.get("/api/status", auth=A).json()
     assert "avaliações" in st["classificador"]
-    assert "modelo_carregado" not in st and st["buscas_pausadas"] == 1
+    assert set(st) == {"fila_pendente", "ultimo_processamento", "classificador"}      # só o que o painel lê
     # WS: sem credencial é recusado; com credencial conecta
     from starlette.websockets import WebSocketDisconnect
     from anyio import ClosedResourceError
@@ -1366,7 +1345,7 @@ def test_p7_broadcast_e_full_scan_diario():
 
 def test_p7_loop_do_scheduler_sobrevive():
     chamadas = []
-    async def ciclo():
+    async def ciclo(maximo=None):
         chamadas.append(1)
         if len(chamadas) == 1:
             raise RuntimeError("falha num ciclo")
@@ -1447,7 +1426,7 @@ def test_p7_banco_caminhos_restantes():
     db.salvar_analise(aid, {"decisao": "APROVADO", "resumo": "", "score": 8, "avaliacao_preco": "bom",
                             "recomendacao": "COMPRAR", "motivo": ""})
     st = db.stats_busca(bid)
-    assert st["total"] == 1 and st["qtd_comprar"] == 1 and st["preco_medio"] == 4000
+    assert st["preco_medio"] == 4000 and st["no_ar"]["comprar"] == 1
     assert st["distribuicao_scores"] == [{"score": 8, "quantidade": 1}] and len(st["historico_precos"]) == 1
     assert [r["id"] for r in db.listar_resultados(bid, "COMPRAR")] == [aid]
     assert db.listar_resultados(bid, "VER") == []
@@ -1507,7 +1486,7 @@ def test_p7_telegram_ramos_restantes():
     assert "termo" in tb.tratar_comando("/add tipo=produto min=10").lower() or \
         "/add" in tb.tratar_comando("/add tipo=produto min=10")
     assert "criada" in tb.tratar_comando("/add rtx 3090 tipo=carro")
-    assert "exige o estado" in tb.tratar_comando("/add rtx 3090 tipo=imovel")
+    assert "/addaluguel" in tb.tratar_comando("/add rtx 3090 tipo=imovel")
     assert "inválido para tipo (use: produto, carro, imovel)" in tb.tratar_comando("/add x tipo=barco")
     assert "inválido para vendedor" in tb.tratar_comando("/add x vendedor=amigo")
     assert "Input should" not in tb.tratar_comando("/add x intervalo=abc") + tb.tratar_comando("/add x min=-5")
@@ -1573,7 +1552,7 @@ def test_p7_api_rotas_restantes():
     assert c.post(f"/api/buscas/{bid}/retomar", auth=A).json() == {"ok": True}
     assert db.obter_busca(bid)["status"] == "ativa"
     assert c.post(f"/api/buscas/{bid}/scan-agora", auth=A).json() == {"ok": True}
-    assert c.get(f"/api/buscas/{bid}/stats", auth=A).json()["total"] == 0
+    assert c.get(f"/api/buscas/{bid}/stats", auth=A).json()["no_ar"]["total"] == 0
     assert c.get(f"/api/buscas/{bid}/resultados?recomendacao=COMPRAR", auth=A).json() == []
     assert c.post("/api/buscas/999/retomar", auth=A).status_code == 404
     assert c.delete(f"/api/buscas/{bid}", auth=A).json() == {"ok": True} and not db.obter_busca(bid)
@@ -3919,9 +3898,9 @@ def test_p15_auditoria_do_banco():
     fid = sql("SELECT id FROM fila")[0][0]
     desiste = lambda: [db.incrementar_tentativas(fid) for _ in range(3)]
     desiste()
-    assert db.tamanho_fila() == 0 == db.listar_buscas()[0]["fila_pendente"] and not db.obter_fila_pendente()
+    assert db.tamanho_fila() == 0 and not db.obter_fila_pendente()
     db.adicionar_fila(ids[0], bid, 1)                                      # preço/descrição/título mudou
-    assert db.tamanho_fila() == 1 == db.listar_buscas()[0]["fila_pendente"]
+    assert db.tamanho_fila() == 1
     desiste()
     db.init_db()                                                           # reinício (código novo)
     assert sql("SELECT tentativas FROM fila WHERE id=?", fid)[0][0] == 0
@@ -4119,6 +4098,791 @@ def test_p16_anuncio_removido_da_olx():
     assert not sql("SELECT 1 FROM removidos")
 
 
+def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
+    """45 buscas venciam juntas e saíam em ~1 min: o Cloudflare respondia 403, tudo
+    pausava 15 min e elas se juntavam de novo. O laço faz UMA busca por volta e a
+    espera entre voltas espalha as vencidas por até 80% do intervalo; pedido do
+    usuário (busca nova, varrer agora, retomar, edição) passa na frente."""
+    novo_banco()
+    ids = [criar(nome=f"b{i}", termo=f"rtx 40{i}0") for i in range(4)]
+    sql("UPDATE buscas SET proximo_scan=datetime('now', '-' || id || ' minutes')")   # todas vencidas
+    feitas = []
+    async def raspar(busca, fase):
+        feitas.append(busca["id"])
+        return []
+    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    # uma por volta, a mais atrasada primeiro; 4 buscas de 30 min caberiam a cada
+    # 360 s, mas o teto da espera é PAUSA_ENTRE_BUSCAS
+    assert rodar(scheduler.ciclo(maximo=1)) == scheduler.PAUSA_ENTRE_BUSCAS and feitas == [ids[3]]
+    nova = criar(nome="nova", termo="rtx 5090")                  # criada no meio da fila
+    rodar(scheduler.ciclo(maximo=1))
+    assert feitas == [ids[3], nova]
+    db.forcar_scan(ids[3])                                       # "varrer agora"
+    rodar(scheduler.ciclo(maximo=1))
+    db.pausar_busca(ids[0]); db.retomar_busca(ids[0])            # retomar
+    rodar(scheduler.ciclo(maximo=1))
+    db.atualizar_busca(ids[3], {"termo": "rtx 4031"})            # edição que muda a varredura
+    rodar(scheduler.ciclo(maximo=1))
+    assert feitas[2:] == [ids[3], ids[0], ids[3]], feitas
+    rodar(scheduler.ciclo(maximo=1)); rodar(scheduler.ciclo(maximo=1))
+    assert feitas[5:] == [ids[2], ids[1]] and not db.buscas_para_processar()
+    assert rodar(scheduler.ciclo(maximo=1)) == scheduler.PAUSA_ENTRE_BUSCAS      # nada vencido: espera cheia
+    # sem `maximo` (testes, uso direto) a volta continua fazendo todas as vencidas
+    sql("UPDATE buscas SET proximo_scan=NULL")
+    feitas.clear()
+    rodar(scheduler.ciclo())
+    assert sorted(feitas) == sorted(ids + [nova])
+    # buscas demais: a espera encolhe p/ todas caberem em 80% do intervalo
+    for i in range(115):
+        criar(nome=f"c{i}", termo=f"modelo abc{i}")
+    sql("UPDATE buscas SET proximo_scan=NULL")
+    assert rodar(scheduler.ciclo(maximo=1)) == 48 * 30 / 120
+    # o laço usa maximo=1 e dorme o que a volta devolveu
+    esperas = []
+    class Fim(Exception): pass
+    async def espera(seg):
+        esperas.append(seg)
+        if len(esperas) == 3:
+            raise Fim
+    orig = scheduler.asyncio.sleep
+    scheduler.asyncio.sleep = espera
+    feitas.clear()
+    try:
+        rodar(scheduler.loop_scheduler())
+    except Fim:
+        pass
+    finally:
+        scheduler.asyncio.sleep = orig
+    # a cada volta sobra uma vencida a menos e a espera cresce junto
+    assert len(feitas) == 3 and esperas == [48 * 30 / n for n in (119, 118, 117)], (feitas, esperas)
+
+
+# ═══ PARTE 18 — AUDITORIA DE 24/11 (scheduler, banco, painel, Telegram) ═══
+
+def _an18(rec="COMPRAR", motivo=""):
+    return {"decisao": "APROVADO", "resumo": "", "score": 9 if rec == "COMPRAR" else 6, "avaliacao_preco": "bom",
+            "recomendacao": rec, "motivo": motivo, "alerta": "comprar" if rec == "COMPRAR" else ""}
+
+
+def _placa18(lid, preco, descricao="Placa em perfeito estado, com nota fiscal e caixa. Funcionando 100%."):
+    return {"url": f"https://sp.olx.com.br/x/placa-{lid}", "list_id": lid, "titulo": "Placa de video RTX 3090 24GB",
+            "preco": preco, "descricao": descricao, "local": "São Paulo", "vendedor": "particular", "envio": "sem_envio"}
+
+
+def test_p18_queda_com_telegram_fora_e_reenviada():
+    """Queda de preço com o Telegram fora do ar: o preço novo já estava gravado e
+    nada reenviava — o alerta sumia (o README promete que não some). Fica pendente
+    e sai numa volta seguinte; recusa definitiva (4xx) e anúncio apagado não voltam."""
+    novo_banco()
+    bid = criar(preco_max=6000)
+    scheduler._preencher_descricoes = _sem_espera
+    chamadas, no_ar, rede = [], [False], [True]
+    async def queda(busca, p, antigo, anuncio_id=None):
+        chamadas.append((anuncio_id, antigo, p["preco"]))
+        notifier.falha_de_rede = rede[0] and not no_ar[0]
+        return no_ar[0]
+    notifier.enviar_queda = queda
+    def leitura(preco):                       # o anúncio já alertado como boa opção aparece com outro preço
+        if sql("SELECT 1 FROM anuncios"):
+            db.salvar_analise(aid, _an18())
+            db.marcar_notificado(aid)
+            sql("DELETE FROM fila")
+        scheduler.raspar_busca = _fake_raspar([_placa18(1800001, preco)])
+        rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    try:
+        leitura(5000)
+        aid = sql("SELECT id FROM anuncios")[0][0]
+        leitura(4000)                                                  # caiu 20%, Telegram fora
+        assert chamadas == [(aid, 5000, 4000)] and len(scheduler._quedas_pendentes) == 1
+        rodar(scheduler.ciclo(maximo=1))                               # volta sem busca vencida: tenta de novo
+        assert len(chamadas) == 2 and len(scheduler._quedas_pendentes) == 1
+        leitura(3500)                                                  # caiu de novo: um aviso só, o mais novo
+        assert chamadas[-1] == (aid, 4000, 3500) and len(scheduler._quedas_pendentes) == 1
+        no_ar[0] = True                                                # Telegram voltou
+        rodar(scheduler.ciclo(maximo=1))
+        assert len(chamadas) == 4 and chamadas[-1] == (aid, 4000, 3500) and scheduler._quedas_pendentes == []
+        assert sql("SELECT notificado FROM anuncios")[0][0] == 1
+        rodar(scheduler.ciclo(maximo=1))
+        assert len(chamadas) == 4                                      # enviado uma vez só
+        no_ar[0], rede[0] = False, False                               # recusa definitiva (4xx): não volta
+        leitura(3000)
+        assert len(chamadas) == 5 and scheduler._quedas_pendentes == []
+        rede[0] = True                                                 # pendente de anúncio que saiu do banco: sem aviso
+        leitura(2500)
+        assert len(chamadas) == 6 and len(scheduler._quedas_pendentes) == 1
+        db.remover_anuncios([aid])
+        no_ar[0] = True
+        rodar(scheduler.ciclo(maximo=1))
+        assert len(chamadas) == 6 and scheduler._quedas_pendentes == []
+        # aviso que dá exceção não fica na frente da lista derrubando as voltas seguintes
+        async def quebra(*a, **k):
+            raise RuntimeError("aviso com defeito")
+        notifier.enviar_queda = quebra
+        aid2, _, _ = db.upsert_anuncio(bid, _placa18(1800002, 4000))
+        db.salvar_analise(aid2, _an18())
+        scheduler._quedas_pendentes.append((db.obter_busca(bid), aid2, _placa18(1800002, 3000), 4000))
+        try:
+            rodar(scheduler.ciclo(maximo=1))
+        except RuntimeError:
+            pass
+        assert scheduler._quedas_pendentes == []
+        rodar(scheduler.ciclo(maximo=1))                               # a volta seguinte roda inteira
+    finally:
+        scheduler._quedas_pendentes.clear()
+
+
+def test_p18_conferencia_nao_repete_quem_respondeu():
+    """Página que respondia 404/5xx não entrava em lista nenhuma: os mesmos anúncios
+    eram conferidos de novo a CADA volta (30 HEADs por volta numa instabilidade da
+    OLX). Rede fora para a rodada; rodada interrompida guarda o que já respondeu."""
+    novo_banco()
+    bid = criar()
+    ids = []
+    for i, horas in enumerate((5, 4, 3), 1):
+        aid, _, _ = db.upsert_anuncio(bid, {"url": f"https://sp.olx.com.br/x/placa-180200{i}", "list_id": 1802000 + i,
+                                            "titulo": "RTX 3090", "preco": 4000})
+        db.salvar_analise(aid, _an18())
+        sql("UPDATE anuncios SET ultima_vez=datetime('now', ?) WHERE id=?", f"-{horas} hours", aid)
+        ids.append(aid)
+    sql("UPDATE buscas SET ultimo_scan_full=datetime('now'), ultimo_scan=datetime('now')")
+    marcados = lambda: [r[0] for r in sql("SELECT id FROM anuncios WHERE verificado_em IS NOT NULL ORDER BY id")]
+    assert [c["id"] for c in db.para_conferir()] == ids
+    # 404 e 503: responderam; não são removidos (só o 410 é) nem conferidos de novo na volta seguinte
+    olx = OlxFalsa({"placa-1802001": (404, ""), "placa-1802002": (503, ""), "placa-1802003": (200, "")})
+    scheduler._sessao = olx
+    rodar(scheduler._conferir_no_ar()); rodar(scheduler._conferir_no_ar())
+    assert len(olx.pedidos) == 3 and marcados() == ids and db.para_conferir() == [], olx.pedidos
+    assert sql("SELECT COUNT(*) FROM anuncios")[0][0] == 3
+    # rede fora: para no 1º (os outros falhariam igual, 15 s cada) e ninguém é marcado
+    class RedeFora(OlxFalsa):
+        async def head(self, url, timeout=None, allow_redirects=True):
+            self.pedidos.append("HEAD " + url)
+            raise OSError("rede fora")
+    sql("UPDATE anuncios SET verificado_em=NULL")
+    olx = RedeFora({})
+    scheduler._sessao = olx
+    rodar(scheduler._conferir_no_ar())
+    assert len(olx.pedidos) == 1 and marcados() == []
+    # bloqueio (403) no meio: pausa as leituras, mas quem já respondeu fica marcado
+    olx = OlxFalsa({"placa-1802002": (403, "")})
+    scheduler._sessao = olx
+    rodar(scheduler._conferir_no_ar())
+    assert len(olx.pedidos) == 2 and marcados() == ids[:1] and scheduler._olx_pausa_ate > time.monotonic()
+    scheduler._olx_pausa_ate = 0.0
+    # 410 continua removendo (com o anúncio de controle no ar)
+    sql("UPDATE anuncios SET verificado_em=NULL")
+    sql("UPDATE anuncios SET ultima_vez=datetime('now') WHERE id=?", ids[2])        # o de controle
+    scheduler._sessao = OlxFalsa({"placa-1802001": (410, "")})
+    rodar(scheduler._conferir_no_ar())
+    assert [r[0] for r in sql("SELECT id FROM anuncios ORDER BY id")] == ids[1:] and marcados() == ids[1:2]
+
+
+def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
+    """O aviso "ENTROU NO SEU TETO" exigia só decisão APROVADO: placa "não liga, para
+    peças" (descartada por defeito grave) que caía p/ dentro do teto rendia alerta,
+    e o `notificado` ainda calava a avaliação. Vale só p/ quem o teto descartou.
+    O veredito é o do avaliador de verdade: se o texto do motivo mudar, isto avisa."""
+    novo_banco()
+    bid = criar(preco_max=6000)
+    scheduler._preencher_descricoes = _sem_espera
+    defeito = "Placa com defeito, não liga e não dá vídeo. Vendo no estado, para retirada de peças."
+    quedas = []
+    async def queda(busca, p, antigo, anuncio_id=None):
+        quedas.append((p["list_id"], antigo, p["preco"]))
+        return True
+    notifier.enviar_queda = queda
+    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 6500), _placa18(1803002, 6500, defeito),
+                                           _placa18(1803003, 6800, "Placa em perfeito estado. Preço fixo, não aceito propostas.")])
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    rodar(avaliador.processar_fila(None))
+    vistos = {r["url"][-7:]: dict(r) for r in sql(
+        "SELECT a.url, an.decisao, an.recomendacao, an.motivo FROM anuncios a JOIN analises an ON an.anuncio_id = a.id")}
+    assert all((v["decisao"], v["recomendacao"]) == ("APROVADO", "IGNORAR") for v in vistos.values()), vistos
+    assert scheduler._SO_TETO.fullmatch(vistos["1803001"]["motivo"]) and scheduler._SO_TETO.fullmatch(vistos["1803003"]["motivo"])
+    assert "problema grave" in vistos["1803002"]["motivo"] and not scheduler._SO_TETO.fullmatch(vistos["1803002"]["motivo"])
+    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 5900), _placa18(1803002, 5900, defeito),
+                                           _placa18(1803003, 5950)])
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    assert quedas == [(1803001, 6500, 5900), (1803003, 6800, 5950)], quedas
+    assert sql("SELECT notificado FROM anuncios WHERE url LIKE '%1803002'")[0][0] == 0   # o do defeito: sem aviso...
+    rodar(avaliador.processar_fila(None))                                              # ...e a avaliação segue dizendo não
+    assert sql("SELECT an.recomendacao FROM analises an JOIN anuncios a ON a.id = an.anuncio_id "
+               "WHERE a.url LIKE '%1803002'")[0][0] == "IGNORAR"
+    # quem já era opção acima do teto (VER: negociável) continua avisando ao cruzar
+    aid = sql("SELECT id FROM anuncios WHERE url LIKE '%1803002'")[0][0]
+    db.salvar_analise(aid, _an18("VER", "negociável até o seu teto"))
+    sql("UPDATE anuncios SET preco=6100 WHERE id=?", aid)
+    scheduler.raspar_busca = _fake_raspar([_placa18(1803002, 6000, defeito)])           # 6.100 -> 6.000: cruzou
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    assert quedas[-1] == (1803002, 6100, 6000) and len(quedas) == 3
+
+
+def test_p18_busca_em_monitor_com_resultado_vazio_conclui_o_full():
+    """Busca já em monitor cujo resultado ficava vazio nunca atualizava
+    `ultimo_scan_full`: o "full re-scan diário" se repetia a CADA intervalo (472
+    vezes numa busca de produção) e os anúncios dela nunca eram conferidos nem
+    encerrados. O 1º scan vazio continua sem virar monitor."""
+    novo_banco()
+    bid = criar()
+    fases = []
+    async def raspar(busca, fase):
+        fases.append(fase)
+        return list(resultado)
+    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    resultado = []
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    b = db.obter_busca(bid)
+    assert (b["fase"], b["ultimo_scan_full"]) == ("scan", None)        # busca nova sem resultado: segue em scan
+    resultado = [_placa18(1804001, 4000)]
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    assert db.obter_busca(bid)["fase"] == "monitor"
+    sql("UPDATE buscas SET ultimo_scan_full=datetime('now','-2 days')")
+    resultado = []                                                     # o anúncio foi vendido: a busca ficou vazia
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    assert fases[-1] == "scan" and not db.full_scan_vencido(bid)
+    assert sql("SELECT ultimo_scan_full >= datetime('now','-1 minute') FROM buscas")[0][0] == 1
+    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    assert fases[-1] == "monitor" and db.obter_busca(bid)["fase"] == "monitor"   # não refaz o full no intervalo seguinte
+
+
+def test_p18_sumidos_contam_um_dia_so():
+    """`sumidos` da foto diária usava 3 dias sobre `visto_ate`: o removido da OLX
+    (visto há pouco) entrava em 3 fotos seguidas (19-31 encerrados por dia viravam
+    46-80). Agora é `encerrado_em` nas últimas 24 h; a coluna entra em banco que já
+    existe pelo init_db."""
+    novo_banco()
+    bid = criar()
+    def anuncio(lid):
+        aid, _, _ = db.upsert_anuncio(bid, _placa18(lid, 4000))
+        db.salvar_analise(aid, _an18())
+        return aid
+    a, b = anuncio(1805001), anuncio(1805002)
+    db.remover_anuncios([a])
+    assert db.sumidos_no_dia(bid) == 1
+    assert sql("SELECT encerrado_em >= datetime('now','-1 minute') FROM encerrados")[0][0] == 1
+    sql("UPDATE encerrados SET encerrado_em=datetime('now','-25 hours')")          # encerrado ontem, visto há 26 h
+    sql("UPDATE encerrados SET visto_ate=datetime('now','-26 hours')")
+    assert db.sumidos_no_dia(bid) == 0                                               # já saiu na foto de ontem
+    # quem só sumiu da listagem (2 dias sem aparecer + full depois) também ganha a data
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-3 days')")
+    sql("UPDATE buscas SET ultimo_scan_full=datetime('now'), ultimo_scan=datetime('now')")
+    avaliador.registrar_metricas()
+    assert db.sumidos_no_dia(bid) == 1 and sql("SELECT sumidos FROM metricas_produto")[0][0] == 1
+    # banco de produção (tabela sem a coluna): o init_db cria e preenche com a melhor data que há
+    with db.get_conn() as c:
+        c.execute("ALTER TABLE encerrados DROP COLUMN encerrado_em")
+    antes = [tuple(r) for r in sql("SELECT * FROM encerrados ORDER BY anuncio_id")]
+    db.init_db()
+    depois = [dict(r) for r in sql("SELECT * FROM encerrados ORDER BY anuncio_id")]
+    assert [tuple(d[k] for k in d if k != "encerrado_em") for d in depois] == antes   # o resto não muda
+    assert all(d["encerrado_em"] == d["visto_ate"] for d in depois) and len(depois) == 2
+    sql("UPDATE encerrados SET encerrado_em='2026-01-01 00:00:00'")
+    db.init_db()                                                                     # idempotente: não refaz
+    assert {r[0] for r in sql("SELECT encerrado_em FROM encerrados")} == {"2026-01-01 00:00:00"}
+
+
+def test_p18_painel_recusa_outra_origem_sem_sec_fetch():
+    """O bloqueio de outro site dependia de Sec-Fetch-Site, que o navegador só manda
+    em HTTPS ou localhost. No painel aberto por http://IP:8080 (o uso do README) a
+    checagem não barrava nada: POST e /ws de outro site passavam. Sem o cabeçalho,
+    vale o Origin contra o Host."""
+    from fastapi.testclient import TestClient
+    import base64
+    import main
+    novo_banco()
+    c, A = TestClient(main.app), ("u", "p")
+    bid = c.post("/api/buscas", auth=A, json={"nome": "n", "termo": "rtx 3090"}).json()["id"]
+    pausar = lambda cab: c.post(f"/api/buscas/{bid}/pausar", auth=A, headers=cab).status_code
+    for cab in ({"Origin": "http://site-de-fora.example"}, {"Origin": "null"},
+                {"Origin": "http://testserver:8080"}, {"Origin": "http://testserver.example"}):
+        assert pausar(cab) == 403 and db.obter_busca(bid)["status"] == "ativa", cab
+    assert pausar({"Origin": "http://testserver"}) == 200                # o próprio painel
+    assert pausar({"Origin": "HTTP://TESTSERVER"}) == 200
+    assert pausar({}) == 200                                             # script/curl: sem cabeçalho nenhum
+    # com Sec-Fetch-Site (HTTPS/localhost) é ele quem decide: proxy que troca o Host não quebra o painel
+    assert pausar({"Origin": "https://painel.example", "Sec-Fetch-Site": "same-origin"}) == 200
+    assert pausar({"Origin": "http://testserver", "Sec-Fetch-Site": "cross-site"}) == 403
+    assert c.get("/api/buscas", auth=A, headers={"Origin": "http://site-de-fora.example"}).status_code == 200   # leitura
+    def ws_abre(origem):
+        cab = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode(), **({"Origin": origem} if origem else {})}
+        try:
+            with c.websocket_connect("/ws", headers=cab):
+                return True
+        except Exception:
+            return False
+    assert ws_abre("http://testserver") and ws_abre(None) and not ws_abre("http://site-de-fora.example")
+
+
+def test_p18_foto_com_rede_fora_nao_tenta_o_texto():
+    """sendPhoto que falhava por rede caía p/ o sendMessage: mais um timeout e, se a
+    foto tinha sido entregue (tempo de leitura esgotado), o alerta chegava 2 ou 3
+    vezes — o chamador ainda reenvia na volta seguinte. Só a recusa da foto (4xx:
+    imagem que o Telegram não baixa) cai p/ o texto."""
+    chamadas, rede_fora = [], [True]
+    def post(metodo, dados, timeout):
+        chamadas.append(metodo)
+        notifier.falha_de_rede = rede_fora[0]
+        return False
+    notifier._post = post
+    try:
+        assert rodar(notifier._enviar_com_foto("legenda", "https://i/1.jpg", 1)) is False
+        assert chamadas == ["sendPhoto"] and notifier.falha_de_rede
+        rede_fora[0] = False                                             # 400 na foto: manda o texto
+        chamadas.clear()
+        rodar(notifier._enviar_com_foto("legenda", "https://i/1.jpg", 1))
+        assert chamadas == ["sendPhoto", "sendMessage"]
+        notifier.falha_de_rede = True                                    # sobra do envio anterior; anúncio sem foto
+        chamadas.clear()
+        rodar(notifier._enviar_com_foto("legenda", "", 1))
+        assert chamadas == ["sendMessage"]
+    finally:
+        notifier.falha_de_rede = False
+
+
+def test_p18_grafico_vem_do_proprio_painel():
+    """O Chart.js vinha de uma CDN: script de terceiro rodando na origem autenticada
+    do painel (alcança a API inteira). Agora é o arquivo do pacote npm chart.js@4.4.0
+    servido pelo próprio bot; nenhum <script> de fora."""
+    import hashlib
+    import re
+    from fastapi.testclient import TestClient
+    import main
+    c = TestClient(main.app)
+    pagina = c.get("/", auth=("u", "p")).text
+    fontes = re.findall(r'<script[^>]*\ssrc="([^"]+)"', pagina)
+    assert fontes == ["/static/chart-4.4.0.umd.js", "/static/app.js"], fontes
+    r = c.get(fontes[0])
+    assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+    assert r.text.startswith("/*!\n * Chart.js v4.4.0\n") and "Released under the MIT License" in r.text[:200]
+    # o mesmo dist/chart.umd.js do pacote do registro npm (conferido com o integrity do registro)
+    assert len(r.content) == 204948
+    assert hashlib.sha256(r.content).hexdigest() == "321e3a3fa98da4aaa957d10be57cbb514de0989eed8f9d726b5d05902cd01904"
+
+
+def test_p18_add_nao_cria_imovel_e_painel_recebe_o_que_le():
+    """`/add ... tipo=imovel` criava busca de imóvel sem cidade, bairro nem quartos
+    (as opções de imóvel só existem no /addaluguel). E a faxina de campos que nada
+    lia: o que o app.js lê de /stats e /status continua vindo."""
+    import re
+    from fastapi.testclient import TestClient
+    import main
+    novo_banco()
+    for cmd in ("/add casa tipo=imovel estado=go", "/add casa estado=go categoria=imovel"):
+        assert "/addaluguel" in tb.tratar_comando(cmd), cmd
+    assert not db.listar_buscas()
+    assert "criada" in tb.tratar_comando("/addaluguel estado=go cidade=goiania quartos=2 max=2000")
+    assert "criada" in tb.tratar_comando("/add rtx 3090 max=6000")
+    c, A = TestClient(main.app), ("u", "p")
+    js = (Path(main.FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
+    bid = db.listar_buscas()[0]["id"]
+    stats = c.get(f"/api/buscas/{bid}/stats", auth=A).json()
+    lidos = set(re.findall(r"\bstats\.(\w+)", js))
+    assert lidos and lidos <= set(stats), lidos - set(stats)
+    status = c.get("/api/status", auth=A).json()
+    corpo = js[js.index("async function carregarStatus"):js.index("function conectarWS")]
+    lidos = set(re.findall(r"\bs\.(\w+)", corpo))
+    assert lidos and lidos <= set(status), lidos - set(status)
+    busca = c.get("/api/buscas", auth=A).json()[0]
+    assert {"total_comprar", "total_ver", "status", "fase", "ultimo_scan", "intervalo_min"} <= set(busca)
+    assert "REPROVADO" not in js and "entrega_facil" not in js
+
+
+# ── P19: auditoria do avaliador ──────────────
+# Um teste por correção, com o caso real do banco como entrada (id do anúncio no
+# comentário; sem telefone nem nome de vendedor). Colar no fim do test_offline.py,
+# antes do `if __name__ == "__main__":` — usa os auxiliares de lá (_item, _ap, ...).
+
+def _ap19(desc="", **kw):
+    """Aluguel avaliável (busca de apartamento 2q, teto 3.000, mercado de _mercado_ap)."""
+    base = ("Apartamento de 2 quartos com armários, sala ampla, cozinha planejada e uma vaga de garagem "
+            "coberta. Prédio com elevador e portaria 24 horas.")
+    extra = {k: kw.pop(k) for k in ("preco_max", "descricao", "mercado") if k in kw}
+    return {**_BUSCA_AP, "anuncio_id": 1, "busca_id": 1, "nome": "aluguel", "instrucoes": "",
+            "criterios_inclusao": [], "criterios_exclusao": [], **_ap(**{"aluguel": 2250, **kw}),
+            "descricao": f"{base} {desc}".strip(), "mercado": _mercado_ap(), **extra}
+
+
+def _gpu19(**kw):
+    """RTX 3060 a R$ 1.400 com teto 1.500 e mercado a 1.999: -30% = COMPRAR."""
+    return _item(**{"termo": "rtx 3060", "titulo": "RTX 3060 12GB Galax", "preco": 1400, "preco_max": 1500,
+                    "mercado": {"n": 115, "mediana": 1999, "variantes": {"12gb": {"n": 106, "mediana": 1999},
+                                                                       "8gb": {"n": 8, "mediana": 1800}}},
+                    "descricao": "Vendo placa de vídeo RTX 3060 12GB Galax, usada só em jogos, funcionando "
+                                 "perfeitamente, motivo upgrade.", **kw})
+
+
+def test_p19_area_de_casa():
+    """Casa traz "Área construída" (216 de 216 no banco saíam sem área: sem custo
+    por m², sem comparar com tamanho parecido, e area_min não filtrava)."""
+    casa = {"atributos": "Tipo: Aluguel - casa em rua pública · Área construída: 95m² · Quartos: 3 · Banheiros: 2",
+            "local": "Cidade Alfa, Bairro Um", "categoria": "Casas (aluguel)", "preco": 2000}
+    assert avaliador.dados_imovel(casa)["area"] == 95
+    assert avaliador.dados_imovel({**casa, "atributos": "Área útil: 60m² · Área construída: 95m²"})["area"] == 60
+    assert avaliador.dados_imovel({**casa, "atributos": "Quartos: 3"})["area"] is None
+    filtro = lambda m2: avaliador.passa_filtros_imovel({"filtros_extra": {"area_min": 80}}, {
+        **casa, "atributos": f"Área construída: {m2}m² · Quartos: 3"})
+    assert filtro(95) == (True, "") and filtro(60) == (False, "60 m²: abaixo do mínimo de 80")
+
+
+def test_p19_restricao_de_morador():
+    """"para moça" no singular (16844), "um único locatário" (16797, 17332...) e "sem
+    filhos" (16553) saíam como 🟢: restrição de morador aparece, mas não avisa."""
+    assert avaliar(_ap19(), [])["alerta"] == "novo"
+    for frase, rotulo in (("Aluga-se kitnet para moça.", "🚫 só para moças"),
+                          ("Somente para moças.", "🚫 só para moças"),
+                          ("A locação deste imóvel é destinada a APENAS UM ÚNICO LOCATÁRIO.", "🚫 só para 1 pessoa"),
+                          ("Ideal para solteiros, sem filhos ou casal.", "🚫 não aceita crianças")):
+        av = avaliar(_ap19(frase), [])
+        assert av["alerta"] == "" and rotulo in av["contras"] and "restrição de morador" in av["motivo"], (frase, av)
+
+
+def test_p19_sem_video_integrado():
+    """Processador "F" não tem vídeo integrado: é a especificação, não defeito
+    (17093 a R$ 280, 28% abaixo do mercado, saía IGNORAR "problema grave: sem vídeo")."""
+    for texto in ("Sem vídeo integrado (o F indica que precisa de placa de vídeo dedicada).",
+                  "Processador Intel i5 9400F (F sem vídeo) LGA 1151", "Atenção versão sem vídeo onboard.",
+                  "i5 9400F sem vídeo, precisa de placa"):
+        assert avaliador.problemas(norm(texto), "produto", []) == {}, texto
+    # placa que ficou sem vídeo continua grave
+    assert avaliador.problemas(norm("Placa liga mas fica sem vídeo."), "produto", []) == {"sem vídeo": 3}
+    assert avaliador.problemas(norm("Está sem vídeo no HDMI."), "produto", []) == {"sem vídeo": 3}
+    av = avaliar(_item(termo="i5 9400f", titulo="Processador Intel i5 9400F (F sem vídeo) LGA 1151", preco=280,
+                       preco_max=290, mercado={"n": 58, "mediana": 390, "variantes": {}},
+                       descricao="Só processador, sem cooler. 6 núcleos e 6 threads, soquete LGA 1151. Sem vídeo "
+                                 "integrado (o F indica que precisa de placa de vídeo dedicada)."), [])
+    assert (av["recomendacao"], av["alerta"]) == ("COMPRAR", "comprar"), av
+
+
+def test_p19_negacao_em_lista():
+    """A negação vale p/ a lista inteira: item do meio (14116, 16560) e depois de
+    "ou qualquer" (14072) saíam "problema grave" em placa anunciada sem defeito."""
+    for texto in ("Placa 100% funcional, sem defeitos, artefatos ou qualquer tipo de problema.",       # 14116
+                  "Está em pleno funcionamento, sem artefatos, travamentos ou qualquer defeito.",       # 14072
+                  "Excelente estado de conservação, sem qualquer avaria, defeito ou marcas de uso.",    # 16560
+                  "Não possui riscos, amassados ou defeitos.", "Funcionando perfeitamente, defeito nenhum."):
+        assert avaliador.problemas(norm(texto), "produto", []) == {}, (texto, avaliador.problemas(norm(texto), "produto", []))
+        assert avaliar(_gpu19(descricao=_gpu19()["descricao"] + " " + texto), [])["alerta"] == "comprar", texto
+    # o que NÃO é lista negada segue afirmado
+    for texto, rotulo in (("Sem garantia, com defeito ou avaria no conector.", "defeito"),
+                          ("Sem caixa, placa com artefatos ou travando em jogos pesados.", "artefatos na imagem"),
+                          ("Sem nota. Apresenta artefatos, travamentos ou tela preta.", "artefatos na imagem"),
+                          ("Não envio, retirada em mãos, defeito ou não funcionamento por conta do comprador.", "defeito")):
+        assert rotulo in avaliador.problemas(norm(texto), "produto", []), texto
+
+
+def test_p19_condominio_incluso():
+    """O que o condomínio COBRE ("condomínio incluso água") e a taxa com valor próprio
+    ("inclusa, condomínio R$ 180") não são "condomínio incluso no aluguel" (15560: o
+    total saía 1.314 em vez de 1.514, acima do teto, e o anúncio virava 🟢)."""
+    custo = lambda texto, **kw: avaliador.custo_imovel(_ap(**kw), norm(texto))[0]
+    assert custo("Apartamento 201 R$ 2.000,00. Valor do condomínio incluso água R$ 500,00.") == 2600       # 15560
+    assert custo("Garagem coberta inclusa condomínio R$ 500,00 mensal incluso água e gás IPTU mensal 100,00.") == 2600   # 15584
+    assert custo("Condomínio incluso (água e gás).") == 2600
+    # o incluso de verdade continua valendo
+    assert custo("Condomínio incluso no aluguel.") == 2100 and custo("Valor já incluso IPTU e condomínio.") == 2000
+    assert custo("Condomínio e IPTU inclusos, água por conta do inquilino.") == 2000
+
+
+def test_p19_kitnet_para_uma_pessoa():
+    """"Kitnet para 1 pessoa" é a moradia inteira (15252, a 0,2 km do ponto, saía
+    "quarto/vaga compartilhada"): passa na triagem e a restrição desce a nota."""
+    tri = lambda t, d="": avaliador.triagem({"tipo": "imovel", "termo": "", "filtros_extra": {}},
+                                            {**_ap(titulo=t), "descricao": d})
+    for t in ("Kitnet para 1 pessoa no Setor Leste Universitário", "Apartamento para uma pessoa",
+              "Quarto, sala e cozinha no Setor Universitário", "Alugo quarto, sala e cozinha", "Quarto/sala mobiliado"):
+        assert tri(t) == (True, ""), (t, tri(t))
+    for t in ("Aluguel para 1 pessoa, com água inclusa", "Vaga para uma pessoa", "Quarto individual com banheiro",
+              "Alugo quarto perto da universidade", "Quarto mobiliado"):
+        assert tri(t) == (False, "quarto/vaga compartilhada"), (t, tri(t))
+    av = avaliar(_ap19(titulo="Kitnet para 1 pessoa no Bairro Um"), [])
+    assert av["decisao"] == "APROVADO" and av["alerta"] == "" and "🚫 só para 1 pessoa" in av["contras"], av
+
+
+def test_p19_para_nao_e_acessorio():
+    """"PRA SAIR LOGO! RTX 5060" (13495, R$ 1.999 com mercado a 3.000) e "Placa de
+    vídeo para jogos" não são item PARA o produto."""
+    for termo, titulo in (("rtx 5060", "PRA SAIR LOGO! RTX 5060 ASUS PRIME"), ("rtx 3060", "Para vender hoje RTX 3060 12GB"),
+                          ("rtx 3060", "Placa de vídeo para jogos RTX 3060 12GB"),
+                          ("rtx 3060", "Placa de video p/ games RTX 3060 12GB"), ("rtx 3060", "Placa de vídeo p/ PC RTX 3060"),
+                          ("i5 8400", "Processador para jogos i5 8400")):
+        assert produto_bate(termo, titulo) == (True, ""), (titulo, produto_bate(termo, titulo))
+    for termo, titulo in (("rtx 3070", "MINI ADAPTADOR PCIEXPRESS DE ENERGIA PARA RTX 3070 PNY"), ("iphone 13", "Película p/ iPhone 13"),
+                          ("ps5", "Cadeira para jogos PS5"), ("rtx 5070", "Monitor 27 ideal p/ RTX 5070"),
+                          ("rtx 3060", "Tinta para pintar RTX 3060")):
+        assert not produto_bate(termo, titulo)[0], titulo
+
+
+def test_p19_cpu_e_o_processador():
+    """Em busca de processador, "CPU Intel Core i7-9700" é o processador (14206,
+    13994 saíam "anúncio é de cpu"); com o resto da máquina no título é o PC."""
+    for termo, titulo in (("i7 9700", "CPU Intel Core i7-9700 3.0ghz (4.7ghz Turbo Max), LGA 1151, Ddr4, 12Mb Cache, UHD 630"),
+                          ("i5 9400f", "Processador Cpu Intel Core I5 9400F + Cooler Intel Original")):
+        assert produto_bate(termo, titulo) == (True, ""), (titulo, produto_bate(termo, titulo))
+    for termo, titulo in (("i7 9700", "CPU Gamer i7 9700 16GB SSD 480"), ("i7 9700", "CPU completa i7 9700"),
+                          ("i5 8400", "CPU i5 8400 8gb hd 1tb"), ("rtx 3060", "CPU gamer com rtx 3060")):
+        assert not produto_bate(termo, titulo)[0], titulo
+
+
+def test_p19_separador_nao_e_peca_somada():
+    """"Asus - RTX 3060 - 12GB" é a própria placa e a memória dela, não PC montado."""
+    for titulo in ("Placa de Vídeo Asus - RTX 3060 - 12GB", "Galax | RTX 3060 | 12GB", "GeForce-RTX 3060-12GB Gigabyte"):
+        assert produto_bate("rtx 3060", titulo) == (True, ""), (titulo, produto_bate("rtx 3060", titulo))
+    for termo, titulo in (("i9 9900k", "i9 9900K - 16GB - RTX 5060"), ("rtx 3060", "i7 8700 + RTX 3060 + 16GB + SSD"),
+                          ("rtx 5060", "PC Gamer RTX 5060 + Ryzen 7 5700X | 32GB RAM | Completo"),
+                          ("rtx 3060", "RTX 3060 12GB + 16GB RAM + SSD 480")):
+        assert not produto_bate(termo, titulo)[0], titulo
+
+
+def test_p19_atencao_nao_esconde_golpe():
+    """A frase com "ATENÇÃO:" era apagada antes de procurar golpe: "ATENÇÃO: envio só
+    com pix antecipado" saía 🟢. Só o aviso SOBRE o golpe ("cuidado com...") é poupado."""
+    d = _gpu19()["descricao"]
+    for frase in ("ATENÇÃO: envio para todo o Brasil somente mediante pix antecipado.",
+                  "Atenção, para reservar é preciso depósito antecipado."):
+        av = avaliar(_gpu19(descricao=f"{d} {frase}"), [])
+        assert av["alerta"] == "" and "golpe" in av["motivo"], (frase, av)
+    for frase in ("Cuidado com o golpe do pix antecipado: só entrego pessoalmente.",
+                  "Atenção com quem pede pix antecipado, só vendo em mãos.", "Atenção: não faço pix antecipado."):
+        assert avaliar(_gpu19(descricao=f"{d} {frase}"), [])["alerta"] == "comprar", frase
+    av = avaliar(_ap19("ATENÇÃO: para garantir a visita é cobrada taxa de reserva."), [])
+    assert av["alerta"] == "" and "golpe" in av["motivo"], av
+
+
+def test_p19_metade_exata_e_frase_pronta():
+    """Exatamente a metade do mercado é "metade" (17114: R$ 900 com o mercado a 1.800
+    saía 🟢), e a descrição que é só o texto pronto da OLX conta como descrição
+    curta (13971, 16318: -43% e -49% saíam 🟢)."""
+    pronta = ("Potencialize seu setup com a Placa de Vídeo Gigabyte GeForce RTX 3060 Gaming OC 8GB GDDR6! Desfrute "
+              "de gráficos incríveis, Ray Tracing e DLSS para uma experiência de jogo imersiva e fluida. Ideal para "
+              "gamers e criadores de conteúdo que buscam alta performance.")
+    av = avaliar(_gpu19(titulo="RTX 3060 8GB", preco=900), [])                 # 900 de 1.800: metade exata
+    assert av["preco_vs_mercado_pct"] == -50 and (av["recomendacao"], av["alerta"]) == ("VER", "suspeita"), av
+    assert avaliar(_gpu19(titulo="RTX 3060 8GB", preco=910), [])["alerta"] == "comprar"   # -49%, descrição de verdade
+    av = avaliar(_gpu19(preco=1140, descricao=pronta), [])                      # -43% e nada sobre o estado
+    assert av["alerta"] == "suspeita" and any("descrição curta" in o for o in av["observacoes"]), av
+    assert avaliar(_gpu19(preco=1140), [])["alerta"] == "comprar"               # -43% com descrição real
+    # a frase pronta seguida do que o vendedor escreveu não é curta
+    longa = pronta + " Placa com 1 ano de uso, nunca aberta, usada só em jogos, acompanha a caixa original e o comprovante."
+    assert avaliar(_gpu19(preco=1140, descricao=longa), [])["alerta"] == "comprar"
+
+
+def test_p19_acessorio_antes_do_produto():
+    """A posição do produto no título é por palavra inteira (o "ti" casava dentro de
+    "venTIlador", o "pro" em "PROtetor"), e dissipador/GPU block são acessório
+    (17144, 17139, 16760, 16949, 16748 passavam na identidade)."""
+    for termo, titulo in (("rtx 3060 ti", "Ventilador Cooler RTX 3060 Ti"), ("iphone 13 pro", "Protetor de tela iPhone 13 Pro"),
+                          ("rtx 4080", "DISSIPADOR RTX 4080 ASUS ROG"), ("rtx 4090", "Gpu block msi rtx 4090 trio"),
+                          ("rtx 3070 ti", "Dissipador e Ventoinhas RTX 3070 TI 1 Click Galax"), ("rtx 3070", "GPU BLOCK RTX 3070")):
+        ok, motivo = produto_bate(termo, titulo)
+        assert not ok and "acessório" in motivo, (titulo, motivo)
+    for termo, titulo in (("rtx 3060", "RTX3060 12GB Galax"), ("rtx 3060 ti", "Asus RTX 3060 Ti dual fan"),
+                          ("rtx 3060 ti", "Gigabyte Elite RTX 3060 Ti 8GB"), ("iphone 13 pro", "iPhone 13 Pro 128GB com capinha"),
+                          ("macbook air", "Macbook Air M1 2020")):
+        assert produto_bate(termo, titulo) == (True, ""), (titulo, produto_bate(termo, titulo))
+
+
+def test_p19_criterio_que_comeca_com_sem():
+    """Critério de exclusão "sem nota fiscal" excluía quem TINHA a nota (e algum "sem"
+    no texto) e deixava passar quem dizia "sem nota fiscal"."""
+    d = _gpu19()["descricao"]
+    sem = avaliar(_gpu19(criterios_exclusao=["sem nota fiscal"], descricao=d + " Sem nota fiscal e sem caixa."), [])
+    assert sem["decisao"] == "EXCLUIDO" and "nota fiscal" in sem["motivo"], sem
+    com = avaliar(_gpu19(criterios_exclusao=["sem nota fiscal"], descricao=d + " Acompanha nota fiscal, mas sem caixa."), [])
+    assert com["decisao"] == "APROVADO" and "atende: nota fiscal" in com["pros"], com
+    calado = avaliar(_gpu19(criterios_exclusao=["sem nota fiscal"]), [])
+    assert calado["decisao"] == "APROVADO" and any("Não informa: nota fiscal" in o for o in calado["observacoes"]), calado
+    # inclusão "sem defeito": o defeito afirmado exclui; a placa boa não ganha nem perde
+    ruim = avaliar(_gpu19(criterios_inclusao=["sem defeito"], descricao=d + " Sem caixa. Está com defeito no HDMI."), [])
+    assert ruim["decisao"] == "EXCLUIDO" and not ruim["pros"], ruim
+    assert avaliar(_gpu19(criterios_inclusao=["sem nenhum defeito"]), [])["alerta"] == "comprar"
+    # critério sem negação segue como era
+    assert avaliar(_gpu19(criterios_exclusao=["lacrada"], descricao=d + " Lacrada na caixa."), [])["decisao"] == "EXCLUIDO"
+
+
+def test_p19_bairro_citado_na_descricao():
+    """Na descrição, "no centro da cidade" (16846), "Centro Odontológico" (15457), o
+    nome de prédio (17082) e o que vem depois de "próximo" (16337) não são o endereço."""
+    novo_banco()
+    db.salvar_coords_lote([("mun:go|cidade alfa", None, None), ("go|cidade alfa|bairro um", -10.01, -50.0),
+                           ("go|cidade alfa|centro", -10.0, -50.0), ("go|cidade alfa|campinas", -10.1, -50.0),
+                           ("go|cidade alfa|setor sul", -10.05, -50.0), ("go|cidade alfa|setor longe", -10.2, -50.0)])
+    avaliador._nomes_cache.clear()
+    b = {"tipo": "imovel", "estado": "go", "termo": "", "filtros_extra": {"cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 8}}
+    cit = lambda desc, titulo="Apartamento 2 quartos": avaliador.local_citado(b, {**_ap(titulo=titulo), "descricao": desc})
+    for desc in ("O prédio fica praticamente no centro da cidade, próximo a supermercados.",
+                 "O imóvel fica próximo ao Crool Centro Odontológico e a colégios.",
+                 "Localizado na cobertura do Gran Campinas, o apartamento tem posição nascente.",
+                 "Localizado na rua 222, próximo ao Cepal do Setor Sul, em região de fácil acesso."):
+        assert cit(desc) is None, (desc, cit(desc))
+    assert cit("Imóvel localizado no Setor Longe, perto de tudo.") == ("bairro", "setor longe")
+    assert cit("Fica no Setor Sul, a duas quadras da praça.") == ("bairro", "setor sul")
+    assert cit("", "Apartamento no Centro") == ("bairro", "centro")              # no título, uma palavra só vale
+    avaliador._nomes_cache.clear()
+
+
+def test_p19_proposta_de_troca_nao_e_negociar():
+    """"Aceito propostas de troca" não é aceitar proposta de preço (16922: R$ 1.900
+    com teto de 1.750 saiu como 🟡 "negociável até o seu teto")."""
+    it = lambda frase: _item(termo="rtx 3070", titulo="Troco ou vendo RTX 3070", preco=1900, preco_max=1750,
+                             descricao="VENDO OU TROCO - RTX 3070 ZOTAC OC 8GB. Tenho interesse em venda ou troca por "
+                                       "placa AMD de desempenho equivalente. " + frase)
+    troca = avaliar(it("Aceito propostas de troca, sem volta!"), [])
+    assert troca["alerta"] == "" and "aceita negociação" not in troca["pros"], troca
+    assert avaliar(it("Aceito oferta de troca."), [])["alerta"] == ""
+    assert avaliar(it("Aceito propostas."), [])["alerta"] == "negociar"
+    # recusar troca não é preço fixo
+    assert "preço fixo" not in avaliar(it("Não aceito propostas de troca."), [])["motivo"]
+
+
+def test_p19_temporada_e_quarto_na_descricao():
+    """A descrição também entrega a diária (15996, 15269) e o quarto avulso (17074,
+    "Alugo quarto para [evento]" a R$ 200, que saiu como ⚠️); "limpeza diária" não."""
+    tri = lambda d, t="Flat mobiliado no Bairro Um": avaliador.triagem(
+        {"tipo": "imovel", "termo": "", "filtros_extra": {}}, {**_ap(titulo=t), "descricao": d})
+    for d in ("Excelente estrutura para hospedagem na cidade. Diárias: 2 hóspedes R$ 250/dia.",
+              "Aluguel temporada de 30 dias: a diária R$ 100,00, mês R$ 3.000,00.", "Disponível no Airbnb."):
+        assert tri(d) == (False, "aluguel por temporada/diária"), (d, tri(d))
+    assert tri("Alugo quarto para o festival.", "Aluguel no festival") == (False, "quarto/vaga compartilhada")
+    for d in ("O condomínio inclui limpeza diária e manobristas, além de recepção 24 horas.",
+              "Térreo, sem escadas na rotina diária.", "Contrato de 12 meses, não alugo por temporada.",
+              "Alugo apartamento de 1 quarto e sala.", "Aluga-se quarto e sala com cozinha separada."):
+        assert tri(d) == (True, ""), (d, tri(d))
+    # venda não tem temporada; busca de quarto aceita quarto
+    assert avaliador.triagem({"tipo": "imovel", "termo": "", "filtros_extra": {"negocio": "venda"}},
+                             {**_ap(negocio="Venda"), "descricao": "Ótimo para hospedagem."})[0]
+
+
+def test_p19_familia_do_processador_digitada_errado():
+    """"intel i8 8700k" (17345, R$ 350 com teto de 550): o modelo confere e é único
+    entre as famílias; só o dígito do "i7" saiu errado. Outro modelo segue fora."""
+    assert produto_bate("i7 8700k", "intel i8 8700k") == (True, "")
+    assert produto_bate("i7 8700k", "Processador i8-8700K 3.7ghz") == (True, "")
+    for termo, titulo in (("i7 8700k", "intel i8 8700"), ("i7 8700", "intel i8 8700k"),       # sufixo K é outro modelo
+                          ("i7 8700", "Ryzen 7 8700G"), ("i7 8700", "Processador 8700"),     # sem o "iN" antes do modelo
+                          ("i7 8700", "Intel i5 8400"), ("i7 8700", "i5 8700"), ("ps5", "PS4 + 5 jogos"),
+                          ("iphone 8 plus", "iPhone 7 Plus")):
+        assert not produto_bate(termo, titulo)[0], (termo, titulo)
+
+
+def test_p19_fundo_de_terreno():
+    """"Imóvel de fundo de terreno" (17338) é casa de fundos: desce a nota."""
+    limpa = avaliar(_ap19(), [])
+    fundo = avaliar(_ap19("ATENÇÃO: Imóvel de fundo de terreno, sendo assim NÃO tem vaga de garagem."), [])
+    assert "casa de fundos" in fundo["contras"] and fundo["score"] == limpa["score"] - 1, (limpa, fundo)
+    assert "casa de fundos" in avaliar(_ap19("Casa nos fundos do lote, entrada independente."), [])["contras"]
+    assert "casa de fundos" not in avaliar(_ap19("Quintal amplo no fundo, com churrasqueira."), [])["contras"]
+
+
+def test_p19_instabilidade_declarada():
+    """17422 saiu 🟢 com o vendedor dizendo que a placa "apresentou lag" e que pode ser
+    "a fonte morrendo": é ressalva (🟡 vale negociar). Quem nega o problema não paga."""
+    d = ("Rtx 2060 Galax 1 click na caixa, super fria, só usada pra rodar jogos leves. Quando atualizei o driver essa "
+         "semana ela apresentou lag no cs go, um amigo instalou o afterburner e reduziu em apenas 20mhz e a placa "
+         "estabilizou, como não sei mexer pode ser driver, ou minha fonte morrendo.")
+    av = avaliar(_gpu19(descricao=d), [])
+    assert (av["recomendacao"], av["alerta"]) == ("VER", "negociar") and "⚠️ instabilidade" in av["contras"], av
+    for frase in ("Começou a apresentar instabilidade em tarefas pesadas.", "Está dando lag nos jogos.", "Vídeo instável."):
+        assert avaliador.problemas(norm(frase), "produto", []) == {"instabilidade": 2}, frase
+    for frase in ("Nunca apresentou lag nem instabilidade.", "Roda tudo sem instabilidade.", "Não apresenta lag.",
+                  "Testes de desempenho e estabilidade disponíveis."):
+        assert avaliador.problemas(norm(frase), "produto", []) == {}, frase
+        assert avaliar(_gpu19(descricao=_gpu19()["descricao"] + " " + frase), [])["alerta"] == "comprar", frase
+
+
+def test_p19_nota_de_imovel_sem_bonus_de_barato():
+    """O dono quer qualidade e localização, não o mais barato: com teto, estar entre
+    os mais baratos dos comparáveis é só informação (rótulo "bom" e o motivo), não
+    soma na nota. Caro continua descontando; sem teto o barato segue sendo o alerta."""
+    normal = avaliar(_ap19(), [])                                   # total 2.850 = a mediana
+    barato = avaliar(_ap19(aluguel=1750), [])                       # total 2.350: abaixo do 1º quartil
+    assert normal["score"] == 7 and (barato["avaliacao_preco"], "abaixo da mediana" in barato["motivo"]) == ("bom", True)
+    # a diferença é só o custo por m² (R$ 39/m²), não o preço em si
+    assert barato["score"] == 8 and any("bom custo por m²" in p for p in barato["pros"]), barato
+    sem_m2 = {k: v for k, v in _mercado_ap()["amostras"].items()}
+    sem_m2["cidade alfa|bairro um|2"] = [[t, 0] for t, _ in sem_m2["cidade alfa|bairro um|2"][:10]]   # sem área: sem R$/m²
+    sem_area = lambda aluguel: avaliar(_ap19(aluguel=aluguel, size="", preco_max=3500,
+                                             mercado={"n": 10, "mediana": 2850, "amostras": sem_m2}), [])
+    assert sem_area(1750)["avaliacao_preco"] == "bom" and sem_area(1750)["score"] == sem_area(2250)["score"]
+    caro = sem_area(2600)                                           # total 3.200: acima do 3º quartil
+    assert caro["avaliacao_preco"] == "caro" and caro["score"] == sem_area(2250)["score"] - 1, caro
+    # sem teto o barato é o único critério de alerta: continua somando
+    assert avaliar(_ap19(aluguel=1750, preco_max=0), [])["alerta"] == "comprar"
+    assert avaliar(_ap19(aluguel=2250, preco_max=0), [])["alerta"] == ""
+
+
+def test_p19_fila_relida_por_lote():
+    """A fila é relida a cada lote de 200: a busca editada durante o `await` entre os
+    lotes vale p/ o resto da passada, a reavaliação pedida pela edição não é apagada,
+    o anúncio avaliado 2x alerta pela ÚLTIMA avaliação e entra 1 vez no resumo; quem
+    falha não prende a passada."""
+    novo_banco()
+    bid = criar(termo="rtx 3090", preco_max=6000)
+    sql("UPDATE buscas SET criado_em=datetime('now','-3 days') WHERE id=?", bid)
+    ids = []
+    for i in range(250):
+        aid, _, _ = db.upsert_anuncio(bid, {"url": f"https://x/a-{9900000 + i}", "list_id": 9900000 + i,
+                                            "titulo": f"RTX 3090 Asus n{i}", "preco": 5000, "local": f"Cidade {i}"})
+        db.atualizar_descricao(aid, bid, f"Placa {i} em ótimo estado, funcionando perfeitamente, testada em jogos, "
+                                         "acompanha caixa original e nota fiscal.")
+        db.adicionar_fila(aid, bid, 0)
+        ids.append(aid)
+    assert db.tamanho_fila() == 250
+    ler, leituras = db.obter_fila_pendente, []
+    def lendo(limite=5000):
+        leituras.append(limite)
+        if len(leituras) == 2:                       # o usuário troca o termo no `await` depois do 1º lote
+            assert sql("SELECT COUNT(*) FROM analises WHERE recomendacao='COMPRAR'")[0][0] == 200
+            db.atualizar_busca(bid, {"termo": "rtx 4090"})
+        return ler(limite)
+    db.obter_fila_pendente, n = lendo, NotifierFalso()
+    try:
+        rodar(avaliador.processar_fila(n))
+    finally:
+        db.obter_fila_pendente = ler
+    assert set(leituras) == {200} and len(leituras) == 4, leituras           # 200 + 200 + 50 + vazia
+    assert db.tamanho_fila() == 0
+    # todos pela regra NOVA (antes: 250 avaliados como "rtx 3090", fila apagada, 5 alertas errados)
+    assert sql("SELECT COUNT(*) FROM analises WHERE decisao='EXCLUIDO' AND motivo LIKE '%4090%'")[0][0] == 250
+    assert n.enviados == [] and sql("SELECT COUNT(*) FROM anuncios WHERE notificado != 0")[0][0] == 0
+    assert [(r["n"], r["comprar"], r["alertas"]) for r in n.resumos] in ([], [(250, 0, 0)]), n.resumos
+
+    # sem edição no meio: os alertas e o teto de 5 por busca valem p/ a leva inteira (2 lotes)
+    db.atualizar_busca(bid, {"termo": "rtx 3090"})
+    assert db.tamanho_fila() == 250
+    n = NotifierFalso()
+    rodar(avaliador.processar_fila(n))
+    assert len(n.enviados) == avaliador.MAX_ALERTAS and len(set(n.enviados)) == avaliador.MAX_ALERTAS, n.enviados
+    assert [(r["n"], r["comprar"], r["alertas"], r["sem_alerta"]) for r in n.resumos] == [(250, 250, 5, 245)], n.resumos
+    assert sql("SELECT COUNT(*) FROM anuncios WHERE notificado=1")[0][0] == 5
+
+    # Telegram fora no meio da leva: os adiados voltam p/ a fila, de qualquer lote
+    sql("UPDATE anuncios SET notificado=0")
+    db.reenfileirar_busca(bid)
+    class Fora(NotifierFalso):
+        falha_de_rede = True
+    fora = Fora(aceita=False)
+    rodar(avaliador.processar_fila(fora))
+    assert len(fora.enviados) == 1 and db.tamanho_fila() == 250, (fora.enviados, db.tamanho_fila())   # 1 tentativa; todos esperam
+
+    # quem falha fica na fila (tentativas+1) e NÃO prende a passada num laço
+    sql("DELETE FROM fila")
+    db.reenfileirar_busca(bid)
+    real, chamadas = avaliador.avaliar, []
+    def quebra(item, comps, modelo=None):
+        chamadas.append(item["anuncio_id"])
+        if item["anuncio_id"] in ids[:3]:
+            raise RuntimeError("anúncio estranho")
+        return real(item, comps, modelo)
+    avaliador.avaliar = quebra
+    try:
+        rodar(avaliador.processar_fila(None))
+    finally:
+        avaliador.avaliar = real
+    assert len(chamadas) == 250 and db.tamanho_fila() == 3, (len(chamadas), db.tamanho_fila())     # cada um 1 vez só
+    assert [r[0] for r in sql("SELECT tentativas FROM fila")] == [1, 1, 1]
+    _erros_de_log.clear()                            # o logger.exception da falha simulada é esperado
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
@@ -4131,7 +4895,7 @@ if __name__ == "__main__":
             (scheduler, ("raspar_busca", "_preencher_descricoes", "_sessao", "processar_busca",
                         "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_canario_proximo",
                         "_carregar_ibge_sinc", "_geocodificar_sinc", "_geocodificar_cep_sinc")),
-            (notifier, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN")),
+            (notifier, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "falha_de_rede")),
             (tb, ("_enviar", "_post", "TOKEN", "CHAT_ID"))) for k in ks]
         try:
             _erros_de_log.clear()

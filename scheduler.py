@@ -275,14 +275,20 @@ async def _conferir_no_ar(limite: int = 30):
     removidos, vivos = [], []
     try:
         async with _sessao() as sessao:
-            for a in pendentes:
-                st = await _status_anuncio(sessao, a["url"])
-                if st == 410:
-                    removidos.append(a["id"])
-                elif st is not None and st < 400:      # 200, ou redirecionado p/ o endereço novo
-                    vivos.append(a["id"])
-                await asyncio.sleep(1.0)
-            db.marcar_conferidos(vivos)
+            try:
+                for a in pendentes:
+                    st = await _status_anuncio(sessao, a["url"])
+                    if st is None:          # rede fora: os outros falhariam igual (15 s cada)
+                        break
+                    # qualquer resposta que não seja 410 vale como conferido até o próximo
+                    # prazo: 404/5xx não entravam em lista nenhuma e o mesmo anúncio era
+                    # conferido de novo a CADA volta (30 HEADs por volta numa instabilidade)
+                    (removidos if st == 410 else vivos).append(a["id"])
+                    await asyncio.sleep(1.0)
+            finally:
+                # também na rodada interrompida (403 no meio, 5 min estourados): o que já
+                # respondeu não é pedido de novo
+                db.marcar_conferidos(vivos)
             await _apagar_removidos(sessao, removidos, "conferência")
     except Exception as e:                      # bloqueio/rede: nada apagado, tenta na próxima volta
         _bloqueio(e)
@@ -696,8 +702,6 @@ async def raspar_busca(busca: dict, fase: str) -> list[dict]:
             if fase == "monitor" and (len(db.conhecidos(busca["id"], relevantes)) == len(relevantes)
                                       if relevantes else _ja_lido(novos, busca)):
                 break
-            _broadcast({"tipo": "scraping", "busca_id": busca["id"],
-                        "pagina": pagina, "encontrados": len(todos)})
             await asyncio.sleep(1.5)
     return todos
 
@@ -812,6 +816,7 @@ _olx_alertado = False
 # bloqueio. Insistir no bloqueio só piora o histórico do IP.
 OLX_PAUSA = 900
 _olx_pausa_ate = 0.0
+PAUSA_ENTRE_BUSCAS = 30           # s entre duas voltas do laço (menos, se há buscas demais vencidas)
 
 
 def _bloqueio(e: Exception) -> bool:
@@ -943,10 +948,56 @@ async def _canario():
         logger.info(f"checagem diária da OLX ok: {len(ads)} anúncios completos, por data, com descrição")
 
 
-async def ciclo(timeout_busca: float = 900):
-    """Uma volta: buscas vencidas, depois a fila de avaliação."""
+# Queda de preço que o Telegram não recebeu por falha de rede: o preço novo já está
+# no banco (a leitura seguinte não vê mais a queda) e a fila de avaliação não refaz
+# este aviso — o alerta sumia. Fica aqui e sai numa volta seguinte.
+# ponytail: em memória; reinício com o Telegram fora perde as pendentes. Tabela se acontecer
+_quedas_pendentes: list[tuple] = []      # (busca, anuncio_id, anúncio, preço antigo)
+_SO_TETO = re.compile(r"\d+% acima do seu teto[^;]*")      # motivo do avaliador sem mais nada
+
+
+async def _enviar_quedas(novas=()):
+    """Envia as quedas desta leitura e as que ficaram de voltas anteriores. Na 1ª
+    falha de rede as restantes esperam junto (sem gastar um timeout em cada);
+    recusa definitiva (4xx) não volta: só o log do notifier."""
+    # a mais nova de cada anúncio: duas quedas com o Telegram fora = um aviso só
+    _quedas_pendentes[:] = {q[1]: q for q in [*_quedas_pendentes, *novas]}.values()
+    while _quedas_pendentes:
+        # sai da lista ANTES do envio: um aviso que desse exceção ficaria na frente e
+        # derrubaria todas as voltas seguintes
+        q = busca, anuncio_id, p, antigo = _quedas_pendentes.pop(0)
+        if not db.analise_de(anuncio_id):         # apagado enquanto esperava: sem aviso
+            continue
+        # já avisado com link: a reavaliação (pode virar COMPRAR) não manda de novo
+        if await notifier.enviar_queda(busca, p, antigo, anuncio_id):
+            db.marcar_notificado(anuncio_id)
+            logger.info(f"alerta queda enviado: [{busca.get('nome')}] {p['titulo'][:50]} "
+                        f"{antigo:.0f} -> {p['preco']:.0f}")
+        elif getattr(notifier, "falha_de_rede", False):
+            _quedas_pendentes.insert(0, q)
+            del _quedas_pendentes[:-50]           # ponytail: teto de 50 (as mais novas)
+            logger.warning(f"Telegram fora do ar: {len(_quedas_pendentes)} queda(s) de preço "
+                           "adiada(s) p/ a próxima volta")
+            return
+
+
+async def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
+    """Uma volta: buscas vencidas (até `maximo`, as mais atrasadas primeiro; pedido
+    do usuário — busca nova, "varrer agora", retomar — na frente), depois a fila de
+    avaliação. Devolve quantos segundos esperar até a próxima volta."""
     global ultimo_ciclo
-    buscas = db.buscas_para_processar() if time.monotonic() >= _olx_pausa_ate else []
+    if _quedas_pendentes:
+        await _enviar_quedas()
+    vencidas = db.buscas_para_processar() if time.monotonic() >= _olx_pausa_ate else []
+    buscas = vencidas[:maximo]
+    # Buscas que vencem juntas (todas, depois de uma pausa por bloqueio) saíam em
+    # rajada: 45 buscas em ~1 min, e o Cloudflare respondia com 403 — que pausava
+    # tudo por 15 min e juntava as buscas de novo (11 a 16 bloqueios por dia). O
+    # laço agora faz uma por volta, e a espera entre voltas espalha as vencidas por
+    # até 80% do intervalo; cada busca é reagendada a partir do próprio fim e, uma
+    # vez espalhadas, continuam espalhadas
+    espera = min(PAUSA_ENTRE_BUSCAS, 48 * min(b["intervalo_min"] for b in vencidas) / len(vencidas)) \
+        if vencidas else PAUSA_ENTRE_BUSCAS
     for busca in buscas:
         if time.monotonic() < _olx_pausa_ate:      # a anterior levou 403 agora
             break
@@ -988,6 +1039,7 @@ async def ciclo(timeout_busca: float = 900):
             logger.exception(f"foto diária das métricas falhou ({_metricas_tentativas} tentativa(s) restantes)")
     if buscas:
         _vigiar_ram()
+    return espera
 
 
 _metricas_tentativas = 0
@@ -999,11 +1051,12 @@ async def loop_scheduler():
     logger.info("Scheduler iniciado.")
     while True:
         ultimo_ciclo = time.monotonic()
+        espera = PAUSA_ENTRE_BUSCAS
         try:
-            await ciclo()
+            espera = await ciclo(maximo=1)
         except Exception:
             logger.exception("Erro no loop do scheduler")
-        await asyncio.sleep(30)
+        await asyncio.sleep(espera)
 
 
 async def processar_busca(busca: dict):
@@ -1049,15 +1102,15 @@ async def processar_busca(busca: dict):
                 if (queda >= 0.03 * preco_antigo and queda >= 50
                         and an.get("recomendacao") in ("COMPRAR", "VER")) \
                         or (teto and busca.get("tipo") != "imovel" and preco_antigo > teto >= p["preco"]
-                            and an.get("decisao") == "APROVADO"):
-                    quedas.append((anuncio_id, p, preco_antigo))
+                            and an.get("decisao") == "APROVADO"
+                            # descartado só por estar acima do teto. Defeito grave, golpe
+                            # ou só-troca que cruza o teto não é "ENTROU NO SEU TETO"
+                            and (an.get("recomendacao") != "IGNORAR"
+                                 or _SO_TETO.fullmatch(an.get("motivo") or ""))):
+                    quedas.append((busca, anuncio_id, p, preco_antigo))
 
         logger.info(f"[{nome}] {novos} novos ({descartados} descartados na triagem)")
-        for anuncio_id, p, antigo in quedas:
-            # já avisado com link: a reavaliação (pode virar COMPRAR) não manda de novo
-            if await notifier.enviar_queda(busca, p, antigo, anuncio_id):
-                db.marcar_notificado(anuncio_id)
-                logger.info(f"alerta queda enviado: [{nome}] {p['titulo'][:50]} {antigo:.0f} -> {p['preco']:.0f}")
+        await _enviar_quedas(quedas)
 
         # descrição antes da avaliação (novos + backfill), só de quem passou na triagem
         await _preencher_descricoes(busca)
@@ -1074,10 +1127,14 @@ async def processar_busca(busca: dict):
             # mediria o mercado do termo antigo)
             logger.info(f"[{nome}] editada durante a rodada: novo scan já agendado")
             return
-        # scan vazio NÃO vira monitor (erro silencioso / busca sem resultado ainda).
+        # 1º scan vazio NÃO vira monitor (erro silencioso / busca sem resultado ainda).
         # Conta o que a OLX devolveu, não o que passou nos filtros locais: busca
-        # com tudo filtrado refazia o scan completo (25 págs) a cada intervalo
-        db.concluir_scan(bid, busca["intervalo_min"], scan_completo=fase == "scan" and brutos > 0)
+        # com tudo filtrado refazia o scan completo (25 págs) a cada intervalo.
+        # Busca já em monitor cujo resultado ficou vazio conclui o full diário: sem
+        # isso ele se repetia a CADA intervalo (472 vezes numa busca) e os anúncios
+        # dela nunca eram conferidos nem encerrados (ultimo_scan_full parado)
+        db.concluir_scan(bid, busca["intervalo_min"],
+                         scan_completo=fase == "scan" and (brutos > 0 or busca.get("fase") == "monitor"))
         _broadcast({"tipo": "busca_concluida", "busca_id": bid, "fase": fase,
                     "novos": novos, "total": len(produtos)})
         if db.mercado_vencido(bid):

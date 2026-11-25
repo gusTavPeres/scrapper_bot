@@ -1,9 +1,7 @@
 """
 avaliador.py — Avaliação de anúncios por REGRAS (sem LLM).
 
-Substitui o Qwen-35B via Ollama (24 GB de RAM, ~33 s por anúncio). Em
-produção ~97% das decisões já vinham da checagem mecânica de identidade; o
-resto também é determinístico:
+Tudo é determinístico (~1 ms por anúncio), em quatro passos:
   1. identidade: é o produto buscado? (modelo, sufixo, PC/notebook, acessório)
   2. exclusões do usuário (critérios + "sem X"/"nada de X" nas instruções)
   3. sinais no texto: defeito, golpe, procedência (nota, garantia, caixa)
@@ -56,6 +54,8 @@ _ENCHIMENTO = re.compile(r"\b(?:qualquer tipo de|nenhum tipo de|tipo de|qualquer
 
 
 _FRONTEIRA = re.compile(r"[.!?;,\n]|\b(?:mas|porem|contudo|entretanto)\b")
+_NEGA_LISTA = re.compile(r"\b(?:sem|nenhuma?|zero|livre de|isent[oa] de)\b|\b(?:nao|nunca|jamais)\s+(?:\w+\s+)?"
+                         r"(?:tem|teve|possui\w*|apresent\w+|deu|da|ha|houve|exist\w+|contem|sofreu|esta|foi|fic\w+|faz)\b")
 
 
 def _negado(trecho: str) -> bool:
@@ -75,13 +75,26 @@ def ocorrencias(texto: str, chave: str) -> list[tuple[bool, str]]:
         depois = _FRONTEIRA.split(texto[m.start():m.start() + 80])[0]
         # "sem garantia e com defeito": o "e com" afirma de novo
         negada = _negado(re.split(r"\b(?:e|mas)\s+com\b", antes)[-1])
-        if not negada and re.search(r"\b(?:ou|nem)\s*$", antes):
-            # "não possui riscos, amassados ou defeitos": a lista herda a negação
-            itens = re.split(r"[.!?;\n]|\b(?:mas|porem|contudo|entretanto)\b", janela)[-1].split(",")
-            if len(itens) > 1 and all(len(re.findall(r"[a-z]+", x)) <= 3 for x in itens[1:]):
-                negada = _negado(itens[0])
-        if not negada and re.match(r"[a-z]*\s*:\s*(?:nenhum|nenhuma|nao|zero)\b", texto[m.end():]):
-            negada = True                       # "Defeitos: nenhum"
+        if not negada:
+            # "não possui riscos, amassados ou defeitos": a lista herda a negação. A chave
+            # vem depois do "ou" (com enchimento: "ou qualquer defeito") ou é item do meio
+            # ("sem defeitos, artefatos ou qualquer problema"); o negador fica no item mais
+            # próximo que o tiver, e um "com" no caminho afirma de novo. Só nega a lista quem
+            # nega TER a coisa ("sem", "não possui"): "não envio, defeito ou..." não nega
+            itens = _ENCHIMENTO.sub(" ", re.split(r"[.!?;\n]|\b(?:mas|porem|contudo|entretanto)\b",
+                                                  janela)[-1]).split(",")
+            if len(itens) > 1 and (re.search(r"\b(?:ou|nem)\s*$", itens[-1]) or re.match(
+                    r"[a-z]*(?:\s*,\s*[a-z]+(?:\s[a-z]+){0,2})*\s+(?:ou|nem)\s", texto[m.end():m.end() + 60])):
+                for item in reversed(itens[:-1]):
+                    if _negado(item) and _NEGA_LISTA.search(item):
+                        negada = True
+                    if negada or len(re.findall(r"[a-z]+", item)) > 3 or re.search(r"\bcom\b", item):
+                        break
+                negada = negada and len(re.findall(r"[a-z]+", itens[-1])) <= 3 \
+                    and not re.search(r"\bcom\b", itens[-1])
+        if not negada and re.match(r"[a-z]*\s*(?::\s*(?:nenhum|nenhuma|nao|zero)|\s(?:nenhum|nenhuma))\b",
+                                   texto[m.end():]):
+            negada = True                       # "Defeitos: nenhum", "defeito nenhum"
         out.append((negada, antes + depois))
     return out
 
@@ -133,7 +146,7 @@ _PREPOSICOES = {"para", "pra", "p", "de", "do", "da", "no", "na", "meu", "minha"
                 "em", "num", "dum", "ex"}
 # antes do produto no título = é o item principal: "Waterblock EK para RTX 3090"
 _ACESSORIOS = ("capa", "capinha", "pelicula", "case", "cabo", "suporte", "waterblock",
-               "water block", "backplate", "cooler", "adaptador", "carregador", "fonte",
+               "water block", "block", "dissipador", "backplate", "cooler", "adaptador", "carregador", "fonte",
                "riser", "bracket", "dock", "controle", "bateria", "carcaca", "caixa", "chip",
                "joystick", "dualsense", "headset", "skin", "tela", "teclado", "mouse", "placa mae",
                # peças de carro/moto/bike: "Lanterna Honda Civic", "Roda aro 29 bicicleta"
@@ -258,6 +271,11 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
                                      and (re.findall(r"[a-z]+", ti[:m.start()])[-1:] or [""])[0]
                                      not in _CONECTIVOS | {"ou", "mais"})]
         if not ocorr:
+            # "intel i8 8700k": o dígito da família saiu errado, mas o modelo (único entre
+            # i3/i5/i7/i9) vem logo depois — quem decide é o número do modelo, na volta dele
+            if len(num) == 1 and (mod := re.search(rf"\bi{num}\s+(\d{{4,5}})", t)) \
+                    and re.search(rf"\bi\d[\s-]*{mod.group(1)}(?!\d)", ti):
+                continue
             return False, f"título não menciona '{num}' (modelo diferente)"
         quer = _sufixos(t, num, m_t.start(), fe)
         # "RTX 4080/4090/5090", "(5060, 5070, 5080)": vários modelos no título
@@ -313,12 +331,17 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
     outros = {n for n in re.findall(r"(?<!\d)(\d{4})(?!\d)(?!\s?km)", ti) if not _e_ano(n)} - nums_termo
     if nums_termo and len(outros) >= 3:
         return False, "título lista vários modelos"
-    posicoes += [ti.find(p) for p in re.findall(r"[a-z0-9]{2,}", t) if p in ti]
+    # por palavra inteira: o "ti" de "rtx 3060 ti" casava dentro de "venTIlador" e o
+    # acessório antes do produto passava (palavra de 4+ letras ainda vale colada: "rtx3060")
+    posicoes += [m.start() for p in re.findall(r"[a-z0-9]{2,}", t)
+                 if (m := re.search(rf"(?<![a-z0-9]){p}(?![a-z0-9])", ti) or (len(p) > 3 and re.search(p, ti)))]
     pos_produto = min(posicoes) if posicoes else 0
     # "Tinta para barcos, lanchas", "Película p/ iPhone 13": é item PARA o produto
-    # ("Placa de vídeo para PC RTX 3060" é a peça: "para PC" diz onde ela vai)
+    # ("Placa de vídeo para PC RTX 3060" é a peça: "para PC" diz onde ela vai; "PRA SAIR
+    # LOGO! RTX 5060" é pressa do vendedor; "Placa de vídeo para jogos RTX 3060" é o uso)
     if re.search(r"\b(?:para|pra|p)\b\W+(?:[a-z0-9]+\W+){0,2}$", ti[:pos_produto]) \
-            and not re.search(r"\b(?:para|pra|p)\s+(?:pc|computador|desktop)\b", ti[:pos_produto]):
+            and not re.search(r"\b(?:para|pra|p)\W+(?:pc|computador|desktop|sair|vender|hoje|agora)\b", ti[:pos_produto]) \
+            and not re.match(r"\W*(?:placa|processador)\b.*\b(?:para|pra|p)\W+(?:jogos?|jogar|games?)\b", ti[:pos_produto]):
         return False, "anúncio de item PARA o produto, não do produto"
 
     for frase in _SO_ACESSORIO:
@@ -329,8 +352,11 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
     sistema = re.search(r"(?<![a-z0-9])(notebook|laptop|computador|pc|workstation|servidor)(?![a-z0-9])", t)
     # "i7 8700 + RTX 3060 + 16GB + SSD": peças somadas com "+" = PC montado (2+ "+"
     # com outra peça depois; "RTX 3090 + caixa" ou "iPhone 13 + capinha" não)
+    # "Asus - RTX 3060 - 12GB" é a própria placa e a memória dela: a peça que está no
+    # termo não conta como peça somada
     pecas = r"(rtx|gtx|rx|arc|ryzen|xeon|core|i[3579]|ram|ssd|nvme|fonte|placa mae|gabinete|monitor|\d+\s?gb)"
-    if not sistema and len(re.findall(rf"[+|–-]\s*(?:intel\s+|amd\s+|nvidia\s+)?{pecas}\b", ti)) >= 2:
+    somadas = [x for x in re.findall(rf"[+|–-]\s*(?:intel\s+|amd\s+|nvidia\s+)?{pecas}\b", ti) if x not in t.split()]
+    if not sistema and len(somadas) >= 2:
         return False, "anúncio é de pc montado (peças somadas), não da peça avulsa buscada"
     # processador avulso x o que vem junto: "placa-mãe Z370 + i7 8700" é kit; "Dell
     # XPS 8700 Core i7" e "Dell Vostro 3470 i7 8700" são máquinas de marca
@@ -340,8 +366,13 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
         if re.search(r"\b(?:dell|hp|lenovo|acer|asus|samsung|positivo|vostro|xps|optiplex|inspiron|"
                      r"latitude|thinkpad|ideapad|elitedesk|prodesk|aspire|vivobook|zenbook)\b", ti):
             return False, "anúncio é de máquina de marca, não do processador avulso"
+    # busca de processador: "CPU Intel Core i7-9700" é o processador. Só é o PC inteiro
+    # ("CPU gamer") quando o título traz o resto da máquina
+    cpu_e_a_peca = re.search(r"\b(?:core\s+)?i[3579]\b|\bryzen\b|\bxeon\b", t) \
+        and not re.search(r"\bgamer\b|\bssd\b|\bhd\b|\b\d+\s?gb\b|\bcomplet", ti)
     for pal in _CONJUNTOS:
-        if re.search(rf"(?<![a-z0-9]){pal}(?![a-z0-9])", t) or (sistema and pal in _PROCESSADORES):
+        if re.search(rf"(?<![a-z0-9]){pal}(?![a-z0-9])", t) or (sistema and pal in _PROCESSADORES) \
+                or (pal == "cpu" and cpu_e_a_peca):
             continue
         for m in re.finditer(rf"(?<![a-z0-9]){pal}(?![a-z0-9])", ti):
             if re.search(r"\bplaca\s+(?:de\s+)?video\b", ti[:m.start()]):
@@ -423,6 +454,9 @@ PROBLEMAS = [
     ("coil whine", "coil whine", 2), ("barulh", "barulho", 2), ("bios modificad", "BIOS modificada", 2),
     ("tela quebrad", "tela quebrada", 2), ("trincad", "trincado", 2),
     ("quebrad", "quebrado", 2), ("rachad", "rachado", 2), ("rachou", "rachado", 2),
+    ("apresentou lag", "instabilidade", 2), ("apresenta lag", "instabilidade", 2),
+    ("apresentando lag", "instabilidade", 2), ("dando lag", "instabilidade", 2),
+    ("instabilidade", "instabilidade", 2), ("instavel", "instabilidade", 2),
     ("desligando sozinh", "desliga sozinha", 2), ("avaria", "avaria", 2), ("vendo como esta", "vendido no estado", 2),
     ("vendo no estado", "vendido no estado", 2), ("no estado em que", "vendido no estado", 2),
     ("risco", "riscos", 1), ("riscad", "riscos", 1), ("arranh", "arranhões", 1),
@@ -452,6 +486,8 @@ _CONTEXTO_ESTETICO = re.compile(r"\b(pintura|estetic\w*|lataria|teto|capo|verniz
 _ATENUANTES = re.compile(r"\b(leves?|levemente|pequen\w*|minim\w*|superficia\w*|quase nao)\b")
 # "vendo pois estou com problemas financeiros" não é problema do produto
 _PROBLEMA_PESSOAL = re.compile(r"problemas? (?:financeir|pessoa|de saude|familiar|de dinheiro)")
+# processador "F" (i5 9400F) não tem vídeo integrado: é a especificação, não defeito
+_SEM_VIDEO_INTEGRADO = re.compile(r"sem video\W{0,3}(?:integrad|onboard|on board|embutid|dedicad)|\b\d*k?f\W+sem video")
 NEGOCIACAO = ("aceito proposta", "aceito oferta", "aceito contraproposta", "negociavel",
               "aberto a proposta", "aberto a negociacao", "estudo proposta", "faco desconto",
               "chorinho", "da pra negociar", "pode negociar", "negocio o valor", "aceito negociar")
@@ -477,7 +513,8 @@ def problemas(texto: str, tipo: str, procurado: list[str]) -> dict[str, int]:
         if _pede(procurado, chave):
             continue
         for negada, oracao in ocorrencias(texto, chave):
-            if negada or (chave == "com problema" and _PROBLEMA_PESSOAL.search(oracao)):
+            if negada or (chave == "com problema" and _PROBLEMA_PESSOAL.search(oracao)) \
+                    or (chave == "sem video" and _SEM_VIDEO_INTEGRADO.search(oracao)):
                 continue
             g = 1 if _CONTEXTO_ESTETICO.search(oracao) else grav
             if _ATENUANTES.search(oracao) or re.search(r"\bpouco\s+" + re.escape(chave.rstrip("$")), oracao):
@@ -498,6 +535,13 @@ POSITIVOS = [
     ("laudo cautelar", "laudo cautelar"), ("chave reserva", "chave reserva"),
 ]
 _PRESSA = ("vender rapido", "venda rapida", "vendo rapido", "preciso vender", "urgente")
+# frase em que o vendedor AVISA do golpe ("cuidado com pix antecipado") não é sinal de
+# golpe. "ATENÇÃO:" solto é só ênfase: "ATENÇÃO: envio só com pix antecipado" é o golpe
+_RE_AVISO_GOLPE = re.compile(r"[^.!?\n]*\b(?:cuidado|golpe|desconfie|atencao\s+(?:com|ao|aos|contra))\b[^.!?\n]*")
+# texto que a própria OLX gera p/ o vendedor ("Potencialize seu setup com...", "Ideal
+# para gamers..."): não diz nada do estado, então não conta como descrição
+_RE_FRASE_PRONTA = re.compile(r"(?:^|(?<=[.!?\n]))\s*(?:potencialize|desfrute|eleve|aprimore|turbine|"
+                              r"ideal para|perfeit[oa] para)\b[^.!?\n]*[.!?]*")
 _RE_CONTATO = re.compile(r"whats|\bzap\b|\bwpp\b|telegram|\(?\b\d{2}\)?\s*9\s?\d{4}[-\s]?\d{4}\b")
 
 
@@ -564,8 +608,14 @@ def _regras_busca(item: dict) -> list[tuple[str, list[str], str]]:
     regras = regras_do_texto(item.get("instrucoes") or "")
     for modo, campo in (("excluir", "criterios_exclusao"), ("preferir", "criterios_inclusao")):
         for frase in map(norm, _lista(item.get(campo))):
+            # critério negado: excluir "sem nota fiscal" = exigir a nota (antes excluía quem
+            # TINHA nota e "sem"); incluir "sem defeito" = excluir o defeito
+            if (m := re.match(r"sem\s+(?:nenhuma?\s+|qualquer\s+)?(?=\S)", frase)):
+                modo_, frase = ("exigir" if modo == "excluir" else "excluir"), frase[m.end():]
+            else:
+                modo_ = modo
             if (rad := [_radical(p) for p in re.findall(r"[a-z0-9]+", frase) if p not in _VAZIAS]):
-                regras.append((modo, rad, frase))
+                regras.append((modo_, rad, frase))
     return regras
 
 
@@ -772,11 +822,19 @@ DISPERSAO_CIDADE = 0.75
 _RE_PROCURA = re.compile(r"\b(procuro|procura-se|procurando|a procura de|preciso (?:de|alugar)|busco|"
                          r"quero alugar|compro)\b(?!.*\b(?:inquilin|morador))")
 _RE_TEMPORADA = re.compile(r"\b(temporada|diarias?|por noite|airbnb|reveillon)\b")
+# na descrição só expressão inequívoca: "limpeza diária" e "rotina diária" são moradia
+_RE_TEMPORADA_DESC = re.compile(r"\b(por temporada|para temporada|aluguel de temporada|locacao por temporada|"
+                                r"por diaria|valor da diaria|diarias? (?:de|a partir|por|r\$)|por noite|airbnb|"
+                                r"hospedagem|hospedes?)(?![a-z])")
+_RE_QUARTO_DESC = re.compile(r"\b(alug\w*(?:-se)? (?:de |um |uma )?quartos?)\b(?! e\b|, sala)")
+# "Kitnet para 1 pessoa" é a moradia inteira (a restrição desce a nota); sem dizer o
+# que é ("Aluguel para 1 pessoa") é vaga
+_RE_MORADIA = re.compile(r"\b(?:kitnet|kitinete|quitinete|kitchenette|kit net|apartamento|apto|casa|flat|studio|loft)\b")
 _RE_COMERCIAL = re.compile(r"\b(sala comercial|ponto comercial|imovel comercial|galpao|consultorio)\b")
 _RE_DIVIDIR = re.compile(r"\b(divido|dividir (?:ap|apto|apartamento|casa|aluguel|quarto)|vaga em republica|"
                          r"quarto em republica|republica (?:feminina|masculina|estudantil|de estudantes)|"
-                         r"quarto compartilhado|pensionato|pensao|quarto individual|para (?:1|uma) pessoa|"
-                         r"alug\w*(?:-se)? (?:de |um |uma )?(?:quartos?|suites?)(?! e\b))\b")
+                         r"quarto compartilhado|pensionato|pensao|quarto individual|"
+                         r"alug\w*(?:-se)? (?:de |um |uma )?(?:quartos?|suites?)(?! e\b|, sala))\b")
 _RE_COLETIVO = re.compile(r"\b(?:cozinha|banheiro)s?(?: e \w+)? (?:\w+ )?compartilhad|\bquartos individuais\b|"
                           r"\bareas comuns compartilhad")
 _CATEGORIA_IMOVEL = {"apartamento": ("apartamentos",), "casa": ("casas",),
@@ -838,7 +896,7 @@ def dados_imovel(d: dict) -> dict:
         return _numero(m.group(1)) if m else None
     cidade, _, bairro = (d.get("local") or "").partition(", ")
     return {"cond": campo("Condomínio") or 0, "iptu": campo("IPTU") or 0,
-            "area": campo("Área útil") or None, "quartos": campo("Quartos"),
+            "area": campo("Área útil") or campo("Área construída") or None, "quartos": campo("Quartos"),
             "vagas": campo("Vagas na garagem"), "cidade": norm(cidade).strip(), "bairro": norm(bairro).strip()}
 
 
@@ -850,8 +908,12 @@ def _incluso(texto: str, nome: str) -> bool:
     IPTU inclusos", "incluso condomínio", "valor inclui o condomínio". O contrário
     não conta: "condomínio (inclui água)" e "água inclusa no condomínio" falam do
     que o CONDOMÍNIO cobre, e "condomínio não incluso" nega."""
-    depois = rf"\b{nome}\b(?:,?\s+(?:e|ja|esta|estao|sao|{_TAXAS}))*\s+(?:inclus[oa]s?|incluid[oa]s?)\b"
-    antes = rf"\b(?:inclui|incluindo|inclus[oa]s?|incluid[oa]s?)\s+(?:os?\s+)?(?:{_TAXAS},?\s+(?:e\s+)?)*{nome}\b"
+    # "condomínio incluso água e gás R$ 200" (o que o condomínio cobre) e "garagem inclusa,
+    # condomínio R$ 180" / "incluso água e gás, IPTU mensal 80,00" (taxa com valor próprio) não contam
+    depois = (rf"\b{nome}\b(?:,?\s+(?:e|ja|esta|estao|sao|{_TAXAS}))*\s+(?:inclus[oa]s?|incluid[oa]s?)\b"
+              r"(?!\s+\(?(?:a\s+|o\s+)?(?:agua|gas|luz|energia|internet)\b)")
+    antes = (rf"\b(?:inclui|incluindo|inclus[oa]s?|incluid[oa]s?)\s+(?:os?\s+)?(?:{_TAXAS},?\s+(?:e\s+)?)*{nome}\b"
+             r"(?!\s+(?:mensal\s+|anual\s+)?(?:de\s+)?(?:r\$|\d))")
     return any(not _negado(texto[max(0, m.start() - 30):m.start()])
                for m in re.finditer(f"{depois}|{antes}", texto))
 
@@ -973,6 +1035,10 @@ def local_citado(busca: dict, a: dict):
                     if _mesmo_bairro(nucleo(_palavras(nome)), nucleo(meu)) or _ANTES_REFERENCIA.search(antes) \
                             or re.match(r"\s+(?:residence|residencial|park|tower|home|life|flat|club)\b", texto[m.end():]):
                         continue           # "Centro Residence" é o prédio, não o bairro
+                    # na descrição, nome de uma palavra só ("no centro da cidade", "Centro
+                    # Odontológico") e o que vem depois de "próximo" na mesma oração é referência
+                    if na_descricao and (" " not in nome or re.search(r"\b(?:prox\w*|perto|lado|frente)\b[^,;]*$", antes)):
+                        continue
                     if (_ANTES_ENDERECO.search(antes) if na_descricao
                             else nome.startswith(_PREFIXO_LUGAR) or _ANTES_LUGAR.search(antes)):
                         achado = ("bairro", nome)
@@ -1059,15 +1125,19 @@ def triagem_imovel(busca: dict, a: dict) -> tuple[bool, str]:
         return False, f"o texto diz que fica em {cit[1].title()}, não em {dados_imovel(a)['cidade'].title()}"
     if veta(_RE_PROCURA):
         return False, "anúncio de quem PROCURA imóvel"
-    if ex.get("negocio") != "venda" and veta(_RE_TEMPORADA):
+    desc = norm(a.get("descricao"))
+    if ex.get("negocio") != "venda" and (veta(_RE_TEMPORADA) or any(
+            afirmado(desc, m.group(1)) for m in _RE_TEMPORADA_DESC.finditer(desc))):
         return False, "aluguel por temporada/diária"
     if veta(_RE_COMERCIAL):
         return False, "imóvel comercial"
     if ex.get("imovel") != "quarto":
-        if veta(_RE_DIVIDIR) or re.match(r"\W*(?:quartos?|suites?)\b(?! e sala)", ti):
+        if veta(_RE_DIVIDIR) or re.match(r"\W*(?:quartos?|suites?)\b(?!\s*(?:e\s|[,/+])\s*sala)", ti) \
+                or (re.search(r"\bpara (?:1|uma) pessoa\b", ti) and not _RE_MORADIA.search(ti)) \
+                or any(afirmado(desc, m.group(1)) for m in _RE_QUARTO_DESC.finditer(desc)):
             return False, "quarto/vaga compartilhada"
         # a descrição (quando já lida) entrega o quarto em moradia coletiva
-        if _RE_COLETIVO.search(norm(a.get("descricao"))):
+        if _RE_COLETIVO.search(desc):
             return False, "quarto com cozinha/banheiro compartilhado"
     return True, ""
 
@@ -1122,16 +1192,20 @@ def referencia_imovel(item: dict) -> dict | None:
 
 
 # o que rebaixa a moradia (não é defeito, é o tipo de imóvel) e quem ela aceita
-PRECARIO_IMOVEL = [("barracao", "barracão"), ("nao e sozinha no lote", "divide o lote"),
+PRECARIO_IMOVEL = [("fundo de terreno", "casa de fundos"), ("fundo do terreno", "casa de fundos"),
+                   ("fundos do terreno", "casa de fundos"), ("fundo de lote", "casa de fundos"),
+                   ("fundo do lote", "casa de fundos"), ("fundos do lote", "casa de fundos"),
+                   ("barracao", "barracão"), ("nao e sozinha no lote", "divide o lote"),
                    ("nao e sozinho no lote", "divide o lote"), ("mesmo lote", "divide o lote"),
                    ("lote compartilhado", "divide o lote"), ("casa de fundo", "casa de fundos"),
                    ("casa dos fundo", "casa de fundos"), ("barracao de fundo", "casa de fundos"),
                    ("casa nos fundo", "casa de fundos")]
 _KITNET = ("kitnet", "kitinete", "quitinete", "kitchenette", "kit net")
 RESTRICOES_IMOVEL = [
-    ("para mocas", "só para moças"), ("para mulheres", "só para mulheres"), ("somente mulheres", "só para mulheres"),
+    ("para moca", "só para moças"), ("para mulheres", "só para mulheres"), ("somente mulheres", "só para mulheres"),
     ("apenas mulheres", "só para mulheres"), ("so mulheres", "só para mulheres"), ("para rapazes", "só para rapazes"),
-    ("casal sem filhos", "só casal sem filhos"), ("sem criancas", "não aceita crianças"),
+    ("casal sem filhos", "só casal sem filhos"), ("sem filhos", "não aceita crianças"),
+    ("unico locatario", "só para 1 pessoa"), ("unico morador", "só para 1 pessoa"), ("sem criancas", "não aceita crianças"),
     ("nao aceita crianca", "não aceita crianças"), ("nao aceitamos crianca", "não aceita crianças"),
     ("uma pessoa apenas", "só para 1 pessoa"), ("apenas uma pessoa", "só para 1 pessoa"),
     ("apenas 1 pessoa", "só para 1 pessoa"), ("somente uma pessoa", "só para 1 pessoa"),
@@ -1160,7 +1234,8 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
     filtro — não o quanto é barata (a 1ª versão premiava só o preço e o topo da
     lista virou barracão, kitnet e bairro distante):
       base 5 · cabe no teto +1 · perto do ponto de referência até +2 · entre os mais
-      baratos dos comparáveis +1 (entre os mais caros -1) · bom custo por m² +1
+      caros dos comparáveis -1 (entre os mais baratos só informa; +1 em busca sem teto,
+      onde é o único critério de alerta) · bom custo por m² +1
       (ruim -1) · novo/reformado +1 · mobiliado ou com armários +1 · barracão, lote
       dividido, kitnet em busca de 2+ quartos -1 cada · restrição de morador -2 ·
       infiltração/mofo -2 · golpe -3.
@@ -1223,7 +1298,7 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
         score -= 2
         contras += [f"🚫 {r}" for r in restricoes]
         motivos.append("restrição de morador")
-    golpe, _ = _achados(re.sub(r"[^.!?\n]*\b(?:cuidado|golpe|desconfie|atencao)\b[^.!?\n]*", " ", texto),
+    golpe, _ = _achados(_RE_AVISO_GOLPE.sub(" ", texto),
                         GOLPE_IMOVEL, [])
     if golpe:
         score -= 3
@@ -1298,7 +1373,9 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
                            "mais comum — nunca pague nada antes de visitar o imóvel")
                 motivos.append("preço suspeito")
             elif total <= r["q1"] and pct <= -5:
-                score, avp = score + 1, "bom"
+                # com teto, ser dos mais baratos é só informação: o dono quer qualidade e
+                # localização, não o mais barato. Sem teto é o único critério de alerta: soma
+                score, avp = score + (0 if teto else 1), "bom"
                 motivos.append(f"{-pct}% abaixo da mediana {onde}")
             elif total <= r["q3"]:
                 avp = "justo"
@@ -1452,7 +1529,7 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
             and not _pede(procurado, "minera"):
         score -= 1
         contras.append("usada em mineração")
-    golpe, _ = _achados(re.sub(r"[^.!?\n]*\b(?:cuidado|golpe|desconfie|atencao)\b[^.!?\n]*", " ", texto),
+    golpe, _ = _achados(_RE_AVISO_GOLPE.sub(" ", texto),
                         GOLPE, procurado)
     if golpe:
         score -= 3
@@ -1460,9 +1537,11 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         motivos.append("padrão de golpe")
     if _RE_CONTATO.search(texto):
         obs.append("Pede contato fora da OLX — negocie pelo chat, nunca pague adiantado")
-    negocia = any(afirmado(texto, c) for c in NEGOCIACAO)
+    # "aceito propostas de troca" não é aceitar proposta de preço
+    texto_neg = re.sub(r"(?:propostas?|ofertas?) de trocas?", "troca", texto)
+    negocia = any(afirmado(texto_neg, c) for c in NEGOCIACAO)
     fixo = (any(afirmado(texto, c) for c in PRECO_FIXO)
-            or any(afirmado(texto, c) is False for c in NEGOCIACAO))
+            or any(afirmado(texto_neg, c) is False for c in NEGOCIACAO))
     if negocia:
         pros.append("aceita negociação")
 
@@ -1487,9 +1566,10 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
             obs.append(f"Não informa: {frase} — pergunte ao vendedor")
     score += min(2, bonus)
 
+    curta = sem_desc or len(_RE_FRASE_PRONTA.sub("", norm(desc)).strip()) < 80
     if sem_desc:
         obs.append("Sem descrição — confirme estado e procedência")
-    elif len(desc) < 80:
+    elif curta:
         obs.append("Descrição curta — pergunte o estado e a procedência")
 
     # ── preço ──
@@ -1504,7 +1584,8 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
     if vs_mercado:
         # dentro do teto, com a mediana do MERCADO (sem o teto): a nota mede a pechincha
         ref, n, pct = ref_m, n_m, round((preco - ref_m) / ref_m * 100)
-        metade = pct < MERCADO_SUSPEITO and not barato_ok
+        # sem arredondar: metade exata (900 de 1.800) é metade; 49,6% abaixo não é
+        metade = preco <= ref_m * (1 + MERCADO_SUSPEITO / 100) and not barato_ok
         if metade and preco < 0.45 * teto:
             # metade do mercado E abaixo de 45% do teto (a regra de sempre): sem alerta
             score, avp = score - 2, "suspeito"
@@ -1521,7 +1602,7 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
                 sinais = [r for r, ok in (
                     ("contato fora da OLX", bool(_RE_CONTATO.search(texto))),
                     ("pressa p/ vender", any(afirmado(texto, k) for k in _PRESSA)),
-                    ("descrição curta", sem_desc or len(desc) < 80),
+                    ("descrição curta", curta),
                     # produto novo bem abaixo do preço do USADO: isca clássica
                     ("lacrado a preço de usado", bool(afirmado(texto, "lacrad")))) if ok]
                 suspeita = metade or bool(sinais)
@@ -1808,15 +1889,25 @@ async def processar_fila(notifier=None):
     if _lock.locked():
         return
     async with _lock:
-        itens = db.obter_fila_pendente()
-        if not itens:
-            return
-        comparaveis: dict[int, list] = {}
         por_busca: dict[int, dict] = {}
         alertas: list[tuple[dict, dict]] = []
-        modelo = Classificador(db.feedbacks())
-        for i in range(0, len(itens), 200):          # lotes: não trava o event loop
-            lote, salvar = itens[i:i + 200], []
+        # anúncio reenfileirado (busca editada, descrição que chegou) pode ser avaliado 2x
+        # na mesma passada: p/ o alerta e o resumo vale a última avaliação de cada um
+        ultimas: dict[int, tuple[dict, dict]] = {}
+        modelo, vistos = None, set()
+        # lotes de 200 (não trava o event loop), com a fila RELIDA a cada um: lida uma vez
+        # só, a busca editada durante o `await` entre os lotes era avaliada com a versão
+        # antiga e a linha da fila (a reavaliação pedida pela edição) era apagada
+        while True:
+            # quem falhou fica na fila (tentativas+1) e voltaria na leitura seguinte: lote
+            # sem nenhuma linha nova encerra a passada
+            lote = [it for it in db.obter_fila_pendente(200) if it["fila_id"] not in vistos]
+            if not lote:
+                break
+            vistos.update(it["fila_id"] for it in lote)
+            modelo = modelo or Classificador(db.feedbacks())
+            comparaveis: dict[int, list] = {}        # por lote: o termo da busca pode ter mudado
+            salvar = []
             for item in lote:
                 bid = item["busca_id"]
                 try:
@@ -1835,27 +1926,33 @@ async def processar_fila(notifier=None):
                               if it.get("tipo") == "imovel" and not av.get("ficha")])
 
             for item, av in salvar:
-                if item["prioridade"] < 0:
+                if item["prioridade"] < 0:           # silenciosa: só corrige o que já ia sair
+                    if item["anuncio_id"] in ultimas:
+                        ultimas[item["anuncio_id"]] = (ultimas[item["anuncio_id"]][0], av)
                     continue
-                r = por_busca.setdefault(item["busca_id"], {
-                    "nome": item.get("nome", "?"), "n": 0, "comprar": 0, "ver": 0,
-                    "alertas": 0, "sem_alerta": 0, "cats": {}, "filtrada": bool(_lista(item.get("categorias"))),
-                    "imovel": item.get("tipo") == "imovel"})
-                r["n"] += 1
-                r["comprar"] += av["recomendacao"] == "COMPRAR"
-                r["ver"] += av["recomendacao"] == "VER"
-                if av["decisao"] == "APROVADO" and item.get("categoria"):
-                    r["cats"][item["categoria"]] = r["cats"].get(item["categoria"], 0) + 1
-                # notificado: a reavaliação (preço mudou) não re-notifica. Descrição
-                # ainda não baixada: o alerta sai quando ela chegar (re-enfileira)
-                if av["alerta"] and notifier and item["ativo"] and not item["notificado"] \
-                        and item.get("descricao") and not _estoque(item):
-                    alertas.append((item, av))
+                ultimas[item["anuncio_id"]] = (item, av)
                 _broadcast({"tipo": "avaliado", "anuncio_id": item["anuncio_id"],
                             "busca_id": item["busca_id"], "recomendacao": av["recomendacao"],
                             "score": av["score"]})
             await asyncio.sleep(0)
 
+        if not vistos:
+            return
+        for item, av in ultimas.values():
+            r = por_busca.setdefault(item["busca_id"], {
+                "nome": item.get("nome", "?"), "n": 0, "comprar": 0, "ver": 0,
+                "alertas": 0, "sem_alerta": 0, "cats": {}, "filtrada": bool(_lista(item.get("categorias"))),
+                "imovel": item.get("tipo") == "imovel"})
+            r["n"] += 1
+            r["comprar"] += av["recomendacao"] == "COMPRAR"
+            r["ver"] += av["recomendacao"] == "VER"
+            if av["decisao"] == "APROVADO" and item.get("categoria"):
+                r["cats"][item["categoria"]] = r["cats"].get(item["categoria"], 0) + 1
+            # notificado: a reavaliação (preço mudou) não re-notifica. Descrição
+            # ainda não baixada: o alerta sai quando ela chegar (re-enfileira)
+            if av["alerta"] and notifier and item["ativo"] and not item["notificado"] \
+                    and item.get("descricao") and not _estoque(item):
+                alertas.append((item, av))
         adiados, enviados_agora = 0, {}
         # mesmo bairro + mesmo preço + mesmo termo, na MESMA leva: um vendedor com 7
         # anúncios iguais ("Rtx 3060 12gb Msi/Colorful/..." a 1.289, descrição copiada
@@ -1893,7 +1990,7 @@ async def processar_fila(notifier=None):
             logger.warning(f"Telegram fora do ar: {adiados} alerta(s) adiado(s) p/ a próxima volta")
 
         ultimo_processamento = datetime.now(FUSO).isoformat(timespec="seconds")
-        logger.info(f"Avaliados {len(itens)} anúncios")
+        logger.info(f"Avaliados {len(vistos)} anúncios")
         _broadcast({"tipo": "fila", "tamanho": db.tamanho_fila(), "status": "concluido"})
 
         if notifier:

@@ -124,8 +124,8 @@ def init_db():
         """)
         if "alerta" not in {r[1] for r in conn.execute("PRAGMA table_info(analises)")}:
             conn.execute("ALTER TABLE analises ADD COLUMN alerta TEXT DEFAULT ''")
-        # fora do _migrar_v1 (que só roda em banco antigo): o banco de produção já
-        # migrado ficou sem a coluna e o laço inteiro parou
+        # coluna nova entra AQUI além do CREATE: o banco que já existe não passa pelo
+        # CREATE (o de produção ficou sem a coluna e o laço inteiro parou)
         if "cep" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
             conn.execute("ALTER TABLE anuncios ADD COLUMN cep TEXT DEFAULT ''")
         if "mercado" not in {r[1] for r in conn.execute("PRAGMA table_info(buscas)")}:
@@ -133,9 +133,6 @@ def init_db():
         # última vez que a página do anúncio respondeu "no ar" (conferência pelo cabeçalho)
         if "verificado_em" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
             conn.execute("ALTER TABLE anuncios ADD COLUMN verificado_em TEXT")
-        versao = conn.execute("PRAGMA user_version").fetchone()[0]
-        if versao < 1:
-            _migrar_v1(conn)
         conn.executescript("""
         -- prioridade: 2 monitor/preço mudou, 1 scan/descrição nova, 0 edição,
         -- -1 reavaliação silenciosa (não notifica)
@@ -205,7 +202,8 @@ def init_db():
             score          INTEGER, recomendacao TEXT, alertado INTEGER,
             variante       TEXT, pct_mercado INTEGER,                    -- produto
             custo_total    REAL, area REAL, quartos INTEGER,             -- imóvel
-            bairro         TEXT, distancia_km REAL
+            bairro         TEXT, distancia_km REAL,
+            encerrado_em   TEXT       -- quando o bot deu por encerrado (visto_ate = última vez na listagem)
         );
         CREATE INDEX IF NOT EXISTS idx_encerrados_busca ON encerrados(busca_id, visto_ate);
         -- anúncios que a OLX confirmou removidos (410) e o bot apagou: se a listagem
@@ -232,6 +230,10 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_anuncios_busca ON anuncios(busca_id);
         CREATE INDEX IF NOT EXISTS idx_fila_prioridade ON fila(prioridade DESC, criado_em);
         """)
+        if "encerrado_em" not in {r[1] for r in conn.execute("PRAGMA table_info(encerrados)")}:
+            conn.execute("ALTER TABLE encerrados ADD COLUMN encerrado_em TEXT")
+            # os que já estavam lá: a melhor data que existe (só vale p/ a foto do 1º dia)
+            conn.execute("UPDATE encerrados SET encerrado_em = visto_ate")
         conn.execute(f"PRAGMA user_version={VERSAO_SCHEMA}")
         # regra nova vale p/ o que já está no banco: todo início (= todo deploy)
         # reavalia tudo em silêncio (~1 ms cada; a faxina diária mantém o banco
@@ -241,45 +243,6 @@ def init_db():
         # quem desistiu após 3 falhas ganha nova chance com o código novo (antes
         # ficava fora da avaliação para sempre)
         conn.execute("UPDATE fila SET tentativas=0 WHERE tentativas > 0")
-
-
-def _migrar_v1(conn):
-    """Banco da era LLM/Xianyu -> avaliador por regras."""
-    tabelas = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(buscas)")}
-    if "llm_fila" in tabelas:
-        conn.execute("ALTER TABLE llm_fila RENAME TO fila")
-    conn.execute("DROP TABLE IF EXISTS llm_cache")
-    conn.execute("DROP INDEX IF EXISTS idx_anuncios_hash")       # redundante c/ o UNIQUE
-    conn.execute("DROP INDEX IF EXISTS idx_analises_anuncio")    # idem
-    if "plataforma" in cols:                                      # Xianyu removido
-        conn.execute("DELETE FROM buscas WHERE plataforma='xianyu'")
-        conn.execute("ALTER TABLE buscas DROP COLUMN plataforma")
-    if "ordenacao" in cols:                                       # sf= nunca funcionou
-        conn.execute("ALTER TABLE buscas DROP COLUMN ordenacao")
-    if "condicao" not in cols:
-        conn.execute("ALTER TABLE buscas ADD COLUMN condicao TEXT DEFAULT 'funcionando'")
-    if "categorias" not in cols:
-        conn.execute("ALTER TABLE buscas ADD COLUMN categorias TEXT DEFAULT '[]'")
-    if "categoria" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
-        conn.execute("ALTER TABLE anuncios ADD COLUMN categoria TEXT DEFAULT ''")
-    conn.execute("UPDATE buscas SET status='ativa' "
-                 "WHERE status IS NULL OR status NOT IN ('pausada', 'erro')")
-    # buscas criadas pela web tinham critérios com JSON duplo ('"[]"')
-    for r in conn.execute("SELECT id, criterios_inclusao, criterios_exclusao FROM buscas").fetchall():
-        for col in ("criterios_inclusao", "criterios_exclusao"):
-            v = r[col]
-            while isinstance(v, str) and v.startswith('"'):
-                v = json.loads(v)
-            if v != r[col]:
-                conn.execute(f"UPDATE buscas SET {col}=? WHERE id=?", (v, r["id"]))
-    # visitas da era do seletor CSS que não acharam descrição: tenta de novo
-    conn.execute("""UPDATE anuncios SET descricao='' WHERE descricao='(sem descrição)'
-                    AND id NOT IN (SELECT anuncio_id FROM analises WHERE recomendacao='IGNORAR')""")
-    if "fila" in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
-        # avaliador novo: reavalia tudo SEM notificar (o que já estava na fila notifica)
-        conn.execute("""INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade)
-                        SELECT id, busca_id, -1 FROM anuncios""")
 
 
 def manutencao_diaria() -> bool:
@@ -490,7 +453,7 @@ def _encerrar(conn, onde: str, params=()) -> list[dict]:
             INSERT OR IGNORE INTO encerrados
               (anuncio_id, busca_id, tipo, titulo, local, preco_inicial, preco_final, mudancas_preco,
                publicado_em, visto_ate, dias_no_ar, score, recomendacao, alertado, pct_mercado,
-               custo_total, area, quartos, bairro, distancia_km)
+               custo_total, area, quartos, bairro, distancia_km, encerrado_em)
             SELECT a.id, a.busca_id, b.tipo, a.titulo, a.local,
                    COALESCE((SELECT preco FROM historico_precos WHERE anuncio_id=a.id AND preco > 0
                              ORDER BY id LIMIT 1), a.preco),
@@ -504,7 +467,7 @@ def _encerrar(conn, onde: str, params=()) -> list[dict]:
                    CASE WHEN b.tipo != 'imovel' AND json_valid(b.mercado)
                         THEN CASE WHEN json_extract(b.mercado, '$.mediana') IS NOT NULL
                                   THEN an.preco_vs_mercado_pct END END,
-                   im.custo_total, im.area, im.quartos, im.bairro, im.distancia_km
+                   im.custo_total, im.area, im.quartos, im.bairro, im.distancia_km, datetime('now')
             FROM anuncios a
             JOIN buscas b ON b.id = a.busca_id
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao = 'APROVADO'
@@ -591,9 +554,11 @@ def salvar_variantes(pares: list[tuple[str, int]]):
 
 
 def sumidos_no_dia(busca_id: int) -> int:
+    """Encerrados nas últimas 24 h (a foto é diária). Antes eram 3 dias sobre
+    `visto_ate`: o removido da OLX (visto há pouco) entrava em 3 fotos seguidas."""
     with get_conn() as conn:
         return conn.execute("SELECT COUNT(*) FROM encerrados WHERE busca_id=? "
-                            "AND visto_ate >= datetime('now','-3 days')", (busca_id,)).fetchone()[0]
+                            "AND encerrado_em >= datetime('now','-1 day')", (busca_id,)).fetchone()[0]
 
 
 def resumo_encerrados(busca_id: int, dias: int = 30) -> dict:
@@ -671,7 +636,7 @@ def atualizar_busca(busca_id: int, dados: dict) -> set:
         conn.execute(f"UPDATE buscas SET {sets} WHERE id=:id",
                      {**{k: novos[k] for k in mudou}, "id": busca_id})
         if mudou & _MUDA_SCAN:
-            conn.execute("UPDATE buscas SET fase='scan', proximo_scan=datetime('now') "
+            conn.execute("UPDATE buscas SET fase='scan', proximo_scan=NULL "
                          "WHERE id=?", (busca_id,))
         # em imóvel a referência de preço são os anúncios DENTRO do teto: mudou o teto, mudou ela
         if mudou & _MUDA_MERCADO or ("preco_max" in mudou and atual["tipo"] == "imovel"):
@@ -698,8 +663,7 @@ def listar_buscas() -> list[dict]:
                        AND a.ultima_vez >= datetime('now','-2 days')) AS total_comprar,
                    (SELECT COUNT(*) FROM anuncios a JOIN analises an ON an.anuncio_id=a.id
                      WHERE a.busca_id=b.id AND an.recomendacao='VER'
-                       AND a.ultima_vez >= datetime('now','-2 days')) AS total_ver,
-                   (SELECT COUNT(*) FROM fila f WHERE f.busca_id=b.id AND f.tentativas < 3) AS fila_pendente
+                       AND a.ultima_vez >= datetime('now','-2 days')) AS total_ver
             FROM buscas b
             ORDER BY b.id DESC
         """).fetchall()
@@ -724,15 +688,16 @@ def pausar_busca(busca_id: int):
 
 def retomar_busca(busca_id: int):
     with get_conn() as conn:
-        conn.execute("UPDATE buscas SET status='ativa', proximo_scan=datetime('now') "
+        conn.execute("UPDATE buscas SET status='ativa', proximo_scan=NULL "
                      "WHERE id=?", (busca_id,))
 
 
 def forcar_scan(busca_id: int):
     """Agenda scan imediato. NÃO mexe no status: /scan numa busca pausada
-    antes a despausava para sempre."""
+    antes a despausava para sempre. NULL (e não a hora de agora) = na frente das
+    vencidas: o laço faz uma busca por volta, e pedido do usuário não espera a fila."""
     with get_conn() as conn:
-        conn.execute("UPDATE buscas SET proximo_scan=datetime('now') WHERE id=?", (busca_id,))
+        conn.execute("UPDATE buscas SET proximo_scan=NULL WHERE id=?", (busca_id,))
 
 
 def buscas_para_processar() -> list[dict]:
@@ -1041,9 +1006,9 @@ def busca_recente(busca_id: int) -> bool:
 
 
 def analise_de(anuncio_id: int) -> dict | None:
-    """decisao/recomendacao/alerta salvos do anúncio (None se ainda não avaliado)."""
+    """decisao/recomendacao/alerta/motivo salvos do anúncio (None se ainda não avaliado)."""
     with get_conn() as conn:
-        r = conn.execute("SELECT decisao, recomendacao, alerta FROM analises WHERE anuncio_id=?",
+        r = conn.execute("SELECT decisao, recomendacao, alerta, motivo FROM analises WHERE anuncio_id=?",
                          (anuncio_id,)).fetchone()
         return dict(r) if r else None
 
@@ -1181,15 +1146,7 @@ def listar_resultados(busca_id: int, recomendacao: str = None,
 def stats_busca(busca_id: int) -> dict:
     with get_conn() as conn:
         stats = conn.execute("""
-            SELECT
-                COUNT(a.id) as total,
-                AVG(an.score) as score_medio,
-                MIN(NULLIF(a.preco, 0)) as preco_min,      -- "a combinar" (0) não é preço
-                MAX(a.preco) as preco_max,
-                AVG(NULLIF(a.preco, 0)) as preco_medio,
-                COUNT(CASE WHEN an.recomendacao='COMPRAR' THEN 1 END) as qtd_comprar,
-                COUNT(CASE WHEN an.recomendacao='VER' THEN 1 END) as qtd_ver,
-                COUNT(CASE WHEN an.recomendacao='IGNORAR' THEN 1 END) as qtd_ignorar
+            SELECT AVG(NULLIF(a.preco, 0)) as preco_medio      -- "a combinar" (0) não é preço
             FROM anuncios a
             LEFT JOIN analises an ON an.anuncio_id = a.id
             WHERE a.busca_id=? AND (an.decisao IS NULL OR an.decisao='APROVADO')
@@ -1197,9 +1154,7 @@ def stats_busca(busca_id: int) -> dict:
 
         historico = conn.execute("""
             SELECT DATE(hp.registrado_em, '-3 hours') as dia,     -- dia de Brasília, não UTC
-                   AVG(hp.preco) as preco_medio,
-                   MIN(hp.preco) as preco_min,
-                   COUNT(*) as quantidade
+                   AVG(hp.preco) as preco_medio
             FROM historico_precos hp
             JOIN anuncios a ON a.id = hp.anuncio_id
             JOIN analises an ON an.anuncio_id = a.id AND an.decisao='APROVADO'

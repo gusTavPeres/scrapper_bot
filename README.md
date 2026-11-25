@@ -5,7 +5,8 @@ navegador) e avisa no Telegram quando aparece uma oportunidade.
 
 - **Raspagem:** HTTP com TLS de Chrome (`curl_cffi`) lendo o payload RSC do
   Next.js da OLX (~3x menor que o HTML; o HTML é a reserva). Cada busca roda
-  sem parar: a cada intervalo lê só as novidades (por data) e 1x/dia relê tudo
+  sem parar: a cada intervalo lê só as novidades (por data) e 1x/dia relê tudo;
+  uma busca por vez, espaçadas (nunca em rajada: isso rende bloqueio da OLX)
   (é assim que detecta anúncio expirado). ~0,1 s de CPU e ~75 MB de RAM; se a
   RAM subir 5 MB, o log anota ("RAM subiu") p/ achar o evento que causou; acima
   de 200 MB o processo se reinicia sozinho (systemd/compose sobem de novo).
@@ -46,8 +47,9 @@ navegador) e avisa no Telegram quando aparece uma oportunidade.
   distância conta o mais longe dos dois e o alerta avisa.
   O estoque do 1º scan não vira alerta (fica no `/top`): só o que for anunciado
   depois. A nota mede o quanto a moradia vale dentro do filtro, não só o preço:
-  distância do ponto de referência, posição de preço e custo por m² entre os
-  comparáveis, novo/reformado, mobília; barracão, lote dividido, kitnet em busca
+  distância do ponto de referência, custo por m² entre os comparáveis,
+  novo/reformado, mobília (ser dos mais baratos não soma nota quando há teto;
+  ser dos mais caros desconta); barracão, lote dividido, kitnet em busca
   de 2+ quartos e restrição de morador ("só moças", "só 1 pessoa") descem a nota.
   Com teto, todo anúncio novo que cabe no filtro avisa: 🟢 BOA OPÇÃO (nota 8+),
   🏠 NOVO NO SEU FILTRO ou ⚠️ BARATO DEMAIS (golpe clássico de aluguel). Sem
@@ -153,6 +155,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 108 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 139 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```

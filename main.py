@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 def _carregar_env(arquivo: Path):
     """.env ao lado do main.py vira variável de ambiente (sem sobrescrever as já
@@ -152,10 +153,21 @@ app = FastAPI(title="Monitor OLX", docs_url=None, redoc_url=None, openapi_url=No
 _MESMO_SITE = ("same-origin", "none")
 
 
+def _de_outro_site(headers) -> bool:
+    """Sec-Fetch-Site só vem em HTTPS ou localhost. No painel aberto por
+    http://IP:8080 (rede de casa, VPN) ele não vem e a checagem não barrava nada;
+    aí vale o Origin, que o navegador manda em todo POST de outra origem e em todo
+    WebSocket: host diferente do `Host` = outro site."""
+    site = headers.get("sec-fetch-site")
+    if site:
+        return site not in _MESMO_SITE
+    origem = headers.get("origin")
+    return bool(origem) and urlsplit(origem).netloc.lower() != (headers.get("host") or "").lower()
+
+
 @app.middleware("http")
 async def so_do_proprio_painel(request, call_next):
-    if request.method not in ("GET", "HEAD", "OPTIONS") \
-            and request.headers.get("sec-fetch-site", "none") not in _MESMO_SITE:
+    if request.method not in ("GET", "HEAD", "OPTIONS") and _de_outro_site(request.headers):
         return JSONResponse(status_code=403, content={"detail": "requisição de outro site recusada"})
     return await call_next(request)
 
@@ -182,7 +194,7 @@ async def websocket_endpoint(ws: WebSocket):
         autorizado = tipo.lower() == "basic" and _credenciais_ok(usuario, senha)
     except ValueError:
         autorizado = False
-    if not autorizado or ws.headers.get("sec-fetch-site", "none") not in _MESMO_SITE:
+    if not autorizado or _de_outro_site(ws.headers):
         await ws.close(code=1008)
         return
     await ws_manager.conectar(ws)
@@ -322,14 +334,10 @@ async def stats(bid: int, _=Depends(verificar_auth)):
 
 @app.get("/api/status")
 async def status_sistema(_=Depends(verificar_auth)):
-    buscas = db.listar_buscas()
     return {
         "fila_pendente":        db.tamanho_fila(),
-        "buscas_ativas":        sum(1 for b in buscas if b["status"] != "pausada"),
-        "buscas_pausadas":      sum(1 for b in buscas if b["status"] == "pausada"),
         "ultimo_processamento": avaliador.ultimo_processamento,
         "classificador":        telegram_bot.status_classificador().removeprefix("🧠 "),
-        "agora":                datetime.now(FUSO).isoformat(timespec="seconds"),
     }
 
 
