@@ -1,6 +1,5 @@
 """Regressão offline: um teste por avaria já encontrada (sem rede, banco temporário).
 Uso:  ./venv/bin/python test_offline.py          (canário na OLX real: test_live_olx.py)"""
-import asyncio
 import base64
 import http.client
 import json
@@ -13,19 +12,27 @@ from pathlib import Path
 
 os.environ.update(TELEGRAM_TOKEN="", TELEGRAM_CHAT_ID="", BOT_USER="u", BOT_PASS="p")
 
-import database as db
+import banco as db
 import avaliador
-import notifier
+import espera
+import geo
+import monitor
+import olx
 import painel
-import scheduler
-import telegram_bot as tb
+import telegram as tg
 import types
 import validacao
-# o laço do Telegram usa uma sessão: nos testes ela repassa p/ tb.requests.get/post,
-# que cada teste troca por um falso (nunca rede real)
-_SESSAO_TG_REAL = tb._sessao_tg
-tb._sessao_tg = lambda: types.SimpleNamespace(get=lambda *a, **k: tb.requests.get(*a, **k),
-                                              post=lambda *a, **k: tb.requests.post(*a, **k))
+
+
+def _sem_rede_real(*a, **k):
+    raise RuntimeError("teste tentou usar a rede real (Telegram/IBGE/mapa/CEP)")
+
+
+# a sessão do Telegram (alertas, respostas e long-poll) e a do mapa/CEP: nos testes
+# são falsas, e cada teste troca o get/post pelo que precisa (nunca rede real)
+_HTTP_TG_REAL = tg.http
+tg.http = types.SimpleNamespace(get=_sem_rede_real, post=_sem_rede_real)
+geo.http = types.SimpleNamespace(get=_sem_rede_real)
 from avaliador import produto_bate, avaliar, regras_do_texto, afirmado, norm
 
 _tmp = tempfile.TemporaryDirectory()
@@ -149,26 +156,26 @@ def pagina_anuncio(desc):
 
 
 class OlxFalsa:
-    """Substitui o AsyncSession: url -> (status, html)."""
+    """Substitui a sessão do curl_cffi: url -> (status, html)."""
     def __init__(self, rotas):
         self.rotas, self.pedidos = rotas, []
 
     def __call__(self):
         return self
 
-    async def __aenter__(self):
+    def __enter__(self):
         return self
 
-    async def __aexit__(self, *a):
+    def __exit__(self, *a):
         pass
 
-    async def get(self, url, timeout=None, headers=None):
+    def get(self, url, timeout=None, headers=None):
         rsc = bool(headers and headers.get("RSC"))
         self.pedidos.append(("RSC " if rsc else "HTML ") + url)
         st, corpo = next((v for k, v in self.rotas.items() if k in url), (200, pagina_olx([])))
         tipo = "text/html"
         if rsc and st == 200:          # como a OLX: payload RSC = o flight puro
-            flight = scheduler._texto_flight(scheduler._RE_SCRIPT.findall(corpo))
+            flight = olx._texto_flight(olx._RE_SCRIPT.findall(corpo))
             if flight and not self.ignora_rsc:
                 corpo, tipo = flight, "text/x-component"
 
@@ -179,7 +186,7 @@ class OlxFalsa:
                     raise RuntimeError(f"HTTP {st}")
         return R()
 
-    async def head(self, url, timeout=None, allow_redirects=True):
+    def head(self, url, timeout=None, allow_redirects=True):
         self.pedidos.append("HEAD " + url)
         st = next((v for k, v in self.rotas.items() if k in url), (200, ""))[0]
 
@@ -193,16 +200,12 @@ class OlxFalsa:
         return {u.split(" ", 1)[1] for u in self.pedidos}
 
 
-def rodar(coro):
-    return asyncio.run(coro)
-
-
-async def _sem_espera(*a, **k):
+def _sem_espera(*a, **k):
     pass
 
 
-_sleep_real = asyncio.sleep
-scheduler.asyncio.sleep = _sem_espera      # paginação sem os 1,5 s reais
+_DORMIR_REAL = espera.dormir
+espera.dormir = _sem_espera      # paginação sem os 1,5 s reais
 
 
 class _SemRede:
@@ -210,20 +213,16 @@ class _SemRede:
     roda dentro do processar_busca e usaria a rede em testes que só trocam o
     raspar_busca)."""
     def __init__(self, *a, **k):
-        raise RuntimeError("teste tentou usar a rede real (scheduler._sessao)")
+        raise RuntimeError("teste tentou usar a rede real (olx._sessao / geo._sessao)")
 
 
-scheduler._sessao = _SemRede
+olx._sessao = geo._sessao = _SemRede
 
 
-def _sem_rede_real(*a, **k):
-    raise RuntimeError("teste tentou usar a rede real (IBGE/mapa/CEP)")
-
-
-# IBGE, mapa e serviço de CEP usam `requests` direto: sem isto um teste de imóvel ia à internet
-scheduler_ibge_real = scheduler._carregar_ibge_sinc
-scheduler._carregar_ibge_sinc = lambda uf, cidade: []
-scheduler._geocodificar_sinc = scheduler._geocodificar_cep_sinc = _sem_rede_real
+# IBGE, mapa e serviço de CEP têm sessão própria: sem isto um teste de imóvel ia à internet
+ibge_real = geo._baixar_ibge
+geo._baixar_ibge = lambda uf, cidade: []
+geo._consultar_mapa = geo._consultar_cep = _sem_rede_real
 
 
 # ═══ PARTE 1 — RASPAGEM ═══════════════════════════════════
@@ -232,18 +231,18 @@ def test_p1_flight_dos_scripts():
     """C1: o array self.__next_f em runtime vem vazio; os dados estão nos <script>."""
     html = pagina_olx([anuncio_olx(1546193183, "RTX 4090 MSI", 14500),
                        {"advertisingId": "x", "deviceType": "d"}])   # propaganda
-    ads = scheduler.extrair_anuncios(html)
+    ads = olx.extrair_anuncios(html)
     assert len(ads) == 1 and ads[0]["list_id"] == 1546193183
-    assert scheduler.extrair_anuncios(pagina_olx(flight=False)) is None     # layout mudou
-    assert scheduler.extrair_anuncios(pagina_olx([], total=0)) == []        # busca vazia (como a OLX manda)
-    assert scheduler.extrair_anuncios(pagina_olx(None, total=0)) == []      # sem a lista, mas total 0
-    assert scheduler.extrair_anuncios(pagina_olx(None)) is None             # sem lista nem total: formato novo
-    assert scheduler._texto_flight(['self.__next_f.push([1,"!quebrado']) == ""
+    assert olx.extrair_anuncios(pagina_olx(flight=False)) is None     # layout mudou
+    assert olx.extrair_anuncios(pagina_olx([], total=0)) == []        # busca vazia (como a OLX manda)
+    assert olx.extrair_anuncios(pagina_olx(None, total=0)) == []      # sem a lista, mas total 0
+    assert olx.extrair_anuncios(pagina_olx(None)) is None             # sem lista nem total: formato novo
+    assert olx._texto_flight(['self.__next_f.push([1,"!quebrado']) == ""
 
 
 def test_p1_mapeamento_completo():
     """N4: data ISO real (não 'Hoje, 18:35'), imagem, vendedor, atributos, garantia."""
-    p = scheduler._mapear_flight_ad(anuncio_olx(
+    p = olx._mapear_flight_ad(anuncio_olx(
         7, "RTX 4090", 11000, oldPrice="R$ 12.000", professionalAd=True,
         olxDelivery={"enabled": True}, olxPay={"enabled": True},
         properties=[{"name": "brand", "label": "Fabricante", "value": "Gigabyte"},
@@ -252,20 +251,20 @@ def test_p1_mapeamento_completo():
     assert p["data_postagem"].startswith("2026-") and p["imagem"].endswith("7.jpg")
     assert "Preço anterior" in p["atributos"] and "Fabricante: Gigabyte" in p["atributos"]
     assert "Categoria" not in p["atributos"] and p["olx_pay"] is True
-    assert scheduler._mapear_flight_ad(anuncio_olx(8, "PS4", 1500, category="Consoles de Vídeo Game"))[
+    assert olx._mapear_flight_ad(anuncio_olx(8, "PS4", 1500, category="Consoles de Vídeo Game"))[
         "categoria"] == "Consoles de Vídeo Game"
 
 
 def test_p1_descricao_jsonld():
-    d = scheduler.extrair_descricao(pagina_anuncio("Linha 1<br>Linha &amp; 2"))
+    d = olx.extrair_descricao(pagina_anuncio("Linha 1<br>Linha &amp; 2"))
     assert d == "Linha 1\nLinha & 2", d
-    assert scheduler.extrair_descricao("<html></html>") == ""
+    assert olx.extrair_descricao("<html></html>") == ""
     carro = json.dumps({"@type": "Person", "makesOffer": [{"itemOffered": {"description": "Linea 2012"}}]})
-    assert scheduler.extrair_descricao(f'<script type="application/ld+json">{carro}</script>') == "Linea 2012"
+    assert olx.extrair_descricao(f'<script type="application/ld+json">{carro}</script>') == "Linea 2012"
 
 
 def test_p1_url():
-    u = scheduler._montar_url
+    u = olx._montar_url
     assert "&sf=1" in u({"termo": "x"}, 1)                       # N1: sf=3 era relevância
     assert "sf=3" not in u({"termo": "x", "ordenacao": "sf=3"}, 1)
     assert "olx.com.br/estado-go?" in u({"termo": "x", "estado": "go"}, 1)   # C4
@@ -288,7 +287,7 @@ def test_p1_url():
 
 
 def test_p1_filtros():
-    f = scheduler.filtrar_produtos
+    f = olx.filtrar_produtos
     prods = [{"preco": 50, "envio": "com_envio"}, {"preco": 200, "envio": "com_envio"},
              {"preco": 200, "envio": "sem_envio"}, {"preco": 900, "envio": "com_envio"},
              {"preco": 0, "envio": "com_envio"}]
@@ -303,7 +302,7 @@ def test_p1_filtros():
     assert [p["preco"] for p in f({"garantia": "pay"}, pg)] == [1, 2]            # N7
     assert [p["preco"] for p in f({"garantia": "pay_entrega"}, pg)] == [2]
     b = {"filtros_extra": {"ano_min": 2010, "ano_max": 2014, "km_max": 120000, "motor": "1.8"}}
-    c = scheduler._passa_filtros_carro
+    c = olx._passa_filtros_carro
     assert c(b, {"titulo": "Fiat Linea Essence 1.8 2012", "atributos": "Quilometragem: 98000"})
     assert not c(b, {"titulo": "Linea", "atributos": "Quilometragem: 150000"})   # sem 'km'
     assert not c(b, {"titulo": "Linea 1.8 2012", "atributos": "150.000 km"})
@@ -313,25 +312,25 @@ def test_p1_filtros():
 
 def test_p1_paginacao_e_falhas():
     pag1 = [anuncio_olx(i, f"RTX 3090 n{i}", 4000) for i in range(1, 51)]
-    olx = OlxFalsa({"o=1&": (200, pagina_olx(pag1)),
+    falsa = OlxFalsa({"o=1&": (200, pagina_olx(pag1)),
                     "o=2&": (200, pagina_olx(pag1[:3] + [anuncio_olx(99, "RTX 3090 x", 4100)])),
                     "o=3&": (200, pagina_olx([]))})
-    scheduler._sessao = olx
-    r = rodar(scheduler.raspar_busca({"id": 1, "nome": "t", "termo": "rtx 3090"}, "scan"))
-    assert len(r) == 51 and len(olx.paginas()) == 3        # dedup + para no fim
-    assert all(p.startswith("RSC ") for p in olx.pedidos)    # RSC bastou: nenhum HTML baixado
-    olx = OlxFalsa(olx.rotas)
-    olx.ignora_rsc = True                                    # servidor ignorou o header RSC
-    scheduler._sessao = olx
-    r = rodar(scheduler.raspar_busca({"id": 1, "nome": "t", "termo": "rtx 3090"}, "scan"))
-    assert len(r) == 51 and sum(p.startswith("HTML ") for p in olx.pedidos) == 3   # reserva HTML
+    olx._sessao = falsa
+    r = monitor.raspar_busca({"id": 1, "nome": "t", "termo": "rtx 3090"}, "scan")
+    assert len(r) == 51 and len(falsa.paginas()) == 3        # dedup + para no fim
+    assert all(p.startswith("RSC ") for p in falsa.pedidos)    # RSC bastou: nenhum HTML baixado
+    falsa = OlxFalsa(falsa.rotas)
+    falsa.ignora_rsc = True                                    # servidor ignorou o header RSC
+    olx._sessao = falsa
+    r = monitor.raspar_busca({"id": 1, "nome": "t", "termo": "rtx 3090"}, "scan")
+    assert len(r) == 51 and sum(p.startswith("HTML ") for p in falsa.pedidos) == 3   # reserva HTML
     for rotas in ({"o=1&": (403, "Attention Required | Cloudflare")},
                   {"o=1&": (200, pagina_olx(flight=False))}):
-        scheduler._sessao = OlxFalsa(rotas)
+        olx._sessao = OlxFalsa(rotas)
         try:
-            rodar(scheduler.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "monitor"))
+            monitor.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "monitor")
             raise AssertionError("deveria falhar alto")
-        except scheduler.OlxIndisponivel:
+        except olx.OlxIndisponivel:
             pass
 
 
@@ -341,15 +340,15 @@ def test_p1_monitor_ate_o_conhecido():
     bid = criar()
     pags = {n: [anuncio_olx(n * 100 + i, f"RTX 3090 {n}-{i}", 4000) for i in range(50)] for n in range(1, 6)}
     for a in pags[4]:                                       # págs 4+ já estão no banco
-        db.upsert_anuncio(bid, scheduler._mapear_flight_ad(a))
-    olx = OlxFalsa({f"o={n}&": (200, pagina_olx(ads)) for n, ads in pags.items()})
-    scheduler._sessao = olx
-    r = rodar(scheduler.raspar_busca({"id": bid, "nome": "t", "termo": "rtx 3090"}, "monitor"))
-    assert len(olx.paginas()) == 4 and len(r) == 200, (olx.paginas(), len(r))   # parou na 4
-    olx = OlxFalsa({f"o={n}&": (200, pagina_olx(ads)) for n, ads in pags.items()})
-    scheduler._sessao = olx
-    rodar(scheduler.raspar_busca({"id": bid, "nome": "t", "termo": "rtx 3090"}, "scan"))
-    assert len(olx.paginas()) == 6                          # scan lê tudo até acabar
+        db.upsert_anuncio(bid, olx._mapear_flight_ad(a))
+    falsa = OlxFalsa({f"o={n}&": (200, pagina_olx(ads)) for n, ads in pags.items()})
+    olx._sessao = falsa
+    r = monitor.raspar_busca({"id": bid, "nome": "t", "termo": "rtx 3090"}, "monitor")
+    assert len(falsa.paginas()) == 4 and len(r) == 200, (falsa.paginas(), len(r))   # parou na 4
+    falsa = OlxFalsa({f"o={n}&": (200, pagina_olx(ads)) for n, ads in pags.items()})
+    olx._sessao = falsa
+    monitor.raspar_busca({"id": bid, "nome": "t", "termo": "rtx 3090"}, "scan")
+    assert len(falsa.paginas()) == 6                          # scan lê tudo até acabar
 
 
 def test_p1_upsert_enriquece():
@@ -376,9 +375,9 @@ def test_p1_upsert_enriquece():
 # ═══ PARTE 2 — CICLO DE VIDA ══════════════════════════════
 
 def _fake_raspar(produtos=None, efeito=None):
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         if efeito:
-            await efeito(busca)
+            efeito(busca)
         return list(produtos or [])
     return raspar
 
@@ -388,10 +387,10 @@ def test_p2_scan_vira_monitor():
     bid = criar()
     b = db.obter_busca(bid)
     assert (b["status"], b["fase"]) == ("ativa", "scan") and db.buscas_para_processar()
-    scheduler.raspar_busca = _fake_raspar([{"url": "https://x/a-1000001", "list_id": 1000001,
+    monitor.raspar_busca = _fake_raspar([{"url": "https://x/a-1000001", "list_id": 1000001,
                                             "titulo": "RTX 3090 24GB", "preco": 4000}])
-    scheduler._preencher_descricoes = _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor._preencher_descricoes = _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
     b = db.obter_busca(bid)
     assert (b["status"], b["fase"]) == ("ativa", "monitor") and b["ultimo_scan_full"]
     assert "T" not in b["proximo_scan"] and not db.buscas_para_processar()   # UTC SQL, +30 min
@@ -405,20 +404,21 @@ def test_p2_interrupcao_nao_mata_busca():
     """C2: status recebia 'monitor' no início; interrupção = busca morta p/ sempre."""
     novo_banco()
     bid = criar()
-    async def trava(busca):
-        await _sleep_real(10)
-    scheduler.raspar_busca = _fake_raspar(efeito=trava)
+    def trava(busca):
+        time.sleep(0.1)                      # passou do prazo de 0,05 s...
+        espera.conferir()                    # ...e a próxima requisição à OLX não sai
+    monitor.raspar_busca = _fake_raspar(efeito=trava)
     outra = criar(nome="outra", termo="rtx 4090")
     feitas = []
-    real = scheduler.processar_busca
-    async def processar(busca):
+    real = monitor.processar_busca
+    def processar(busca):
         feitas.append(busca["id"])
-        await real(busca)
-    scheduler.processar_busca = processar
+        real(busca)
+    monitor.processar_busca = processar
     try:
-        rodar(scheduler.ciclo(timeout_busca=0.05))
+        monitor.ciclo(timeout_busca=0.05)
     finally:
-        scheduler.processar_busca = real
+        monitor.processar_busca = real
     assert feitas == [outra, bid] or feitas == [bid, outra]       # N13: a 2ª não é pulada
     for b in (db.obter_busca(bid), db.obter_busca(outra)):
         assert b["status"] == "erro" and b["proximo_scan"]         # agendada, não presa
@@ -429,14 +429,14 @@ def test_p2_interrupcao_nao_mata_busca():
 def test_p2_pausa_durante_scan_e_scan_em_pausada():
     novo_banco()
     bid = criar()
-    async def pausa(busca):
+    def pausa(busca):
         db.pausar_busca(busca["id"])
-    scheduler.raspar_busca = _fake_raspar(efeito=pausa)
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca = _fake_raspar(efeito=pausa)
+    monitor.processar_busca(db.obter_busca(bid))
     assert db.obter_busca(bid)["status"] == "pausada"              # A5
     db.forcar_scan(bid)
     assert db.obter_busca(bid)["status"] == "pausada"              # N11
-    assert "pausada" in tb.tratar_comando(f"/scan {bid}")
+    assert "pausada" in tg.tratar_comando(f"/scan {bid}")
     db.retomar_busca(bid)
     assert db.obter_busca(bid)["status"] == "ativa" and db.buscas_para_processar()
 
@@ -444,12 +444,12 @@ def test_p2_pausa_durante_scan_e_scan_em_pausada():
 def test_p2_erro_agenda_retentativa():
     novo_banco()
     bid = criar()
-    async def falha(busca):
-        raise scheduler.OlxIndisponivel("403")
-    scheduler.raspar_busca = _fake_raspar(efeito=falha)
+    def falha(busca):
+        raise olx.OlxIndisponivel("403")
+    monitor.raspar_busca = _fake_raspar(efeito=falha)
     alertas = []
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append(chave) or True
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    tg.alertar = lambda chave, texto, horas=12: alertas.append(chave) or True
+    monitor.processar_busca(db.obter_busca(bid))
     b = db.obter_busca(bid)
     # 403 passageiro: só log (o alerta depois de 1 h sem ler: test_p10_bloqueio_passageiro)
     assert b["status"] == "erro" and not db.buscas_para_processar() and alertas == []
@@ -503,7 +503,7 @@ def test_p2_manutencao_diaria():
     db.registrar_feedback(ids["curtido"], True)
     linhas = []
     h = logging.Handler(); h.emit = lambda r: linhas.append(r.getMessage())
-    lg = logging.getLogger("database")
+    lg = logging.getLogger("banco")
     lg.addHandler(h); lg.setLevel(logging.INFO)
     try:
         db.manutencao_diaria()
@@ -699,10 +699,10 @@ def test_p3_procurando_defeito():
     assert qq["recomendacao"] == "VER" and any("Menciona" in o for o in qq["observacoes"]), qq
     # pelo Telegram, de ponta a ponta
     novo_banco()
-    r = tb.tratar_comando("/add rtx 3090 com defeito max=2000")
+    r = tg.tratar_comando("/add rtx 3090 com defeito max=2000")
     assert "🔧 defeito" in r, r
-    assert "🔧 qualquer" in tb.tratar_comando("/add rtx 3090 condicao=qualquer")
-    assert "❌" in tb.tratar_comando("/add rtx 3090 condicao=quebrada")
+    assert "🔧 qualquer" in tg.tratar_comando("/add rtx 3090 condicao=qualquer")
+    assert "❌" in tg.tratar_comando("/add rtx 3090 condicao=quebrada")
 
 
 def test_p3_categoria_e_dispersao():
@@ -852,15 +852,18 @@ class NotifierFalso:
     def __init__(self, aceita=True):
         self.aceita, self.enviados, self.resumos, self.avaliacoes = aceita, [], [], []
 
-    async def enviar_resultado(self, item, av):
-        await _sleep_real(0.01)                 # abre janela p/ corrida
+    def enviar_resultado(self, item, av):
+        time.sleep(0.01)                 # abre janela p/ corrida
         self.enviados.append(item["anuncio_id"])
         self.avaliacoes.append(av)
         return self.aceita
 
-    async def enviar_resumo(self, bid, r):
+    def enviar_resumo(self, bid, r):
         self.resumos.append(r)
         return True
+
+    def falha_de_rede(self):
+        return False
 
 
 def _popular(n_lixo=20):
@@ -884,7 +887,7 @@ def test_p3_fila_notifica_certo():
     for aid in ids[6:]:
         db.adicionar_fila(aid, bid, -1)                       # silenciosa
     n = NotifierFalso(aceita=False)
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert db.tamanho_fila() == 0
     assert n.enviados == [ids[0]]                              # só o COMPRAR (os outros 5 são VER sem alerta)
     assert sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 0   # A2: falhou
@@ -894,10 +897,10 @@ def test_p3_fila_notifica_certo():
     assert n.resumos and n.resumos[0]["n"] == 6                # resumo ignora as silenciosas
     db.adicionar_fila(ids[0], bid, 1)
     n2 = NotifierFalso(aceita=True)
-    rodar(avaliador.processar_fila(n2))
+    avaliador.processar_fila(n2)
     assert n2.enviados == [ids[0]] and sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 1
     db.adicionar_fila(ids[0], bid, 1)
-    rodar(avaliador.processar_fila(n2))
+    avaliador.processar_fila(n2)
     assert n2.enviados == [ids[0]]                              # não re-notifica
 
 
@@ -911,22 +914,22 @@ def test_p3_alerta_negociar_e_teto():
     db.atualizar_descricao(aid, bid, "Placa perfeita com caixa, aceito proposta.")
     n = NotifierFalso()
     alertas = []
-    async def enviar_resultado(item, av):
+    def enviar_resultado(item, av):
         alertas.append(av["alerta"])
         return True
     n.enviar_resultado = enviar_resultado
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert alertas == ["negociar"] and sql("SELECT notificado FROM anuncios WHERE id=?", aid)[0][0] == 1
     assert sql("SELECT alerta FROM analises WHERE anuncio_id=?", aid)[0][0] == "negociar"
     quedas = []
-    async def queda(busca, anuncio, antigo, anuncio_id=None):
+    def queda(busca, anuncio, antigo, anuncio_id=None):
         quedas.append((antigo, anuncio["preco"]))
         return True
-    notifier.enviar_queda = queda
-    scheduler._preencher_descricoes = _sem_espera
+    tg.enviar_queda = queda
+    monitor._preencher_descricoes = _sem_espera
     sql("UPDATE buscas SET fase='monitor', ultimo_scan_full=datetime('now')")
-    scheduler.raspar_busca = _fake_raspar([{**p, "preco": 1880}])        # caiu só 8%, mas cruzou o teto
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca = _fake_raspar([{**p, "preco": 1880}])        # caiu só 8%, mas cruzou o teto
+    monitor.processar_busca(db.obter_busca(bid))
     assert quedas == [(2050, 1880)], quedas
 
 
@@ -936,9 +939,11 @@ def test_p3_fila_sem_corrida():
     bid, ids = _popular(n_lixo=0)
     db.adicionar_fila(ids[0], bid, 2)
     n = NotifierFalso()
-    async def dois():
-        await asyncio.gather(avaliador.processar_fila(n), avaliador.processar_fila(n))
-    rodar(dois())
+    ts = [threading.Thread(target=avaliador.processar_fila, args=(n,)) for _ in range(2)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
     assert n.enviados == [ids[0]]
 
 
@@ -946,14 +951,14 @@ def test_p3_triagem_na_entrada():
     """A6: produto errado é descartado ANTES de baixar descrição."""
     novo_banco()
     bid = criar()
-    scheduler.raspar_busca = _fake_raspar([
+    monitor.raspar_busca = _fake_raspar([
         {"url": "https://x/a-2000001", "list_id": 2000001, "titulo": "RTX 3090 Asus", "preco": 4000},
         {"url": "https://x/a-2000002", "list_id": 2000002, "titulo": "Notebook RTX 3080", "preco": 5000}])
     visitas = []
-    async def descricoes(busca, limite=30):
+    def descricoes(busca, limite=30):
         visitas.extend(a["id"] for a in db.anuncios_sem_descricao(busca["id"]))
-    scheduler._preencher_descricoes = descricoes
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor._preencher_descricoes = descricoes
+    monitor.processar_busca(db.obter_busca(bid))
     assert len(visitas) == 1 and db.tamanho_fila() == 1
     assert sql("SELECT recomendacao FROM analises")[0][0] == "IGNORAR"
 
@@ -965,20 +970,20 @@ def test_p3_queda_de_preco():
     p = {"url": "https://x/a-3000001", "list_id": 3000001, "titulo": "RTX 3090", "preco": 30000}
     aid, _, _ = db.upsert_anuncio(bid, p)
     quedas = []
-    async def queda(busca, anuncio, antigo, anuncio_id=None):
+    def queda(busca, anuncio, antigo, anuncio_id=None):
         assert anuncio_id == aid                                   # botões 👍/👎 do alerta
         quedas.append(anuncio["preco"])
         return True
-    notifier.enviar_queda = queda
-    scheduler._preencher_descricoes = _sem_espera
+    tg.enviar_queda = queda
+    monitor._preencher_descricoes = _sem_espera
     for novo_preco, analise in ((29950, "VER"), (25000, None), (25000, "VER"), (20000, "IGNORAR")):
         sql("DELETE FROM analises")
         if analise:
             db.salvar_analise(aid, {"decisao": "APROVADO", "resumo": "", "score": 6,
                                     "avaliacao_preco": "justo", "recomendacao": analise, "motivo": ""})
         sql("UPDATE anuncios SET preco=30000")
-        scheduler.raspar_busca = _fake_raspar([{**p, "preco": novo_preco}])
-        rodar(scheduler.processar_busca(db.obter_busca(bid)))
+        monitor.raspar_busca = _fake_raspar([{**p, "preco": novo_preco}])
+        monitor.processar_busca(db.obter_busca(bid))
     # R$50 em 30 mil não alerta; sem análise não alerta; aprovado alerta; IGNORAR não
     assert quedas == [25000], quedas
     # avisado da queda = notificado: a reavaliação não manda um 2º alerta
@@ -989,31 +994,31 @@ def test_p3_queda_de_preco():
 
 def test_p4_escape_e_token():
     enviados = []
-    original = notifier._post
-    notifier._post = lambda metodo, dados, timeout: enviados.append((metodo, dados)) or True
+    original = tg._post
+    tg._post = lambda metodo, dados, timeout: enviados.append((metodo, dados)) or True
     try:
         av = avaliar(_item(titulo="RTX 3090 <3 & cia"), _COMPS)
-        ok = rodar(notifier.enviar_resultado(
+        ok = tg.enviar_resultado(
             {**_item(titulo="RTX 3090 <3 & cia"), "nome": "<b>x", "url": "https://x/?a=1&b=2",
-             "imagem": ""}, av))
+             "imagem": ""}, av)
         texto = enviados[-1][1]["text"]
         assert ok and "&lt;3 &amp; cia" in texto and "&lt;b&gt;x" in texto and "a=1&amp;b=2" in texto
         assert enviados[-1][1]["reply_markup"]["inline_keyboard"][0][1]["callback_data"] == "fb:999:0"
-        rodar(notifier.enviar_queda({"nome": "a&b"}, {"titulo": "<x>", "preco": 90, "imagem": ""}, 100))
+        tg.enviar_queda({"nome": "a&b"}, {"titulo": "<x>", "preco": 90, "imagem": ""}, 100)
         assert "&lt;x&gt;" in enviados[-1][1]["text"]
     finally:
-        notifier._post = original
-    assert not notifier._enviar_foto("https://i/1.jpg", "x" * 1025)        # legenda longa
-    notifier.TOKEN = "123:ABC"
+        tg._post = original
+    assert not tg._enviar_foto("https://i/1.jpg", "x" * 1025)        # legenda longa
+    tg.TOKEN = "123:ABC"
     try:
-        assert notifier.sem_token("url: /bot123:ABC/sendMessage") == "url: /bot<TOKEN>/sendMessage"
+        assert tg.sem_token("url: /bot123:ABC/sendMessage") == "url: /bot<TOKEN>/sendMessage"
     finally:
-        notifier.TOKEN = ""
+        tg.TOKEN = ""
 
 
 def test_p4_alerta_debounce():
-    import importlib
-    n = importlib.reload(notifier)
+    n = tg
+    n._ultimo_alerta.clear()
     chamadas = []
     n._enviar = lambda t: chamadas.append(t) or True
     assert n.alertar("k", "a") and not n.alertar("k", "b") and n.alertar("outra", "c")
@@ -1026,70 +1031,70 @@ def test_p4_alerta_debounce():
 
 def test_p4_telegram():
     novo_banco()
-    r = tb.tratar_comando("/add rtx 4090 max=8000 min=2000 estado=go envio=com_envio "
+    r = tg.tratar_comando("/add rtx 4090 max=8000 min=2000 estado=go envio=com_envio "
                           "vendedor=particular garantia=olx intervalo=15")
     assert "criada" in r and "GO" in r, r
     b = db.listar_buscas()[0]
     assert (b["preco_min"], b["preco_max"], b["estado"], b["filtro_envio"], b["filtro_vendedor"],
             b["garantia"], b["intervalo_min"]) == (2000, 8000, "go", "com_envio", "particular", "pay", 15)
-    assert "estado" in tb.tratar_comando("/add x estado=goias")             # validado
-    assert "❌" in tb.tratar_comando("/add x vendedor=amigo")
-    assert "❌" in tb.tratar_comando("/add x min=500 max=100")
-    assert "desconhecida" in tb.tratar_comando("/add rtx ord=barato")       # ordenação removida
-    assert "inválido" in tb.tratar_comando("/add rtx max=abc")
-    r = tb.tratar_comando("/add teclado mecânico max=300 obs= só switch marrom, com fio")
+    assert "estado" in tg.tratar_comando("/add x estado=goias")             # validado
+    assert "❌" in tg.tratar_comando("/add x vendedor=amigo")
+    assert "❌" in tg.tratar_comando("/add x min=500 max=100")
+    assert "desconhecida" in tg.tratar_comando("/add rtx ord=barato")       # ordenação removida
+    assert "inválido" in tg.tratar_comando("/add rtx max=abc")
+    r = tg.tratar_comando("/add teclado mecânico max=300 obs= só switch marrom, com fio")
     b = db.listar_buscas()[0]
     assert b["instrucoes"] == "só switch marrom, com fio" and b["termo"] == "teclado mecânico"
-    r = tb.tratar_comando("/addcarro linea ano=2011-2016 km=120000 motor=1.8 estado=go")
+    r = tg.tratar_comando("/addcarro linea ano=2011-2016 km=120000 motor=1.8 estado=go")
     assert "2011–2016" in r and "120.000 km" in r and "motor 1.8" in r, r
     assert db.listar_buscas()[0]["filtros_extra"] == {"ano_max": 2016, "ano_min": 2011,
                                                      "km_max": 120000, "motor": "1.8"}
-    assert "carros 15000-35000 2010-2014" in tb.tratar_comando("/addcarro min=15000 max=35000 ano=2010-2014")
-    assert "ano=" in tb.tratar_comando("/addcarro") and "min=" in tb.tratar_comando("/add")
-    assert "ano=" in tb.tratar_comando("/addcarro estado=go")          # todos-os-carros exige filtro
+    assert "carros 15000-35000 2010-2014" in tg.tratar_comando("/addcarro min=15000 max=35000 ano=2010-2014")
+    assert "ano=" in tg.tratar_comando("/addcarro") and "min=" in tg.tratar_comando("/add")
+    assert "ano=" in tg.tratar_comando("/addcarro estado=go")          # todos-os-carros exige filtro
     db.criar_busca({"nome": "<i>x</i>", "termo": "y"})
-    assert "&lt;i&gt;" in tb.tratar_comando("/buscas")
-    assert "Nenhum achado" in tb.tratar_comando("/top")
+    assert "&lt;i&gt;" in tg.tratar_comando("/buscas")
+    assert "Nenhum achado" in tg.tratar_comando("/top")
     bid = db.listar_buscas()[0]["id"]
     aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-5000001", "titulo": None, "preco": None})
     db.salvar_analise(aid, {"decisao": "APROVADO", "resumo": "", "score": 9,
                             "avaliacao_preco": "bom", "recomendacao": "COMPRAR", "motivo": ""})
-    assert "9/10" in tb.tratar_comando("/top")                             # título None não quebra
-    assert "pausada" in tb.tratar_comando(f"/pausar {bid}")
-    assert "retomada" in tb.tratar_comando(f"/retomar {bid}")
-    assert "agendado" in tb.tratar_comando(f"/scan {bid}")
-    assert "não existe" in tb.tratar_comando("/pausar 999")
-    assert "Confirme" in tb.tratar_comando(f"/del {bid}") and db.obter_busca(bid)   # pede confirmação
-    assert "apagada" in tb.tratar_comando(f"/del {bid} sim") and not db.obter_busca(bid)
-    assert "fila de avaliação" in tb.tratar_comando("/status") and "classificador" in tb.tratar_comando("/status")
+    assert "9/10" in tg.tratar_comando("/top")                             # título None não quebra
+    assert "pausada" in tg.tratar_comando(f"/pausar {bid}")
+    assert "retomada" in tg.tratar_comando(f"/retomar {bid}")
+    assert "agendado" in tg.tratar_comando(f"/scan {bid}")
+    assert "não existe" in tg.tratar_comando("/pausar 999")
+    assert "Confirme" in tg.tratar_comando(f"/del {bid}") and db.obter_busca(bid)   # pede confirmação
+    assert "apagada" in tg.tratar_comando(f"/del {bid} sim") and not db.obter_busca(bid)
+    assert "fila de avaliação" in tg.tratar_comando("/status") and "classificador" in tg.tratar_comando("/status")
     # clique nos botões 👍/👎 de um alerta
     bfb = criar()
     afb, _, _ = db.upsert_anuncio(bfb, {"url": "https://x/a-8000001", "titulo": "RTX 3090", "preco": 1})
-    aviso, botoes = tb.tratar_callback(f"fb:{afb}:1")
+    aviso, botoes = tg.tratar_callback(f"fb:{afb}:1")
     assert "👍" in aviso and botoes["inline_keyboard"][0][0]["text"].startswith("✅")
     assert db.feedbacks()[-1]["gostou"] == 1
-    assert tb.tratar_callback("fb:999999:0")[1] is None and tb.tratar_callback("lixo")[1] is None
+    assert tg.tratar_callback("fb:999999:0")[1] is None and tg.tratar_callback("lixo")[1] is None
     bid = criar(termo="ps4")
     for i, cat in enumerate(["Consoles", "Consoles", "Jogos"]):
         db.upsert_anuncio(bid, {"url": f"https://x/a-{6000000 + i}", "titulo": "PS4", "preco": 1,
                                 "categoria": cat})
-    r = tb.tratar_comando(f"/categorias {bid}")
+    r = tg.tratar_comando(f"/categorias {bid}")
     assert "1. Consoles (2)" in r and "2. Jogos (1)" in r and "TODAS" in r, r
-    r = tb.tratar_comando(f"/categorias {bid} 1")
+    r = tg.tratar_comando(f"/categorias {bid} 1")
     assert "✅ Consoles" in r and db.obter_busca(bid)["categorias"] == ["Consoles"]
     assert db.tamanho_fila() >= 3                                  # mudou filtro: reavalia
     assert db.obter_busca(bid)["categorias"] == ["Consoles"]
-    tb.tratar_comando(f"/categorias {bid} todas")
-    assert db.obter_busca(bid)["categorias"] == [] and "inválidos" in tb.tratar_comando(f"/categorias {bid} 9")
+    tg.tratar_comando(f"/categorias {bid} todas")
+    assert db.obter_busca(bid)["categorias"] == [] and "inválidos" in tg.tratar_comando(f"/categorias {bid} 9")
     for ruim in ("-1", "0,1", "1,x"):                       # índice negativo escolhia a ERRADA
-        assert "inválidos" in tb.tratar_comando(f"/categorias {bid} {ruim}"), ruim
+        assert "inválidos" in tg.tratar_comando(f"/categorias {bid} {ruim}"), ruim
     assert db.obter_busca(bid)["categorias"] == []
     # preço com ponto de milhar, OBS em maiúsculas
-    tb.tratar_comando("/add rtx 5060 max=1.900 min=1.000,00 OBS= só com nota")
+    tg.tratar_comando("/add rtx 5060 max=1.900 min=1.000,00 OBS= só com nota")
     b = db.listar_buscas()[0]
     assert (b["preco_max"], b["preco_min"], b["instrucoes"]) == (1900, 1000, "só com nota"), b
-    assert "VALE NEGOCIAR" in tb.tratar_comando("/help")
-    assert "/help" in tb.tratar_comando("/xyz")
+    assert "VALE NEGOCIAR" in tg.tratar_comando("/help")
+    assert "/help" in tg.tratar_comando("/xyz")
 
 
 # ═══ PARTE 5 — API / SEGURANÇA / PAINEL ═══════════════════
@@ -1181,25 +1186,25 @@ def test_p6_fuzz_nada_explode():
     lixo = lambda n: "".join(rnd.choice(alfabeto) for _ in range(rnd.randint(0, n)))
     for _ in range(400):
         t = lixo(300)
-        scheduler._texto_flight([t]); scheduler._achar_array_json(t, '"ads"')
-        scheduler.extrair_anuncios(t); scheduler._anuncios_do_flight(t)
-        scheduler.extrair_descricao(t); scheduler._extrair_preco(t)
+        olx._texto_flight([t]); olx._achar_array_json(t, '"ads"')
+        olx.extrair_anuncios(t); olx._anuncios_do_flight(t)
+        olx.extrair_descricao(t); olx._extrair_preco(t)
         ad = {k: rnd.choice([None, "", 0, -1, 1.5, "abc", [], {}, [{}], {"x": 1}, True])
               for k in ("price", "priceValue", "oldPrice", "properties", "date", "images",
                         "location", "olxDelivery", "professionalAd", "listId", "category", "olxPay")}
         ad.update(subject="RTX 3090", url="https://x/a-1234567")
-        assert scheduler._mapear_flight_ad(ad)["titulo"] == "RTX 3090"
+        assert olx._mapear_flight_ad(ad)["titulo"] == "RTX 3090"
         item = {"termo": rnd.choice(["", "rtx 3090", "😀", "a"]), "titulo": lixo(60), "descricao": lixo(200),
                 "preco": rnd.choice([0, None, -5, 1e12]), "preco_max": rnd.choice([0, None, 1]),
                 "instrucoes": lixo(30), "criterios_exclusao": rnd.choice([None, "[", lixo(10)]),
                 "categorias": rnd.choice([None, "[]", lixo(5)]), "feedback": rnd.choice([None, 0, 1])}
         assert avaliar(item, [{"id": 1, "titulo": item["titulo"], "preco": 1}])["score"] in range(1, 11)
-        assert tb.tratar_comando(f"/{rnd.choice(['add', 'top', 'categorias', 'scan'])} {lixo(20)}")
+        assert tg.tratar_comando(f"/{rnd.choice(['add', 'top', 'categorias', 'scan'])} {lixo(20)}")
     # 1 anúncio quebrado não derruba a página inteira
     ok = anuncio_olx(1, "RTX 3090 boa", 4000)
     quebrado = {"subject": "RTX 3090", "url": "https://x/a-2", "properties": -1, "images": {"x": 1}}
-    assert len(scheduler.extrair_anuncios(pagina_olx([ok, quebrado, "lixo", None]))) == 2
-    assert tb.tratar_callback("fb:99999999999999999999:1")[1] is None      # estourava o SQLite
+    assert len(olx.extrair_anuncios(pagina_olx([ok, quebrado, "lixo", None]))) == 2
+    assert tg.tratar_callback("fb:99999999999999999999:1")[1] is None      # estourava o SQLite
 
 
 def test_p6_telegram_ponta_a_ponta():
@@ -1224,20 +1229,20 @@ def test_p6_telegram_ponta_a_ponta():
         chamadas.append(("get", params["offset"]))
         if sum(c[0] == "get" for c in chamadas) == 1:
             return Resp({"result": lote})
-        raise asyncio.CancelledError                         # encerra o laço no 2º poll
+        raise espera.Encerrar                         # encerra o laço no 2º poll
     def post(url, json=None, timeout=None):
         chamadas.append((url.rsplit("/", 1)[1], json))
         return Resp({})
-    orig = (tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, tb._enviar)
-    tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID = get, post, "T", "42"
-    tb._enviar = lambda texto, *a: respostas.append(texto) or True
+    orig = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._enviar)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = get, post, "T", "42"
+    tg._enviar = lambda texto, *a: respostas.append(texto) or True
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
     finally:
-        tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, tb._enviar = orig
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._enviar = orig
     assert len(respostas) == 1 and "fila de avaliação" in respostas[0], (respostas, chamadas)  # só o dono
     assert db.obter_busca(bid)                                               # estranho não apagou
     metodos = [c[0] for c in chamadas if c[0] != "get"]
@@ -1256,40 +1261,40 @@ def test_p6_telegram_sem_chat_id_ensina():
     def get(*a, **k):
         n[0] += 1
         if n[0] > 1:
-            raise asyncio.CancelledError
+            raise espera.Encerrar
         return Resp()
-    orig = (tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, tb._post)
-    tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID = get, lambda *a, **k: Resp(), "T", ""
-    tb._post = lambda metodo, dados, timeout: enviados.append(dados) or True
+    orig = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._post)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = get, lambda *a, **k: Resp(), "T", ""
+    tg._post = lambda metodo, dados, timeout: enviados.append(dados) or True
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
     finally:
-        tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, tb._post = orig
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._post = orig
     assert enviados and enviados[0]["chat_id"] == 555 and "TELEGRAM_CHAT_ID=555" in enviados[0]["text"]
 
 
 def test_p6_mensagem_longa_dividida():
-    partes = notifier._partes("\n".join(f"#{i} <b>busca {i}</b> · 🟢0" for i in range(400)))
+    partes = tg._partes("\n".join(f"#{i} <b>busca {i}</b> · 🟢0" for i in range(400)))
     assert len(partes) > 1 and all(len(x) <= 4096 for x in partes)
     assert all(x.count("<b>") == x.count("</b>") for x in partes)          # nenhuma tag cortada
-    assert notifier._partes("curto") == ["curto"] and len(notifier._partes("x" * 9000)) == 3
+    assert tg._partes("curto") == ["curto"] and len(tg._partes("x" * 9000)) == 3
 
 
 def test_p6_alerta_falha_prolongada():
     novo_banco()
     bid = criar()
-    async def cai(busca):
+    def cai(busca):
         raise ConnectionError("rede fora")
-    scheduler.raspar_busca = _fake_raspar(efeito=cai)
+    monitor.raspar_busca = _fake_raspar(efeito=cai)
     alertas = []
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append(chave)
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    tg.alertar = lambda chave, texto, horas=12: alertas.append(chave)
+    monitor.processar_busca(db.obter_busca(bid))
     assert alertas == []                                   # 1ª falha: sem alarde
     sql("UPDATE buscas SET criado_em=datetime('now','-7 hours'), ultimo_scan=datetime('now','-7 hours')")
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     assert alertas == [f"falha:{bid}"]                     # 6h+ sem sucesso: avisa
 
 
@@ -1302,8 +1307,8 @@ def test_p6_app_sobe_por_main_py():
     env = {k: v for k, v in os.environ.items() if k not in ("BOT_PASS", "PORT", "HOST", "TELEGRAM_TOKEN")}
     tmp = tempfile.mkdtemp(dir=_tmp.name)
     import shutil
-    for f in ("main.py", "database.py", "scheduler.py", "avaliador.py", "notifier.py", "telegram_bot.py", "painel.py",
-              "validacao.py"):
+    for f in ("main.py", "banco.py", "monitor.py", "olx.py", "geo.py", "espera.py", "avaliador.py", "telegram.py",
+              "painel.py", "validacao.py"):
         shutil.copy(Path(__file__).parent / f, tmp)
     shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
     (Path(tmp) / ".env").write_text(f"# comentário\nBOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=\n")
@@ -1348,7 +1353,7 @@ def test_p6_log_no_fuso_de_brasilia():
     rec = logging.LogRecord("x", logging.INFO, "f", 1, "msg", None, None)
     rec.created = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc).timestamp()
     assert logging.Formatter("%(asctime)s").format(rec).startswith("2026-01-01 09:00")   # UTC-3
-    ad = scheduler._mapear_flight_ad({**anuncio_olx(1, "x", 1), "date": int(rec.created)})
+    ad = olx._mapear_flight_ad({**anuncio_olx(1, "x", 1), "date": int(rec.created)})
     assert ad["data_postagem"] == "2026-01-01T09:00:00-03:00"
     assert datetime.fromisoformat(ad["data_postagem"]).tzinfo is not None and FUSO
 
@@ -1364,23 +1369,23 @@ def test_p7_descricoes_de_verdade():
         aid, _, _ = db.upsert_anuncio(bid, {"url": f"https://x/{sufixo}-{9400000 + n}", "titulo": "RTX 3090",
                                             "preco": 1})
         ids[sufixo] = aid
-    olx = OlxFalsa({"ok-": (200, pagina_anuncio("Placa perfeita, com nota.")),
+    falsa = OlxFalsa({"ok-": (200, pagina_anuncio("Placa perfeita, com nota.")),
                     "vazia-": (200, "<html>sem json-ld</html>"),
                     "fora-": (404, "não existe"),
                     "quebrada-": (200, '<script type="application/ld+json">{quebrado</script>')})
-    scheduler._sessao = olx
+    olx._sessao = falsa
     sql("DELETE FROM fila")
-    rodar(scheduler._preencher_descricoes(db.obter_busca(bid)))
+    monitor._preencher_descricoes(db.obter_busca(bid))
     desc = {k: sql("SELECT descricao FROM anuncios WHERE id=?", v)[0][0] for k, v in ids.items()}
     assert desc == {"ok": "Placa perfeita, com nota.", "vazia": "(sem descrição)", "fora": "",
                     "quebrada": "(sem descrição)"}, desc            # 404: tenta de novo depois
     assert db.tamanho_fila() == 3                                    # as visitadas vão p/ reavaliação
-    scheduler._sessao = OlxFalsa({"x/": (403, "bloqueado")})
+    olx._sessao = OlxFalsa({"x/": (403, "bloqueado")})
     sql("UPDATE anuncios SET descricao=''")
     try:
-        rodar(scheduler._preencher_descricoes(db.obter_busca(bid)))
+        monitor._preencher_descricoes(db.obter_busca(bid))
         raise AssertionError("bloqueio não pode ser engolido")
-    except scheduler.OlxIndisponivel:
+    except olx.OlxIndisponivel:
         pass
 
 
@@ -1391,40 +1396,40 @@ def test_p7_broadcast_e_full_scan_diario():
     msgs, fases = [], []
     def bc(m):
         msgs.append(m["tipo"])
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         fases.append(fase)
         return []
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
-    async def roda():
-        scheduler.set_broadcast(bc)
-        await scheduler.processar_busca(db.obter_busca(bid))
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
+    def roda():
+        monitor.set_broadcast(bc)
+        monitor.processar_busca(db.obter_busca(bid))
     try:
-        rodar(roda())
+        roda()
     finally:
-        scheduler.set_broadcast(None)
+        monitor.set_broadcast(None)
     assert fases == ["scan"] and msgs == ["busca_status", "busca_concluida"], (fases, msgs)
 
 
 def test_p7_loop_do_scheduler_sobrevive():
     chamadas = []
-    async def ciclo(maximo=None):
+    def ciclo(maximo=None):
         chamadas.append(1)
         if len(chamadas) == 1:
             raise RuntimeError("falha num ciclo")
-        raise asyncio.CancelledError
-    orig = scheduler.ciclo
-    scheduler.ciclo = ciclo
+        raise espera.Encerrar
+    orig = monitor.ciclo
+    monitor.ciclo = ciclo
     try:
-        rodar(scheduler.loop_scheduler())
-    except asyncio.CancelledError:
+        monitor.laco()
+    except espera.Encerrar:
         pass
     finally:
-        scheduler.ciclo = orig
+        monitor.ciclo = orig
     assert len(chamadas) == 2                      # 1ª falha não matou o loop
 
 
 def test_p7_filtros_todos_os_ramos():
-    f = scheduler.filtrar_produtos
+    f = olx.filtrar_produtos
     prods = [{"preco": 1, "envio": "com_envio"}, {"preco": 2, "envio": "sem_envio"}]
     assert [p["preco"] for p in f({"filtro_envio": "com_envio"}, prods)] == [1]
     assert [p["preco"] for p in f({"filtro_envio": "sem_envio"}, prods)] == [2]
@@ -1432,18 +1437,18 @@ def test_p7_filtros_todos_os_ramos():
     assert [p["preco"] for p in f({"filtro_vendedor": "loja"},
                                   [{"preco": 1, "vendedor": "loja"}, {"preco": 2, "vendedor": "particular"}])] == [1]
     assert f({"filtros_extra": "{json quebrado"}, prods) == prods          # extras ilegíveis: ignora
-    assert "rs=" not in scheduler._montar_url({"termo": "x", "tipo": "carro", "filtros_extra": "{quebrado"}, 1)
-    c = scheduler._passa_filtros_carro
+    assert "rs=" not in olx._montar_url({"termo": "x", "tipo": "carro", "filtros_extra": "{quebrado"}, 1)
+    c = olx._passa_filtros_carro
     assert not c({"filtros_extra": {"ano_max": 2010}}, {"titulo": "Linea 2014"})
     assert c({"filtros_extra": {"km_max": 1000}}, {"titulo": "Linea", "atributos": "1.2.3 km"})
     assert c({"filtros_extra": {"motor": "1.8"}}, {"titulo": "Linea 1.8"})
 
 
 def test_p7_json_ruim_nos_parsers():
-    assert scheduler._texto_flight(["self.__next_f.push(nao-json) self.__next_f.push([1,\"ok\"])"]) == "ok"
-    assert scheduler._achar_array_json('"ads":[{quebrado}]', '"ads"') is None
-    assert scheduler._achar_array_json('"ads": sem colchete', '"ads"') is None
-    assert scheduler._achar_array_json('"ads":[1, [2', '"ads"') is None     # não fecha
+    assert olx._texto_flight(["self.__next_f.push(nao-json) self.__next_f.push([1,\"ok\"])"]) == "ok"
+    assert olx._achar_array_json('"ads":[{quebrado}]', '"ads"') is None
+    assert olx._achar_array_json('"ads": sem colchete', '"ads"') is None
+    assert olx._achar_array_json('"ads":[1, [2', '"ads"') is None     # não fecha
 
 
 def test_p7_sinais_que_nunca_rodavam():
@@ -1473,7 +1478,7 @@ def test_p7_fila_com_anuncio_que_falha():
     avaliador.avaliar = avaliar_que_falha
     try:
         for _ in range(4):
-            rodar(avaliador.processar_fila(None))
+            avaliador.processar_fila(None)
     finally:
         avaliador.avaliar = orig
     assert sql("SELECT COUNT(*) FROM analises WHERE anuncio_id=?", bom)[0][0] == 1
@@ -1517,49 +1522,49 @@ def test_p7_telegram_http_de_verdade():
         if isinstance(r, Exception):
             raise r
         return r
-    orig = (notifier.requests.post, notifier.TOKEN, notifier.CHAT_ID)
-    notifier.requests.post, notifier.TOKEN, notifier.CHAT_ID = post, "123:SEGREDO", "42"
+    orig = (tg.http.post, tg.TOKEN, tg.CHAT_ID)
+    tg.http.post, tg.TOKEN, tg.CHAT_ID = post, "123:SEGREDO", "42"
     logs = []
     h = logging.Handler(); h.emit = lambda rec: logs.append(rec.getMessage())
-    logging.getLogger("notifier").addHandler(h)
+    logging.getLogger("telegram").addHandler(h)
     try:
-        assert notifier._enviar("oi") is True
+        assert tg._enviar("oi") is True
         assert chamadas[0][1]["chat_id"] == "42" and chamadas[0][1]["parse_mode"] == "HTML"
-        assert notifier._enviar_foto("https://i/1.jpg", "legenda", notifier.teclado(5)) is False
+        assert tg._enviar_foto("https://i/1.jpg", "legenda", tg.teclado(5)) is False
         assert chamadas[1][1]["reply_markup"]["inline_keyboard"] and "can't parse" in logs[-1]
-        assert notifier._enviar("oi") is False
+        assert tg._enviar("oi") is False
         assert "SEGREDO" not in logs[-1] and "<TOKEN>" in logs[-1]
-        notifier.CHAT_ID = ""
-        assert notifier._post("sendMessage", {"text": "x"}, 1) is False   # sem destino: não chama
+        tg.CHAT_ID = ""
+        assert tg._post("sendMessage", {"text": "x"}, 1) is False   # sem destino: não chama
         assert len(chamadas) == 3
     finally:
-        notifier.requests.post, notifier.TOKEN, notifier.CHAT_ID = orig
-        logging.getLogger("notifier").removeHandler(h)
+        tg.http.post, tg.TOKEN, tg.CHAT_ID = orig
+        logging.getLogger("telegram").removeHandler(h)
     # foto que dá certo não manda o texto de novo; resumo usa o envio comum
     enviados = []
-    notifier._post = lambda m, d, t: enviados.append(m) or True
-    assert rodar(notifier._enviar_com_foto("legenda", "https://i/1.jpg", 1)) and enviados == ["sendPhoto"]
-    assert rodar(notifier.enviar_resumo(1, {"nome": "x", "n": 5, "comprar": 1, "ver": 1})) and enviados[-1] == "sendMessage"
+    tg._post = lambda m, d, t: enviados.append(m) or True
+    assert tg._enviar_com_foto("legenda", "https://i/1.jpg", 1) and enviados == ["sendPhoto"]
+    assert tg.enviar_resumo(1, {"nome": "x", "n": 5, "comprar": 1, "ver": 1}) and enviados[-1] == "sendMessage"
 
 
 def test_p7_telegram_ramos_restantes():
     novo_banco()
-    assert "Nenhuma busca" in tb.tratar_comando("/buscas") and "Monitor OLX" in tb.tratar_comando("/start")
-    assert "termo" in tb.tratar_comando("/add tipo=produto min=10").lower() or \
-        "/add" in tb.tratar_comando("/add tipo=produto min=10")
-    assert "criada" in tb.tratar_comando("/add rtx 3090 tipo=carro")
-    assert "/addaluguel" in tb.tratar_comando("/add rtx 3090 tipo=imovel")
-    assert "inválido para tipo (use: produto, carro, imovel)" in tb.tratar_comando("/add x tipo=barco")
-    assert "inválido para vendedor" in tb.tratar_comando("/add x vendedor=amigo")
-    assert "Input should" not in tb.tratar_comando("/add x intervalo=abc") + tb.tratar_comando("/add x min=-5")
-    assert "não existe" in tb.tratar_comando("/categorias 999")
-    assert "Uso:" in tb.tratar_comando("/categorias") and "Uso:" in tb.tratar_comando("/top abc")
+    assert "Nenhuma busca" in tg.tratar_comando("/buscas") and "Monitor OLX" in tg.tratar_comando("/start")
+    assert "termo" in tg.tratar_comando("/add tipo=produto min=10").lower() or \
+        "/add" in tg.tratar_comando("/add tipo=produto min=10")
+    assert "criada" in tg.tratar_comando("/add rtx 3090 tipo=carro")
+    assert "/addaluguel" in tg.tratar_comando("/add rtx 3090 tipo=imovel")
+    assert "inválido para tipo (use: produto, carro, imovel)" in tg.tratar_comando("/add x tipo=barco")
+    assert "inválido para vendedor" in tg.tratar_comando("/add x vendedor=amigo")
+    assert "Input should" not in tg.tratar_comando("/add x intervalo=abc") + tg.tratar_comando("/add x min=-5")
+    assert "não existe" in tg.tratar_comando("/categorias 999")
+    assert "Uso:" in tg.tratar_comando("/categorias") and "Uso:" in tg.tratar_comando("/top abc")
     # sem token: o laço nem começa
-    orig = (tb.TOKEN, tb.requests.get, tb.requests.post, tb._enviar)
-    tb.TOKEN = ""
-    assert rodar(tb.loop_comandos()) is None
+    orig = (tg.TOKEN, tg.http.get, tg.http.post, tg._enviar)
+    tg.TOKEN = ""
+    assert tg.laco_comandos() is None
     # setMyCommands falhando, comando que explode, rede caindo e resposta estranha: o laço segue
-    tb.TOKEN, tb.CHAT_ID = "T", "42"
+    tg.TOKEN, tg.CHAT_ID = "T", "42"
     n, respostas = [0], []
     class R:
         ok, status_code, text = False, 400, "erro"
@@ -1571,30 +1576,30 @@ def test_p7_telegram_ramos_restantes():
     def get(*a, **k):
         n[0] += 1
         if n[0] == 1:
-            raise tb.requests.exceptions.ConnectionError("caiu")
+            raise tg.erros.ConnectionError("caiu")
         if n[0] == 2:
             return R()                                                  # resposta não-JSON
         if n[0] == 3:
             return R({"result": [{"update_id": 5, "message": {"chat": {"id": 42}, "text": "/status"}},
                                  {"update_id": 6, "callback_query": {"id": "c", "data": "fb:1:1",
                                                                      "message": {"message_id": 1, "chat": {"id": 42}}}}]})
-        raise asyncio.CancelledError
+        raise espera.Encerrar
     def post(url, json=None, timeout=None):
         if url.endswith("setMyCommands"):
-            raise tb.requests.exceptions.ConnectionError("sem rede no boot")
+            raise tg.erros.ConnectionError("sem rede no boot")
         return R()                                                      # answerCallbackQuery recusado
-    tb.requests.get, tb.requests.post = get, post
-    tb._enviar = lambda texto, *a: respostas.append(texto) or True
-    orig_trata = tb.tratar_comando
-    tb.tratar_comando = lambda t: (_ for _ in ()).throw(RuntimeError("bug no comando"))
+    tg.http.get, tg.http.post = get, post
+    tg._enviar = lambda texto, *a: respostas.append(texto) or True
+    orig_trata = tg.tratar_comando
+    tg.tratar_comando = lambda t: (_ for _ in ()).throw(RuntimeError("bug no comando"))
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
     finally:
-        tb.TOKEN, tb.requests.get, tb.requests.post, tb._enviar = orig
-        tb.tratar_comando = orig_trata
+        tg.TOKEN, tg.http.get, tg.http.post, tg._enviar = orig
+        tg.tratar_comando = orig_trata
     assert n[0] == 4 and respostas and "erro interno" in respostas[0], (n, respostas)
 
 
@@ -1620,37 +1625,32 @@ def test_p7_api_rotas_restantes():
 
 
 def test_p7_app_sobe_e_desce_com_as_tarefas():
-    """main.iniciar de verdade: o painel e as 3 tarefas sobem (cada uma na sua
+    """main.iniciar de verdade: o painel e os 2 laços sobem (cada um na sua
     thread, daemon: nenhuma segura o processo ao sair), a que morre é registrada,
-    e ao pedir o fim todas terminam."""
+    e ao pedir o fim todas terminam. O cão de guarda é a thread principal."""
     import main
     novo_banco()
     vivas, fim = [], threading.Event()
-    async def eterna(nome):
+    def eterna(nome):
         vivas.append(nome)
         while not fim.is_set():
-            await _sleep_real(0.01)
+            time.sleep(0.01)
         vivas.remove(nome)
-    def watchdog():
-        vivas.append("watchdog")
-        fim.wait(60)
-        vivas.remove("watchdog")
-    orig = (scheduler.loop_scheduler, main.telegram_bot.loop_comandos, main._watchdog)
-    scheduler.loop_scheduler = lambda: eterna("scheduler")
-    main.telegram_bot.loop_comandos = lambda: eterna("telegram")
-    main._watchdog = watchdog
+    orig = (monitor.laco, tg.laco_comandos)
+    monitor.laco = lambda: eterna("monitor")
+    tg.laco_comandos = lambda: eterna("telegram")
     try:
         servidor, threads = main.iniciar("127.0.0.1", 0)
         try:
             assert Cliente(servidor.server_address[1]).get("/", auth=("u", "p")).status_code == 200
             for _ in range(200):
-                if len(vivas) == 3:
+                if len(vivas) == 2:
                     break
                 time.sleep(0.01)
-            assert sorted(vivas) == ["scheduler", "telegram", "watchdog"]
-            assert [t.name for t in threads] == ["painel", "scheduler", "telegram", "watchdog"]
+            assert sorted(vivas) == ["monitor", "telegram"]
+            assert [t.name for t in threads] == ["painel", "monitor", "telegram"]
             assert all(t.daemon and t.is_alive() for t in threads)
-            assert scheduler._broadcast_fn is painel.evento and avaliador._broadcast_fn is painel.evento
+            assert monitor._broadcast_fn is painel.evento and avaliador._broadcast_fn is painel.evento
         finally:
             fim.set()
             servidor.shutdown(); servidor.server_close()
@@ -1658,15 +1658,15 @@ def test_p7_app_sobe_e_desce_com_as_tarefas():
                 t.join(5)
         assert vivas == [] and not any(t.is_alive() for t in threads)      # encerrou tudo
     finally:
-        scheduler.loop_scheduler, main.telegram_bot.loop_comandos, main._watchdog = orig
-        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
+        monitor.laco, tg.laco_comandos = orig
+        monitor.set_broadcast(None); avaliador.set_broadcast(None)
     logs = []
     h = logging.Handler(); h.emit = lambda rec: logs.append(rec.getMessage())
     logging.getLogger("main").addHandler(h)
-    async def morre():
+    def morre():
         raise RuntimeError("bug na tarefa")
     try:
-        main._em_thread("x", lambda: asyncio.run(morre())).join(5)
+        main._em_thread("x", morre).join(5)
     finally:
         logging.getLogger("main").removeHandler(h)
     assert any("TASK x MORREU" in m for m in logs), logs
@@ -1681,24 +1681,24 @@ def test_p7_watchdog_reinicia_quem_travou():
         esperas.append(seg)
         if len(esperas) > 2:
             raise Chega
-    orig = (main.os._exit, scheduler.ultimo_ciclo)
+    orig = (main.os._exit, monitor.ultimo_ciclo)
     main.os._exit = lambda code: saidas.append(code)
     try:
-        scheduler.ultimo_ciclo = time.monotonic()                         # saudável: não mata
+        monitor.ultimo_ciclo = time.monotonic()                         # saudável: não mata
         try:
             main._watchdog(sleep)
         except Chega:
             pass
         assert saidas == [] and esperas[0] == 60
         esperas.clear()
-        scheduler.ultimo_ciclo = time.monotonic() - 3000                  # travado há 50 min
+        monitor.ultimo_ciclo = time.monotonic() - 3000                  # travado há 50 min
         try:
             main._watchdog(sleep)
         except Chega:
             pass
         assert saidas and saidas[0] == 1
     finally:
-        main.os._exit, scheduler.ultimo_ciclo = orig
+        main.os._exit, monitor.ultimo_ciclo = orig
 
 
 def test_p7_evento_chega_a_quem_consulta_e_cliente_morto_nao_atrapalha():
@@ -1740,11 +1740,11 @@ def test_p7_ultimos_ramos():
     msgs = []
     def bc(m):
         msgs.append(m["tipo"])
-    async def roda():
+    def roda():
         avaliador.set_broadcast(bc)
-        await avaliador.processar_fila(None)
+        avaliador.processar_fila(None)
     try:
-        rodar(roda())
+        roda()
     finally:
         avaliador.set_broadcast(None)
     assert msgs == ["avaliado", "fila"], msgs
@@ -1758,45 +1758,45 @@ def test_p7_ultimos_ramos():
     # JSON-LD: lista no topo e 1º bloco sem descrição
     duas = (f'<script type="application/ld+json">{json.dumps({"@type": "Org", "name": "x"})}</script>'
             f'<script type="application/ld+json">{json.dumps([{"description": "segunda"}])}</script>')
-    assert scheduler.extrair_descricao(duas) == "segunda"
+    assert olx.extrair_descricao(duas) == "segunda"
     # filtros de carro pelo caminho real (filtrar_produtos), ano mínimo e km ilegível
     b = {"filtros_extra": {"ano_min": 2012, "km_max": 1000}}
-    assert scheduler.filtrar_produtos(b, [{"preco": 1, "titulo": "Linea 2010"}]) == []
-    assert scheduler.filtrar_produtos(b, [{"preco": 1, "titulo": "Linea ... km 2013"}])
-    assert "inválido" in tb.tratar_comando("/addcarro ano=abc")
+    assert olx.filtrar_produtos(b, [{"preco": 1, "titulo": "Linea 2010"}]) == []
+    assert olx.filtrar_produtos(b, [{"preco": 1, "titulo": "Linea ... km 2013"}])
+    assert "inválido" in tg.tratar_comando("/addcarro ano=abc")
     # 1 anúncio cujo mapeamento explode (formato totalmente novo) é pulado com aviso
-    orig = scheduler._mapear_flight_ad
-    scheduler._mapear_flight_ad = lambda ad: (_ for _ in ()).throw(KeyError("novo")) if ad.get("listId") == 2 else orig(ad)
+    orig = olx._mapear_flight_ad
+    olx._mapear_flight_ad = lambda ad: (_ for _ in ()).throw(KeyError("novo")) if ad.get("listId") == 2 else orig(ad)
     try:
-        assert [a["list_id"] for a in scheduler.extrair_anuncios(
+        assert [a["list_id"] for a in olx.extrair_anuncios(
             pagina_olx([anuncio_olx(1, "a", 1), anuncio_olx(2, "b", 1), anuncio_olx(3, "c", 1)]))] == [1, 3]
     finally:
-        scheduler._mapear_flight_ad = orig
+        olx._mapear_flight_ad = orig
 
 
 def test_p7_paginacao_limites_e_rsc_corrompido():
     # monitor: no máximo 10 páginas mesmo que tudo seja novo
     pags = {n: [anuncio_olx(n * 100 + i, f"x{n}{i}", 1) for i in range(3)] for n in range(1, 30)}
-    olx = OlxFalsa({f"o={n}&": (200, pagina_olx(a)) for n, a in pags.items()})
-    scheduler._sessao = olx
+    falsa = OlxFalsa({f"o={n}&": (200, pagina_olx(a)) for n, a in pags.items()})
+    olx._sessao = falsa
     novo_banco()
-    r = rodar(scheduler.raspar_busca({"id": criar(), "nome": "t", "termo": "x"}, "monitor"))
-    assert len(olx.paginas()) == 10 and len(r) == 30
-    olx = OlxFalsa({f"o={n}&": (200, pagina_olx(a)) for n, a in pags.items()})
-    scheduler._sessao = olx
-    rodar(scheduler.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "scan"))
-    assert len(olx.paginas()) == 25                       # scan: teto de 25
+    r = monitor.raspar_busca({"id": criar(), "nome": "t", "termo": "x"}, "monitor")
+    assert len(falsa.paginas()) == 10 and len(r) == 30
+    falsa = OlxFalsa({f"o={n}&": (200, pagina_olx(a)) for n, a in pags.items()})
+    olx._sessao = falsa
+    monitor.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "scan")
+    assert len(falsa.paginas()) == 25                       # scan: teto de 25
     # RSC chega como x-component mas corrompido: cai p/ o HTML, que está bom
     class RscQuebrado(OlxFalsa):
-        async def get(self, url, timeout=None, headers=None):
-            r = await super().get(url, timeout, headers)
+        def get(self, url, timeout=None, headers=None):
+            r = super().get(url, timeout, headers)
             if headers and headers.get("RSC"):
                 r.text, r.headers = "x" * 50, {"content-type": "text/x-component"}
             return r
-    olx = RscQuebrado({"o=1&": (200, pagina_olx([anuncio_olx(1, "RTX", 1)]))})
-    scheduler._sessao = olx
-    r = rodar(scheduler.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "monitor"))
-    assert len(r) == 1 and any(p.startswith("HTML ") for p in olx.pedidos)
+    falsa = RscQuebrado({"o=1&": (200, pagina_olx([anuncio_olx(1, "RTX", 1)]))})
+    olx._sessao = falsa
+    r = monitor.raspar_busca({"id": 1, "nome": "t", "termo": "x"}, "monitor")
+    assert len(r) == 1 and any(p.startswith("HTML ") for p in falsa.pedidos)
 
 
 def test_p7_mensagens_de_erro_em_portugues():
@@ -1825,25 +1825,25 @@ def test_p7_mensagens_de_erro_em_portugues():
 
 def test_p8_revisao_scheduler():
     """Defeitos achados lendo o código linha a linha (nenhum teste os previa)."""
-    assert scheduler._extrair_preco(1500.5) == 1500.5 and scheduler._extrair_preco(1500) == 1500
-    assert scheduler._extrair_preco(True) == 0 and scheduler._extrair_preco("R$ 1.234,56") == 1234.56
+    assert olx._extrair_preco(1500.5) == 1500.5 and olx._extrair_preco(1500) == 1500
+    assert olx._extrair_preco(True) == 0 and olx._extrair_preco("R$ 1.234,56") == 1234.56
     # "ads": null seguido de outra lista não vira lista de anúncios
-    assert scheduler._achar_array_json('{"ads": null, "x": [{"subject": "a"}]}', '"ads"') is None
-    assert scheduler._achar_array_json('{"ads" : [1, 2]}', '"ads"') == [1, 2]
+    assert olx._achar_array_json('{"ads": null, "x": [{"subject": "a"}]}', '"ads"') is None
+    assert olx._achar_array_json('{"ads" : [1, 2]}', '"ads"') == [1, 2]
     # monitor com filtro local (envio): descartados não impedem de parar cedo
     novo_banco()
     bid = criar(filtro_envio="com_envio")
     pag1 = [anuncio_olx(i, f"RTX 3090 {i}", 4000, olxDelivery={"enabled": i % 2 == 0}) for i in range(1, 11)]
     for a in pag1:
-        p = scheduler._mapear_flight_ad(a)
+        p = olx._mapear_flight_ad(a)
         if p["envio"] == "com_envio":
             db.upsert_anuncio(bid, p)                          # só os que passam no filtro são gravados
-    olx = OlxFalsa({"o=1&": (200, pagina_olx(pag1)),
+    falsa = OlxFalsa({"o=1&": (200, pagina_olx(pag1)),
                     **{f"o={n}&": (200, pagina_olx([anuncio_olx(n * 100 + i, "x", 1) for i in range(5)]))
                        for n in range(2, 12)}})
-    scheduler._sessao = olx
-    rodar(scheduler.raspar_busca({**db.obter_busca(bid), "nome": "t"}, "monitor"))
-    assert len(olx.paginas()) == 1, olx.paginas()             # antes: 10 páginas a cada ciclo
+    olx._sessao = falsa
+    monitor.raspar_busca({**db.obter_busca(bid), "nome": "t"}, "monitor")
+    assert len(falsa.paginas()) == 1, falsa.paginas()             # antes: 10 páginas a cada ciclo
     # título editado pelo vendedor -> reavalia
     aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-9800001", "titulo": "RTX 3080", "preco": 1})
     sql("DELETE FROM fila")
@@ -1851,15 +1851,13 @@ def test_p8_revisao_scheduler():
     assert sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == 2
     # descrição: pausa também depois de falha (sem rajada contra a OLX)
     esperas = []
-    async def espera(seg):
-        esperas.append(seg)
-    orig = scheduler.asyncio.sleep
-    scheduler.asyncio.sleep = espera
-    scheduler._sessao = OlxFalsa({"x/": (500, "erro")})
+    orig = espera.dormir
+    espera.dormir = esperas.append
+    olx._sessao = OlxFalsa({"x/": (500, "erro")})
     try:
-        rodar(scheduler._preencher_descricoes(db.obter_busca(bid)))
+        monitor._preencher_descricoes(db.obter_busca(bid))
     finally:
-        scheduler.asyncio.sleep = orig
+        espera.dormir = orig
     assert esperas and len(esperas) == len(db.anuncios_sem_descricao(bid)), esperas
 
 
@@ -1913,11 +1911,11 @@ def test_p8_termo_e_texto_seguros():
         assert busca_nova(nome="n", termo=bom).termo == bom
     assert busca_nova(nome="a\x00b\x07", termo="rtx\x00 3090").nome == "ab"
     assert busca_nova(nome="carros", termo="", tipo="carro", preco_max=30000).termo == ""
-    assert "genérico demais" in tb.tratar_comando("/add F")
+    assert "genérico demais" in tg.tratar_comando("/add F")
     # fuzz de comandos: não pode criar busca a partir de lixo
     novo_banco()
     for lixo in ("F", "[", "Lu", "😀 ?", "$6,/+"):
-        tb.tratar_comando(f"/add {lixo}")
+        tg.tratar_comando(f"/add {lixo}")
     assert db.listar_buscas() == []
 
 
@@ -1962,8 +1960,8 @@ def test_p9_buscas_de_outras_categorias():
     ad = anuncio_olx(1, "Apto 2 quartos", 1500, properties=[
         {"name": "category", "label": "Categoria", "value": "Apartamentos"},
         {"name": "real_estate_type", "label": "Tipo", "value": "Aluguel - apartamento padrão"}], category="Apartamentos")
-    assert scheduler._mapear_flight_ad(ad)["categoria"] == "Apartamentos (aluguel)"
-    assert scheduler._mapear_flight_ad(anuncio_olx(2, "Apto", 9, category="Apartamentos"))["categoria"] == "Apartamentos"
+    assert olx._mapear_flight_ad(ad)["categoria"] == "Apartamentos (aluguel)"
+    assert olx._mapear_flight_ad(anuncio_olx(2, "Apto", 9, category="Apartamentos"))["categoria"] == "Apartamentos"
 
 
 def test_p9_alertas_contidos():
@@ -1982,30 +1980,30 @@ def test_p9_alertas_contidos():
             db.adicionar_fila(aid, bid, 1)                 # descrição ainda não baixada
         ids.append(aid)
     n = NotifierFalso()
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == avaliador.MAX_ALERTAS and ids[7] not in n.enviados, n.enviados
     r = n.resumos[0]
     assert r["sem_alerta"] == 2 and r["cats"] == {"Componentes": 4, "Placas": 4}, r
     texto = []
-    notifier._enviar = lambda t: texto.append(t) or True
-    rodar(notifier.enviar_resumo(bid, r))
+    tg._enviar = lambda t: texto.append(t) or True
+    tg.enviar_resumo(bid, r)
     assert "2 oportunidade(s) sem alerta" in texto[0] and f"/categorias {bid}" in texto[0]
     db.atualizar_descricao(ids[7], bid, _item()["descricao"])      # chegou: agora alerta
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == ids[7]
     sql("UPDATE buscas SET categorias='[\"Placas\"]'")              # já filtrada: sem dica
     db.atualizar_descricao(ids[6], bid, _item()["descricao"] + " ")
     for aid in ids[:6]:
         db.adicionar_fila(aid, bid, 1)
     n2 = NotifierFalso()
-    rodar(avaliador.processar_fila(n2))
+    avaliador.processar_fila(n2)
     assert n2.resumos and all(not r["cats"] for r in n2.resumos), n2.resumos
 
 
 def test_p9_list_e_apelido_de_buscas():
     novo_banco()
     criar()
-    assert tb.tratar_comando("/list") == tb.tratar_comando("/buscas") != "Comando desconhecido — /help"
+    assert tg.tratar_comando("/list") == tg.tratar_comando("/buscas") != "Comando desconhecido — /help"
 
 
 def test_p9_regra_nova_reavalia_o_banco():
@@ -2019,7 +2017,7 @@ def test_p9_regra_nova_reavalia_o_banco():
     sql("UPDATE anuncios SET ultima_vez=datetime('now','-40 days')")     # expirado também
     db.init_db()
     n = NotifierFalso()
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert sql("SELECT decisao FROM analises WHERE anuncio_id=?", aid)[0][0] == "EXCLUIDO"
     assert not n.enviados and not n.resumos
 
@@ -2047,15 +2045,16 @@ def test_p10_relogio_voltou():
     assert bak.stat().st_mtime < futuro                            # a faxina não espera 44 h
     # debounce no relógio monotônico, que começa perto de 0 no boot: o 1º aviso
     # não pode ser engolido como se o anterior tivesse sido "há pouco"
-    import importlib, types
-    n = importlib.reload(notifier)
+    n = tg
+    n._ultimo_alerta.clear()
     enviados = []
     n._enviar = lambda t: enviados.append(t) or True
     n.time = types.SimpleNamespace(monotonic=lambda: 100.0)        # 100 s depois do boot
     try:
         assert n.alertar("k", "a") and not n.alertar("k", "b") and enviados == ["a"]
     finally:
-        importlib.reload(notifier)                                 # devolve o módulo time
+        n.time = time                                              # devolve o módulo time
+        n._ultimo_alerta.clear()
 
 
 def test_p10_bloqueio_passageiro():
@@ -2064,18 +2063,18 @@ def test_p10_bloqueio_passageiro():
     novo_banco()
     bid = criar()
     falha = [True]
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         if falha[0]:
-            raise scheduler.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/x")
+            raise olx.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/x")
         return []
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
     alertas = []
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
-    scheduler._olx_falha_desde, scheduler._olx_alertado = None, False
-    passa = lambda: rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    tg.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
+    monitor._olx_falha_desde, monitor._olx_alertado = None, False
+    passa = lambda: monitor.processar_busca(db.obter_busca(bid))
     passa()
     assert alertas == []                  # 1ª falha nunca alarma (nem em busca diária)
-    scheduler._olx_falha_desde -= 3601                             # falhando há 1 h
+    monitor._olx_falha_desde -= 3601                             # falhando há 1 h
     passa(); passa()
     assert [c for c, _ in alertas] == ["olx"] and "há 60 min" in alertas[0][1], alertas   # 1 aviso
     falha[0] = False
@@ -2121,48 +2120,48 @@ def test_p10_republicacao_nao_realerta():
     n = NotifierFalso()
     t = "VENDO RTX 5060 MSI - R$ 1.800,00"
     a1, a2 = anuncio(t), anuncio(t)                                # 2 cópias na mesma rodada
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == 1, n.enviados
     a3 = anuncio(t, preco=1750)                                    # rodada seguinte, -3%
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == 1
     assert all(sql("SELECT notificado FROM anuncios WHERE id=?", a)[0][0] for a in (a1, a2, a3))
     g1 = anuncio("Placa de Vídeo Galax RTX 5060 8GB GDDR7 2K. (Apenas retirada nao envio)", local="Cidade B, Bairro 2")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     g2 = anuncio("(nao envio apenas retirada )Placa de Vídeo Galax RTX 5060 8GB GDDR7 2K", local="Cidade B, Bairro 2")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados == [n.enviados[0], g1], n.enviados           # a reordenada não alerta
     # NÃO são republicação: outro local, outro preço
     outros = [anuncio(t, local="Cidade C, Bairro 3"), anuncio(t, preco=1500)]
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert sorted(n.enviados[2:]) == sorted(outros), (n.enviados, outros)
     # mesmo bairro e preço em 24 h com OUTRO título: pode ser o mesmo vendedor OU
     # outro (cidade grande, preço que se agrupa). Alerta, com o aviso — calar perdia
     # anúncio legítimo; repetir custa 1 mensagem
     c1 = anuncio("Placa de Vídeo 5060", preco=1400, local="Cidade D, Bairro 4")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     c2 = anuncio("RTX 5060 8GB", preco=1450, local="Cidade D, Bairro 4")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-2:] == [c1, c2], n.enviados
     assert "reanunciando" in n.avaliacoes[-1]["observacoes"][0], n.avaliacoes[-1]["observacoes"]
     assert not any("reanunciando" in o for o in n.avaliacoes[-2]["observacoes"])
     # passadas 24 h, só o título quase igual segura: outra marca onde só houve 1 alerta
     sql("UPDATE anuncios SET primeira_vez=datetime('now','-2 days')")
     marca = anuncio("VENDO RTX 5060 GALAX - R$ 1.800,00", local="Cidade C, Bairro 3")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     # ...mas o 3º anúncio no mesmo bairro e preço é vendedor em série: calado
     anuncio("Placa RTX 5060 Gigabyte Eagle zerada", local="Cidade C, Bairro 3")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == marca, n.enviados
     anuncio(t)                                                     # o mesmo título (MSI) não
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == marca, n.enviados
     sql("UPDATE anuncios SET primeira_vez=datetime('now','-15 days')")
     velho = anuncio(t)
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == velho                                 # 15 dias depois: alerta de novo
     mais_barato = anuncio(t, preco=1740)                           # repostado 3% mais barato: novidade
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == mais_barato, n.enviados
 
 
@@ -2229,16 +2228,16 @@ def test_p11_nota_pelo_mercado():
     assert avaliador.resumo_mercado([(1000, "")] * 4) is None                     # amostra pequena
     assert avaliador.resumo_mercado([(100, ""), (500, ""), (2000, ""), (9000, ""), (30000, "")]) is None  # misturado
     # o alerta diz contra o quê comparou
-    textos, foto = [], notifier._enviar_foto
-    notifier._enviar_foto = lambda *a, **k: False
-    notifier._enviar = lambda t, b=None: textos.append(t) or True
+    textos, foto = [], tg._enviar_foto
+    tg._enviar_foto = lambda *a, **k: False
+    tg._enviar = lambda t, b=None: textos.append(t) or True
     try:
-        rodar(notifier.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 5500}, pech))
-        rodar(notifier.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 6500}, acima))
+        tg.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 5500}, pech)
+        tg.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 6500}, acima)
     finally:
-        notifier._enviar_foto = foto
+        tg._enviar_foto = foto
     assert "-24% vs mercado" in textos[0] and "(-10% vs mercado) · ⬆️ 8% acima do seu teto" in textos[1], textos
-    rodar(notifier.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 4000}, sus))
+    tg.enviar_resultado({"preco_max": 6000, "titulo": "RTX 3090", "preco": 4000}, sus)
     assert "PECHINCHA SUSPEITA" in textos[2] and "COMPRAR" not in textos[2], textos[2]
 
 
@@ -2251,30 +2250,30 @@ def test_p11_mercado_medido_sem_teto():
            + [anuncio_olx(6000100 + i, "RTX 5060 Ti 16GB Asus", 4400 + 40 * i) for i in range(6)]
            + [anuncio_olx(6000200, "PC Gamer RTX 5060 Ti", 6000), anuncio_olx(6000201, "RTX 5060 Ti com defeito", 900),
               anuncio_olx(6000202, "RTX 5060 Ti 8GB a combinar", 0)])
-    olx = OlxFalsa({"pe=": (200, pagina_olx([anuncio_olx(6000300, "RTX 5060 Ti 8GB", 2200)])),
+    falsa = OlxFalsa({"pe=": (200, pagina_olx([anuncio_olx(6000300, "RTX 5060 Ti 8GB", 2200)])),
                     "o=1&sf=1": (200, pagina_olx(ads))})
-    scheduler._sessao, scheduler._preencher_descricoes = olx, _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
-    sem_teto = [u for u in olx.paginas() if "pe=" not in u]
-    assert len(sem_teto) == 2 and all("q=rtx%205060%20ti" in u for u in sem_teto), olx.paginas()   # pág 1 e a vazia
+    olx._sessao, monitor._preencher_descricoes = falsa, _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
+    sem_teto = [u for u in falsa.paginas() if "pe=" not in u]
+    assert len(sem_teto) == 2 and all("q=rtx%205060%20ti" in u for u in sem_teto), falsa.paginas()   # pág 1 e a vazia
     b = db.obter_busca(bid)
     assert (b["mercado"]["n"], b["mercado"]["mediana"]) == (14, 3130) and b["mercado"]["em"], b["mercado"]
     assert b["mercado"]["variantes"]["16gb"]["mediana"] == 4500 and b["status"] == "ativa"
-    assert not db.mercado_vencido(bid) and f"mercado ~R$ 3.130" in tb.tratar_comando("/buscas")
-    n = len(olx.pedidos)
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
-    assert all("pe=" in u for u in olx.pedidos[n:]), olx.pedidos[n:]         # medido hoje: não repete
+    assert not db.mercado_vencido(bid) and f"mercado ~R$ 3.130" in tg.tratar_comando("/buscas")
+    n = len(falsa.pedidos)
+    monitor.processar_busca(db.obter_busca(bid))
+    assert all("pe=" in u for u in falsa.pedidos[n:]), falsa.pedidos[n:]         # medido hoje: não repete
     # anúncio coletado foi reavaliado com o mercado (8 GB a 2.200 vs 3.070 = pechincha)
-    rodar(avaliador.processar_fila(None))
+    avaliador.processar_fila(None)
     assert "vs mercado" in sql("SELECT resumo FROM analises")[0][0]
     sql("UPDATE buscas SET mercado=json_set(mercado, '$.em', datetime('now','-25 hours'))")
     assert db.mercado_vencido(bid)
-    olx.rotas = {"pe=": (200, pagina_olx([])), "o=1&sf=1": (403, "")}             # bloqueio só na medição
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    falsa.rotas = {"pe=": (200, pagina_olx([])), "o=1&sf=1": (403, "")}             # bloqueio só na medição
+    monitor.processar_busca(db.obter_busca(bid))
     b = db.obter_busca(bid)
     assert b["status"] == "ativa" and b["mercado"]["mediana"] == 3130 and db.mercado_vencido(bid)  # tenta de novo
-    olx.rotas = {"pe=": (200, pagina_olx([])), "o=1&sf=1": (200, pagina_olx(ads[:3]))}   # amostra pequena
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    falsa.rotas = {"pe=": (200, pagina_olx([])), "o=1&sf=1": (200, pagina_olx(ads[:3]))}   # amostra pequena
+    monitor.processar_busca(db.obter_busca(bid))
     assert db.obter_busca(bid)["mercado"].get("mediana") is None and not db.mercado_vencido(bid)  # sem nota, sem remedir
     # sem teto não mede; trocar o produto zera a medição; trocar o teto reavalia
     assert not db.mercado_vencido(criar(termo="rtx 4090"))
@@ -2290,46 +2289,46 @@ def test_p11_vigia_ram():
     fica 5+ MB acima da última anotação (mostra em que evento ela cresce)."""
     linhas, trims = [], []
     h = logging.Handler(); h.emit = lambda r: linhas.append(r.getMessage())
-    lg = logging.getLogger("scheduler"); lg.addHandler(h); lg.setLevel(logging.INFO)
-    orig = (scheduler._malloc_trim, db.ram_mb, scheduler._ram_base)
+    lg = logging.getLogger("monitor"); lg.addHandler(h); lg.setLevel(logging.INFO)
+    orig = (monitor._malloc_trim, db.ram_mb, monitor._ram_base)
     seq = iter([70, 72, 76, 75, 69, 74, 80])
-    scheduler._malloc_trim, db.ram_mb, scheduler._ram_base = (lambda n: trims.append(n) or 1), (lambda: next(seq)), 0
+    monitor._malloc_trim, db.ram_mb, monitor._ram_base = (lambda n: trims.append(n) or 1), (lambda: next(seq)), 0
     try:
         for _ in range(7):
-            scheduler._vigiar_ram()
+            monitor._vigiar_ram()
     finally:
         lg.removeHandler(h); lg.setLevel(logging.NOTSET)
-        scheduler._malloc_trim, db.ram_mb, scheduler._ram_base = orig
+        monitor._malloc_trim, db.ram_mb, monitor._ram_base = orig
     assert trims == [0] * 7
     assert [x.split(" (")[0] for x in linhas if "RAM" in x] == ["RAM subiu: 76 MB", "RAM subiu: 74 MB",
                                                                 "RAM subiu: 80 MB"], linhas
-    assert db.ram_mb() and scheduler._malloc_trim                   # Linux/glibc de verdade
+    assert db.ram_mb() and monitor._malloc_trim                   # Linux/glibc de verdade
     assert "anônima" in linhas[0] and "objetos Python" in linhas[0], linhas[0]
     # teto: acima de RAM_MAX sai com 1 (systemd/compose sobem de novo), com o detalhe no log
-    saidas, orig = [], (scheduler._malloc_trim, db.ram_mb, os._exit)
+    saidas, orig = [], (monitor._malloc_trim, db.ram_mb, os._exit)
     lg.addHandler(h)
-    scheduler._malloc_trim, db.ram_mb, os._exit = (lambda n: 1), (lambda: scheduler.RAM_MAX + 1), saidas.append
+    monitor._malloc_trim, db.ram_mb, os._exit = (lambda n: 1), (lambda: monitor.RAM_MAX + 1), saidas.append
     try:
-        scheduler._vigiar_ram()
+        monitor._vigiar_ram()
     finally:
         lg.removeHandler(h)
-        scheduler._malloc_trim, db.ram_mb, os._exit = orig
+        monitor._malloc_trim, db.ram_mb, os._exit = orig
     assert saidas == [1] and any("reiniciando o processo" in x and "anônima" in x for x in linhas), linhas
     # o ciclo só vigia quando alguma busca rodou
     novo_banco()
     chamadas = []
-    orig_v = scheduler._vigiar_ram
-    scheduler._vigiar_ram = lambda: chamadas.append(1)
+    orig_v = monitor._vigiar_ram
+    monitor._vigiar_ram = lambda: chamadas.append(1)
     try:
         sql("UPDATE buscas SET proximo_scan=datetime('now','+1 minute')")
-        rodar(scheduler.ciclo())
+        monitor.ciclo()
         assert chamadas == []
         criar()
-        scheduler.raspar_busca, scheduler._preencher_descricoes = _fake_raspar([]), _sem_espera
-        rodar(scheduler.ciclo())
+        monitor.raspar_busca, monitor._preencher_descricoes = _fake_raspar([]), _sem_espera
+        monitor.ciclo()
         assert chamadas == [1]
     finally:
-        scheduler._vigiar_ram = orig_v
+        monitor._vigiar_ram = orig_v
 
 
 def test_p11_polling_solta_ciclo_da_excecao():
@@ -2337,8 +2336,7 @@ def test_p11_polling_solta_ciclo_da_excecao():
     (frame do urllib3 <-> exceção) prendendo a conexão e o contexto TLS com os
     certificados, ~0,7 MB (reproduzido: 120 timeouts, 39 -> 123 MB). O GC
     automático, com o processo ocioso, não o recolhia. Aqui ele fica
-    desligado: só o gc.collect() do próprio loop solta. O último ciclo pode seguir
-    preso por 1-2 voltas (o asyncio ainda o referencia); o que importa é não acumular."""
+    desligado: só o gc.collect() do próprio laço solta. O que importa é não acumular."""
     import gc
     import weakref
     class Pesado:
@@ -2347,36 +2345,33 @@ def test_p11_polling_solta_ciclo_da_excecao():
     def get(url, params=None, timeout=None):
         vivos.append(sum(r() is not None for r in refs))
         if len(refs) == 6:
-            raise asyncio.CancelledError
+            raise espera.Encerrar
         obj = Pesado()
         refs.append(weakref.ref(obj))
-        erro = tb.requests.exceptions.ReadTimeout("expirou")
+        erro = tg.erros.ReadTimeout("expirou")
         erro.ciclo = [erro, obj]                  # como o frame que guarda a exceção
         raise erro
-    dormir = asyncio.sleep
-    async def sem_espera(s):
-        await dormir(0)                           # cede a vez como o sleep de verdade
     class Resp:
         ok, status_code, text = True, 200, ""
-    orig = (tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, asyncio.sleep)
-    tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID = get, lambda *a, **k: Resp(), "T", "42"
-    asyncio.sleep = sem_espera
+    orig = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = get, lambda *a, **k: Resp(), "T", "42"
     gc.disable()
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
     finally:
         gc.enable()
-        tb.requests.get, tb.requests.post, tb.TOKEN, tb.CHAT_ID, asyncio.sleep = orig
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = orig
     assert len(vivos) == 7 and max(vivos) <= 2, vivos      # sem o collect: 0,1,2,...,6
 
 
 def test_p11_polling_reaproveita_conexao():
     """Uma sessão (conexão TLS) p/ o laço inteiro do Telegram: uma nova a cada
-    poll custava ~6 ms de CPU (contexto TLS + certificados), ~1.600x/dia."""
-    assert isinstance(_SESSAO_TG_REAL(), tb.requests.Session)      # criar não conecta
+    poll custava ~6 ms de CPU (contexto TLS + certificados), ~1.600x/dia. Agora a
+    sessão é do módulo (tg.http): o laço e os envios usam a mesma e ninguém cria outra."""
+    assert isinstance(_HTTP_TG_REAL, tg.Session)                   # criada na importação, sem conectar
     criadas, polls = [], [0]
     class Resp:
         ok, status_code, text = True, 200, ""
@@ -2385,21 +2380,23 @@ def test_p11_polling_reaproveita_conexao():
     def get(*a, **k):
         polls[0] += 1
         if polls[0] > 3:
-            raise asyncio.CancelledError
+            raise espera.Encerrar
         return Resp()
-    fabrica = tb._sessao_tg
-    tb._sessao_tg = lambda: criadas.append(1) or types.SimpleNamespace(get=get, post=lambda *a, **k: Resp())
-    orig = (tb.TOKEN, tb.CHAT_ID)
-    tb.TOKEN, tb.CHAT_ID = "T", "42"
+    fabrica, sessao = tg.Session, tg.http
+    tg.Session = lambda *a, **k: criadas.append(1) or fabrica(*a, **k)
+    tg.http = types.SimpleNamespace(get=get, post=lambda *a, **k: Resp())
+    orig = (tg.TOKEN, tg.CHAT_ID)
+    tg.TOKEN, tg.CHAT_ID = "T", "42"
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
+        assert tg._enviar("resposta") is True                      # o envio vai pela mesma sessão
     finally:
-        tb._sessao_tg = fabrica
-        tb.TOKEN, tb.CHAT_ID = orig
-    assert polls[0] == 4 and criadas == [1], (polls, criadas)
+        tg.Session, tg.http = fabrica, sessao
+        tg.TOKEN, tg.CHAT_ID = orig
+    assert polls[0] == 4 and criadas == [], (polls, criadas)
 
 
 def test_p11_confere_total_declarado_pela_olx():
@@ -2409,32 +2406,32 @@ def test_p11_confere_total_declarado_pela_olx():
     bons = [anuncio_olx(7000 + i, f"RTX 3090 {i}", 5000) for i in range(20)]
     renomeados = [{k if k != "subject" else "title": v for k, v in anuncio_olx(8000 + i, f"RTX 3090 r{i}", 5000).items()}
                   for i in range(30)]
-    alertas, orig = [], notifier.alertar
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
-    olx = OlxFalsa({"o=1&": (200, pagina_olx(bons + renomeados, total=50)),
+    alertas, orig = [], tg.alertar
+    tg.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
+    falsa = OlxFalsa({"o=1&": (200, pagina_olx(bons + renomeados, total=50)),
                     "o=2&": (200, pagina_olx(bons[:10], total=60))})          # pág 2 de 60: 10 é o certo
     try:
-        p1 = rodar(scheduler._pagina_de_busca(olx, "https://www.olx.com.br/brasil?q=x&o=1&sf=1"))
-        p2 = rodar(scheduler._pagina_de_busca(olx, "https://www.olx.com.br/brasil?q=x&o=2&sf=1"))
+        p1 = olx._pagina_de_busca(falsa, "https://www.olx.com.br/brasil?q=x&o=1&sf=1")
+        p2 = olx._pagina_de_busca(falsa, "https://www.olx.com.br/brasil?q=x&o=2&sf=1")
     finally:
-        notifier.alertar = orig
+        tg.alertar = orig
     assert len(p1) == 20 and len(p2) == 10, (len(p1), len(p2))      # o que deu p/ ler segue
     assert [c for c, _ in alertas] == ["olx_formato"] and "declarou 50" in alertas[0][1], alertas
-    assert scheduler._faltando('"totalOfAds":3,"pageSize":50', 0, "u?o=1") is None   # poucos: não alarma
-    assert scheduler._faltando('"ads":[]', 0, "u?o=1") is None                       # sem total: não dá p/ saber
+    assert olx._faltando('"totalOfAds":3,"pageSize":50', 0, "u?o=1") is None   # poucos: não alarma
+    assert olx._faltando('"ads":[]', 0, "u?o=1") is None                       # sem total: não dá p/ saber
 
 
 def test_p11_checagem_diaria_da_olx():
     """1x/dia numa busca ampla: anúncios completos, por data, com descrição.
     Preço que some, ordem que muda e descrição vazia falhavam em silêncio."""
     boa = [anuncio_olx(9000 + i, f"Geladeira {i}", 1000 + i, date=1792716949 - 60 * i) for i in range(45)]
-    alertas, orig = [], notifier.alertar
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
+    alertas, orig = [], tg.alertar
+    tg.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
     def roda(pagina, anuncio=pagina_anuncio("Geladeira frost free, funcionando, 2 anos de uso."), status=200):
         alertas.clear()
-        scheduler._sessao = OlxFalsa({"q=geladeira": (status, pagina), "anuncio-": (200, anuncio)})
-        rodar(scheduler._canario())
-        return scheduler._canario_proximo - time.monotonic()
+        olx._sessao = OlxFalsa({"q=geladeira": (status, pagina), "anuncio-": (200, anuncio)})
+        monitor._canario()
+        return monitor._canario_proximo - time.monotonic()
     try:
         assert roda(pagina_olx(boa)) > 80000 and alertas == [], alertas           # ok: próxima em 24 h
         sem_preco = [{**a, "priceValue": ""} for a in boa]
@@ -2448,24 +2445,24 @@ def test_p11_checagem_diaria_da_olx():
         assert "só 10 anúncios" in alertas[0][1], alertas
         assert roda(pagina_olx(boa), status=403) < 4000 and alertas == []          # bloqueio: 1 h, sem alarme
     finally:
-        notifier.alertar = orig
+        tg.alertar = orig
     # o ciclo só chama quando venceu e fora da pausa por bloqueio
     novo_banco()
-    chamou, orig_c = [], scheduler._canario
-    async def falso():
+    chamou, orig_c = [], monitor._canario
+    def falso():
         chamou.append(1)
-    scheduler._canario = falso
+    monitor._canario = falso
     try:
-        scheduler._canario_proximo = time.monotonic() + 100
-        rodar(scheduler.ciclo())
-        scheduler._canario_proximo, scheduler._olx_pausa_ate = time.monotonic() - 1, time.monotonic() + 100
-        rodar(scheduler.ciclo())
+        monitor._canario_proximo = time.monotonic() + 100
+        monitor.ciclo()
+        monitor._canario_proximo, monitor._olx_pausa_ate = time.monotonic() - 1, time.monotonic() + 100
+        monitor.ciclo()
         assert chamou == []
-        scheduler._olx_pausa_ate = 0.0
-        rodar(scheduler.ciclo())
+        monitor._olx_pausa_ate = 0.0
+        monitor.ciclo()
         assert chamou == [1]
     finally:
-        scheduler._canario = orig_c
+        monitor._canario = orig_c
 
 
 def test_p11_telegram_fora_nao_perde_alerta():
@@ -2482,39 +2479,40 @@ def test_p11_telegram_fora_nao_perde_alerta():
         db.atualizar_descricao(aid, bid, _item()["descricao"])
         ids.append(aid)
     class Fora(NotifierFalso):
-        falha_de_rede = True
+        def falha_de_rede(self):
+            return True
     fora = Fora(aceita=False)
-    rodar(avaliador.processar_fila(fora))
+    avaliador.processar_fila(fora)
     assert len(fora.enviados) == 1, fora.enviados                  # 1 tentativa, os outros esperam
     assert sorted(r[0] for r in sql("SELECT anuncio_id FROM fila")) == sorted(ids)
     assert not any(sql("SELECT notificado FROM anuncios WHERE id=?", a)[0][0] for a in ids)
     volta = NotifierFalso()
-    rodar(avaliador.processar_fila(volta))
+    avaliador.processar_fila(volta)
     assert sorted(volta.enviados) == sorted(ids), volta.enviados   # chegaram todos
     assert all(sql("SELECT notificado FROM anuncios WHERE id=?", a)[0][0] for a in ids)
     # recusa definitiva (4xx): não fica reenviando p/ sempre
     aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-7200", "list_id": 7200,
                                         "titulo": "RTX 3090 MSI Suprim 24GB", "preco": 5100, "local": "D"})
     db.atualizar_descricao(aid, bid, _item()["descricao"])
-    rodar(avaliador.processar_fila(NotifierFalso(aceita=False)))
+    avaliador.processar_fila(NotifierFalso(aceita=False))
     assert sql("SELECT count(*) FROM fila")[0][0] == 0
-    # o notifier de verdade classifica: rede/5xx/429 = tenta de novo; 400 = não
+    # o _post de verdade classifica: rede/5xx/429 = tenta de novo; 400 = não
     class R:
         def __init__(self, st): self.status_code, self.ok, self.text = st, st == 200, ""
-    orig = (notifier.requests.post, notifier.TOKEN, notifier.CHAT_ID)
-    notifier.TOKEN, notifier.CHAT_ID = "T", "42"
+    orig = (tg.http.post, tg.TOKEN, tg.CHAT_ID)
+    tg.TOKEN, tg.CHAT_ID = "T", "42"
     try:
         for resposta, esperado in ((R(502), True), (R(429), True), (R(400), False), (R(200), False)):
-            notifier.requests.post = lambda *a, r=resposta, **k: r
-            notifier._post("sendMessage", {"text": "x"}, 1)
-            assert notifier.falha_de_rede is esperado, (resposta.status_code, notifier.falha_de_rede)
+            tg.http.post = lambda *a, r=resposta, **k: r
+            tg._post("sendMessage", {"text": "x"}, 1)
+            assert tg.falha_de_rede() is esperado, (resposta.status_code, tg.falha_de_rede())
         def cai(*a, **k):
-            raise notifier.requests.exceptions.ConnectionError("sem rede")
-        notifier.requests.post = cai
-        assert not notifier._post("sendMessage", {"text": "x"}, 1) and notifier.falha_de_rede
+            raise tg.erros.ConnectionError("sem rede")
+        tg.http.post = cai
+        assert not tg._post("sendMessage", {"text": "x"}, 1) and tg.falha_de_rede()
     finally:
-        notifier.requests.post, notifier.TOKEN, notifier.CHAT_ID = orig
-        notifier.falha_de_rede = False
+        tg.http.post, tg.TOKEN, tg.CHAT_ID = orig
+        tg._envio.falha_de_rede = False
 
 
 # ═══ PARTE 12 — REVISÃO COMPLETA (bugs achados por revisores independentes) ═══
@@ -2529,12 +2527,12 @@ def test_p12_evento_sobe_prioridade_silenciosa():
                                         "titulo": "RTX 3090 Asus TUF 24GB", "preco": 5000, "local": "A"})
     db.adicionar_fila(aid, bid, 2)
     n = NotifierFalso()
-    rodar(avaliador.processar_fila(n))                    # sem descrição: espera
+    avaliador.processar_fila(n)                    # sem descrição: espera
     db.init_db()                                          # reinício: tudo -1
     assert sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == -1
     db.atualizar_descricao(aid, bid, _item()["descricao"])
     assert sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == 1
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados == [aid], n.enviados
     db.adicionar_fila(aid, bid, -1)                        # silencioso nunca rebaixa
     db.adicionar_fila(aid, bid, 2)
@@ -2549,19 +2547,19 @@ def test_p12_rodada_respeita_descricao_bloqueada_e_edicao():
     novo_banco()
     bid = criar()
     sql("UPDATE buscas SET criado_em=datetime('now','-3 days')")
-    async def desc_bloqueada(busca):
-        raise scheduler.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/anuncio-1")
-    scheduler.raspar_busca, scheduler._preencher_descricoes = _fake_raspar([]), desc_bloqueada
-    scheduler._olx_falha_desde, scheduler._olx_alertado = None, False
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
-    assert scheduler._olx_falha_desde is not None                  # contou como falha
-    assert scheduler._olx_pausa_ate > time.monotonic()             # e pausou tudo
-    scheduler._olx_pausa_ate = 0.0
+    def desc_bloqueada(busca):
+        raise olx.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/anuncio-1")
+    monitor.raspar_busca, monitor._preencher_descricoes = _fake_raspar([]), desc_bloqueada
+    monitor._olx_falha_desde, monitor._olx_alertado = None, False
+    monitor.processar_busca(db.obter_busca(bid))
+    assert monitor._olx_falha_desde is not None                  # contou como falha
+    assert monitor._olx_pausa_ate > time.monotonic()             # e pausou tudo
+    monitor._olx_pausa_ate = 0.0
     # edição durante a rodada
-    async def edita(busca):
+    def edita(busca):
         db.atualizar_busca(bid, {"termo": "rtx 4070"})
-    scheduler.raspar_busca, scheduler._preencher_descricoes = _fake_raspar([], efeito=edita), _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca, monitor._preencher_descricoes = _fake_raspar([], efeito=edita), _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
     b = db.obter_busca(bid)
     assert (b["termo"], b["fase"], b["ultimo_scan_full"]) == ("rtx 4070", "scan", None), b
     assert db.buscas_para_processar()                             # o scan novo segue de pé
@@ -2572,16 +2570,16 @@ def test_p12_falha_de_uma_busca_avisa_apos_6h():
     as outras zeravam o contador global e o aviso de 6 h não valia p/ OlxIndisponivel."""
     novo_banco()
     a, b = criar(nome="carro", tipo="carro", termo="linea"), criar(nome="placa")
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         if busca["id"] == a:
-            raise scheduler.OlxIndisponivel("página sem flight data (layout mudou?): https://x")
+            raise olx.OlxIndisponivel("página sem flight data (layout mudou?): https://x")
         return []
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
     alertas = []
-    notifier.alertar = lambda chave, texto, horas=12: alertas.append(chave) or True
+    tg.alertar = lambda chave, texto, horas=12: alertas.append(chave) or True
     sql("UPDATE buscas SET criado_em=datetime('now','-7 hours')")
     for x in (a, b):
-        rodar(scheduler.processar_busca(db.obter_busca(x)))
+        monitor.processar_busca(db.obter_busca(x))
     assert f"falha:{a}" in alertas and f"falha:{b}" not in alertas, alertas
 
 
@@ -2593,28 +2591,28 @@ def test_p12_scan_filtrado_truncado_pausada():
     bid = criar(filtro_envio="com_envio")
     sem_envio = {"url": "https://x/a-7400", "list_id": 7400, "titulo": "RTX 3090", "preco": 5000,
                  "envio": "sem_envio", "olx_pay": False}
-    scheduler.raspar_busca, scheduler._preencher_descricoes = _fake_raspar([sem_envio]), _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca, monitor._preencher_descricoes = _fake_raspar([sem_envio]), _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
     assert db.obter_busca(bid)["fase"] == "monitor"
-    assert scheduler._anuncios_do_flight('{"pad":"' + "x" * 1200 + '","ads":[{"subject":"a"') is None
+    assert olx._anuncios_do_flight('{"pad":"' + "x" * 1200 + '","ads":[{"subject":"a"') is None
     # pausada entre a lista do ciclo e a vez dela
     novo_banco()
     x, y = criar(nome="x"), criar(nome="y")
     raspadas = []
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         raspadas.append(busca["nome"])
         if busca["nome"] == "x":
             db.pausar_busca(y)
         return []
-    scheduler.raspar_busca = raspar
-    rodar(scheduler.ciclo())
+    monitor.raspar_busca = raspar
+    monitor.ciclo()
     assert raspadas == ["x"], raspadas
     # 403 na medição de mercado pausa as buscas
-    scheduler._olx_pausa_ate = 0.0
-    scheduler._sessao = OlxFalsa({"o=1&sf=1": (403, "")})
-    rodar(scheduler._atualizar_mercado({**db.obter_busca(x), "preco_max": 6000}))
-    assert scheduler._olx_pausa_ate > time.monotonic()
-    scheduler._olx_pausa_ate = 0.0
+    monitor._olx_pausa_ate = 0.0
+    olx._sessao = OlxFalsa({"o=1&sf=1": (403, "")})
+    monitor._atualizar_mercado({**db.obter_busca(x), "preco_max": 6000})
+    assert monitor._olx_pausa_ate > time.monotonic()
+    monitor._olx_pausa_ate = 0.0
 
 
 def test_p12_monitor_nao_para_em_pagina_sem_relevantes():
@@ -2626,9 +2624,9 @@ def test_p12_monitor_nao_para_em_pagina_sem_relevantes():
     depois = (datetime(2026, 11, 7, 12, tzinfo=timezone.utc) + timedelta(minutes=5)).isoformat()
     antes = (datetime(2026, 11, 7, 12, tzinfo=timezone.utc) - timedelta(minutes=5)).isoformat()
     b = {"ultimo_scan": ultimo}
-    assert scheduler._ja_lido([{"data_postagem": antes}], b)
-    assert not scheduler._ja_lido([{"data_postagem": depois}], b)
-    assert scheduler._ja_lido([{"data_postagem": ""}], b) and scheduler._ja_lido([{"data_postagem": depois}], {})
+    assert monitor._ja_lido([{"data_postagem": antes}], b)
+    assert not monitor._ja_lido([{"data_postagem": depois}], b)
+    assert monitor._ja_lido([{"data_postagem": ""}], b) and monitor._ja_lido([{"data_postagem": depois}], {})
 
 
 def test_p12_painel_seguranca_e_validacao():
@@ -2686,27 +2684,23 @@ def test_p12_telegram_recusa_e_mensagem_longa():
     def get(*a, **k):
         chamadas[0] += 1
         if chamadas[0] > 3:
-            raise asyncio.CancelledError
+            raise espera.Encerrar
         return R()
-    dormir = asyncio.sleep
-    async def espera(s):
-        esperas.append(s)
-        await dormir(0)
-    fabrica, orig = tb._sessao_tg, (tb.TOKEN, tb.CHAT_ID, asyncio.sleep)
-    tb._sessao_tg = lambda: types.SimpleNamespace(get=get, post=lambda *a, **k: R())
-    tb.TOKEN, tb.CHAT_ID, asyncio.sleep = "T", "42", espera
+    sessao, orig = tg.http, (tg.TOKEN, tg.CHAT_ID, espera.dormir)
+    tg.http = types.SimpleNamespace(get=get, post=lambda *a, **k: R())
+    tg.TOKEN, tg.CHAT_ID, espera.dormir = "T", "42", esperas.append
     try:
         try:
-            rodar(tb.loop_comandos())
-        except asyncio.CancelledError:
+            tg.laco_comandos()
+        except espera.Encerrar:
             pass
     finally:
-        tb._sessao_tg = fabrica
-        tb.TOKEN, tb.CHAT_ID, asyncio.sleep = orig
+        tg.http = sessao
+        tg.TOKEN, tg.CHAT_ID, espera.dormir = orig
     assert esperas[:3] == [300, 300, 300], esperas                  # token inválido: 5 min
-    assert tb._Recusa({"error_code": 429, "parameters": {"retry_after": 7}}).espera == 7
-    assert tb._Recusa({"error_code": 409}).espera == 30
-    P = notifier._partes
+    assert tg._Recusa({"error_code": 429, "parameters": {"retry_after": 7}}).espera == 7
+    assert tg._Recusa({"error_code": 409}).espera == 30
+    P = tg._partes
     assert P("x" * 4096) == ["x" * 4096]
     p = P("cabecalho\n" + "y" * 5000)
     assert p[0].startswith("cabecalho") and "".join(p).replace("\n", "") == "cabecalho" + "y" * 5000
@@ -2906,7 +2900,7 @@ def test_p12_vendedor_em_serie_na_mesma_leva():
     serie = [anuncio(f"Rtx 3060 12gb {m}") for m in ("Msi", "Colorful", "Galax", "")]
     outros = [anuncio("Rtx 3060 12gb Asus", local="Cidade F, Bairro 6"), anuncio("Rtx 3060 12gb Zotac", preco=1450)]
     n = NotifierFalso()
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len([a for a in n.enviados if a in serie]) == 1, n.enviados
     assert all(o in n.enviados for o in outros), n.enviados
     assert all(sql("SELECT notificado FROM anuncios WHERE id=?", a)[0][0] for a in serie)   # não voltam depois
@@ -2918,31 +2912,31 @@ def test_p11_pausa_apos_bloqueio():
     novo_banco()
     criar(), criar(nome="outra", termo="rtx 4090")
     chamadas = []
-    async def bloqueado(busca, fase):
+    def bloqueado(busca, fase):
         chamadas.append(busca["id"])
-        raise scheduler.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/x")
-    scheduler.raspar_busca, scheduler._preencher_descricoes = bloqueado, _sem_espera
-    notifier.alertar = lambda *a, **k: True
-    scheduler._olx_pausa_ate, scheduler._olx_falha_desde, scheduler._olx_alertado = 0.0, None, False
-    rodar(scheduler.ciclo())
+        raise olx.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/x")
+    monitor.raspar_busca, monitor._preencher_descricoes = bloqueado, _sem_espera
+    tg.alertar = lambda *a, **k: True
+    monitor._olx_pausa_ate, monitor._olx_falha_desde, monitor._olx_alertado = 0.0, None, False
+    monitor.ciclo()
     assert len(chamadas) == 1, chamadas                            # a 2ª nem tentou
     sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute')")
-    rodar(scheduler.ciclo())
+    monitor.ciclo()
     assert len(chamadas) == 1                                      # 15 min de pausa
-    scheduler._olx_pausa_ate -= scheduler.OLX_PAUSA + 1            # passaram 15 min
-    async def ok(busca, fase):
+    monitor._olx_pausa_ate -= monitor.OLX_PAUSA + 1            # passaram 15 min
+    def ok(busca, fase):
         chamadas.append(busca["id"])
         return []
-    scheduler.raspar_busca = ok
-    rodar(scheduler.ciclo())
+    monitor.raspar_busca = ok
+    monitor.ciclo()
     assert len(chamadas) == 3, chamadas                            # as duas voltam
-    async def layout(busca, fase):
+    def layout(busca, fase):
         chamadas.append(busca["id"])
-        raise scheduler.OlxIndisponivel("página sem flight data (layout mudou?): x")
-    scheduler.raspar_busca = layout
+        raise olx.OlxIndisponivel("página sem flight data (layout mudou?): x")
+    monitor.raspar_busca = layout
     sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute')")
-    rodar(scheduler.ciclo())
-    assert len(chamadas) == 5 and scheduler._olx_pausa_ate < time.monotonic()   # não pausou
+    monitor.ciclo()
+    assert len(chamadas) == 5 and monitor._olx_pausa_ate < time.monotonic()   # não pausou
 
 
 def test_fd_leak():
@@ -3018,18 +3012,18 @@ def test_p13_vendedor_em_serie_entre_rodadas():
         return aid
     n = NotifierFalso()
     a = anuncio("Rtx 2060 6gb Msi", "Cidade A, Bairro 1", colada)
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     b = anuncio("Rtx 2060 Evga na caixa", "Cidade B, Centro", colada + " Tags: gtx 1660.")   # outro bairro, texto colado
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados == [a] and sql("SELECT notificado FROM anuncios WHERE id=?", b)[0][0], n.enviados
     outro_preco = anuncio("Rtx 2060 Zotac", "Cidade B, Centro", colada, preco=760)          # preço diferente: alerta
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert n.enviados[-1] == outro_preco
     # mesmo bairro e preço, textos diferentes: 1º alerta, 2º alerta com aviso, 3º calado
     ids = []
     for i, marca in enumerate(("Galax", "Pny", "Gigabyte")):
         ids.append(anuncio(f"Placa Rtx 2060 {marca}", "Cidade C, Bairro 9", f"Texto próprio número {i}: " + "x" * 80, preco=800))
-        rodar(avaliador.processar_fila(n))
+        avaliador.processar_fila(n)
     assert n.enviados[-2:] == ids[:2], (n.enviados, ids)
     assert "reanunciando" in n.avaliacoes[-1]["observacoes"][0]
     # imóvel: vários aluguéis de mesmo preço no mesmo bairro é o normal
@@ -3060,12 +3054,12 @@ def _imovel_olx(lid, titulo, aluguel, local="Cidade Alfa, Bairro Um", cat="Apart
 
 
 def _ap(**kw):
-    """Anúncio de aluguel já mapeado (como sai do scheduler)."""
+    """Anúncio de aluguel já mapeado (como sai do olx.py)."""
     base = dict(condominio="R$ 500", iptu="R$ 100", size="60m²", rooms="2", garage_spaces="1")
     campos = {k: kw.pop(k) for k in list(kw) if k in ("lid", "titulo", "aluguel", "local", "cat", "negocio")}
     ad = _imovel_olx(campos.pop("lid", 1), campos.pop("titulo", "Apartamento 2 quartos"),
                      campos.pop("aluguel", 2000), **campos, **{**base, **kw})
-    return scheduler._mapear_flight_ad(ad)
+    return olx._mapear_flight_ad(ad)
 
 
 _BUSCA_AP = {"tipo": "imovel", "estado": "go", "termo": "", "preco_max": 3000,
@@ -3075,7 +3069,7 @@ _BUSCA_AP = {"tipo": "imovel", "estado": "go", "termo": "", "preco_max": 3000,
 def test_p13_aluguel_url_e_filtros():
     """URL no formato verificado na OLX (estado/cidade/bairro no caminho; quartos e
     vagas como lista) e os filtros locais sobre a ficha do anúncio."""
-    u = lambda extras, **kw: scheduler._montar_url({"tipo": "imovel", "estado": "go", "termo": "",
+    u = lambda extras, **kw: olx._montar_url({"tipo": "imovel", "estado": "go", "termo": "",
                                                     "filtros_extra": extras, **kw}, 2)
     assert u({}) == "https://www.olx.com.br/imoveis/aluguel/estado-go?o=2&sf=1"
     assert "/imoveis/aluguel/apartamentos/estado-go/vila-acai?" in u({"cidade": "Vila Açaí", "imovel": "apartamento"})
@@ -3119,9 +3113,9 @@ def test_p13_aluguel_url_e_filtros():
     assert tri("Sala comercial no centro", termo="sala comercial")[0]               # é o que se procura
     assert avaliador.triagem({"tipo": "imovel", "termo": "", "filtros_extra": {"negocio": "venda"}},
                              _ap(titulo="Casa de temporada", negocio="Venda"))[0]
-    # o scheduler não grava o que os filtros recusam, e imóvel ignora o filtro de envio
+    # o monitor não grava o que os filtros recusam, e imóvel ignora o filtro de envio
     ads = [_ap(lid=1), _ap(lid=2, local="Cidade Beta, Centro"), _ap(lid=3, rooms="1"), _ap(lid=4, aluguel=3500)]
-    ficou = scheduler.filtrar_produtos({**_BUSCA_AP, "filtro_envio": "com_envio"}, ads)
+    ficou = olx.filtrar_produtos({**_BUSCA_AP, "filtro_envio": "com_envio"}, ads)
     assert [a["list_id"] for a in ficou] == [1], ficou
 
 
@@ -3256,7 +3250,7 @@ def test_p13_aluguel_avaliacao():
 def test_p13_aluguel_ponta_a_ponta():
     """/addaluguel -> scan -> mercado por bairro -> avaliação -> alerta no Telegram."""
     novo_banco()
-    r = tb.tratar_comando("/addaluguel estado=go cidade=cidade_alfa bairro=bairro_um,centro imovel=apartamento "
+    r = tg.tratar_comando("/addaluguel estado=go cidade=cidade_alfa bairro=bairro_um,centro imovel=apartamento "
                           "quartos=2 vagas=1 max=3000 obs= sem fiador")
     assert "criada" in r and "cidade alfa (bairro um, centro)" in r and "2 quarto(s)+" in r, r
     b = db.listar_buscas()[0]
@@ -3277,20 +3271,20 @@ def test_p13_aluguel_ponta_a_ponta():
                          garage_spaces="1"),
              _imovel_olx(9004, "Apartamento por temporada", 1800, rooms="2", garage_spaces="1")]
     # a referência de preço são os próprios anúncios do filtro: nenhuma requisição a mais
-    olx = OlxFalsa({"o=1&sf=1&pe=3300": (200, pagina(busca + mercado)), "anuncio-": (200, pagina_anuncio(desc))})
-    scheduler._sessao = olx
+    falsa = OlxFalsa({"o=1&sf=1&pe=3300": (200, pagina(busca + mercado)), "anuncio-": (200, pagina_anuncio(desc))})
+    olx._sessao = falsa
     textos = []
-    notifier._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
-    urls = olx.paginas()
+    tg._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
+    monitor.processar_busca(db.obter_busca(b["id"]))
+    urls = falsa.paginas()
     assert any("/imoveis/aluguel/apartamentos/estado-go/cidade-alfa?o=1&sf=1&pe=3300&ros=2" in u for u in urls), urls
     assert all("pe=3300" in u or "anuncio-" in u for u in urls), urls
-    assert all(p.startswith("RSC ") and p.endswith("&_rsc") for p in olx.pedidos if "anuncio-" not in p), olx.pedidos
+    assert all(p.startswith("RSC ") and p.endswith("&_rsc") for p in falsa.pedidos if "anuncio-" not in p), falsa.pedidos
     assert sql("SELECT COUNT(*) FROM anuncios")[0][0] == 13, sql("SELECT titulo FROM anuncios")   # o de outro bairro nem é gravado
     m = db.obter_busca(b["id"])["mercado"]
     # o de temporada fica fora, e o de total 3.400 (13% acima do teto) também
     assert m["n"] == 11 and len(m["amostras"]["cidade alfa|bairro um|2"]) == 11, m
-    rodar(avaliador.processar_fila(notifier))
+    avaliador.processar_fila(tg)
     an = {r[0]: r[1:] for r in sql("SELECT a.titulo, an.decisao, an.alerta, an.avaliacao_preco FROM analises an "
                                    "JOIN anuncios a ON a.id = an.anuncio_id")}
     assert an["Apartamento 2 quartos no Bairro Um"] == ("APROVADO", "comprar", "bom"), an
@@ -3302,26 +3296,26 @@ def test_p13_aluguel_ponta_a_ponta():
     assert "vs mediana do bairro" in alertas[0] and "📦" not in alertas[0] and "direto com o proprietário" in alertas[0]
     assert sum("NOVO NO SEU FILTRO" in t for t in alertas) == 2, alertas     # 3 baratos + 2 a preço normal
     # rodada seguinte: nada novo, nenhum alerta repetido; o mercado não é remedido no mesmo dia
-    n = len(olx.pedidos)
+    n = len(falsa.pedidos)
     sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute')")
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
-    rodar(avaliador.processar_fila(notifier))
-    assert len([t for t in textos if "Ver anúncio" in t]) == avaliador.MAX_ALERTAS and all("pe=3300" in u for u in olx.pedidos[n:]), olx.pedidos[n:]
+    monitor.processar_busca(db.obter_busca(b["id"]))
+    avaliador.processar_fila(tg)
+    assert len([t for t in textos if "Ver anúncio" in t]) == avaliador.MAX_ALERTAS and all("pe=3300" in u for u in falsa.pedidos[n:]), falsa.pedidos[n:]
     # cidade que a OLX não reconhece (ela ignora e devolveria o estado inteiro): erro claro, na hora
     avisos = []
-    notifier.alertar = lambda chave, texto, horas=12: avisos.append((chave, texto)) or True
-    scheduler._sessao = OlxFalsa({"o=1": (200, pagina_olx(busca))})           # sem o eco do local
+    tg.alertar = lambda chave, texto, horas=12: avisos.append((chave, texto)) or True
+    olx._sessao = OlxFalsa({"o=1": (200, pagina_olx(busca))})           # sem o eco do local
     sql("UPDATE buscas SET fase='scan'")
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
+    monitor.processar_busca(db.obter_busca(b["id"]))
     assert avisos and avisos[0][0] == f"local:{b['id']}" and "não reconheceu a cidade “cidade alfa”" in avisos[0][1], avisos
     assert sql("SELECT COUNT(*) FROM anuncios")[0][0] == 13
     # ...ou responde 5xx: busca que nunca leu nada avisa na hora; a que já leu espera as 6 h
     nova = db.criar_busca({"nome": "nova", "tipo": "imovel", "termo": "", "estado": "go",
                            "filtros_extra": {"cidade": "Errada"}})
-    scheduler._sessao = OlxFalsa({"o=1": (504, "")})
+    olx._sessao = OlxFalsa({"o=1": (504, "")})
     avisos.clear()
-    rodar(scheduler.processar_busca(db.obter_busca(nova)))
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
+    monitor.processar_busca(db.obter_busca(nova))
+    monitor.processar_busca(db.obter_busca(b["id"]))
     assert [a[0] for a in avisos] == [f"local:{nova}"] and "“Errada”" in avisos[0][1], avisos
     # imóvel SEM teto também mede o mercado (é a única referência de preço)
     assert db.mercado_vencido(db.criar_busca({"nome": "x", "tipo": "imovel", "termo": "", "estado": "go"}))
@@ -3330,21 +3324,21 @@ def test_p13_aluguel_ponta_a_ponta():
 def test_p13_aluguel_telegram_e_validacao():
     """Opções do /addaluguel e as regras entre campos, iguais ao criar e ao editar."""
     novo_banco()
-    assert "/addaluguel estado=uf" in tb.tratar_comando("/addaluguel") and "/addaluguel" in tb.tratar_comando("/help")
-    assert "exige o estado" in tb.tratar_comando("/addaluguel cidade=cidade_alfa max=2000")
-    assert "bairros exigem a cidade" in tb.tratar_comando("/addaluguel estado=go bairro=centro")
-    assert "Opção desconhecida" in tb.tratar_comando("/add rtx 3090 cidade=alfa")          # só no /addaluguel
-    assert "Valor inválido" in tb.tratar_comando("/addaluguel estado=go quartos=dois")
+    assert "/addaluguel estado=uf" in tg.tratar_comando("/addaluguel") and "/addaluguel" in tg.tratar_comando("/help")
+    assert "exige o estado" in tg.tratar_comando("/addaluguel cidade=cidade_alfa max=2000")
+    assert "bairros exigem a cidade" in tg.tratar_comando("/addaluguel estado=go bairro=centro")
+    assert "Opção desconhecida" in tg.tratar_comando("/add rtx 3090 cidade=alfa")          # só no /addaluguel
+    assert "Valor inválido" in tg.tratar_comando("/addaluguel estado=go quartos=dois")
     for ruim, erro in (("quartos=9", "quartos_min fora de 1-5"), ("imovel=castelo", "imovel deve ser um de"),
                        ("negocio=troca", "negocio deve ser"), ("cidade=123", "cidade inválida"),
                        ("area=0", "area_min fora de")):
-        assert erro in tb.tratar_comando(f"/addaluguel estado=go {ruim}"), (ruim, tb.tratar_comando(f"/addaluguel estado=go {ruim}"))
-    r = tb.tratar_comando("/addaluguel kitnet estado=go cidade=cidade_alfa negocio=venda area=40")
+        assert erro in tg.tratar_comando(f"/addaluguel estado=go {ruim}"), (ruim, tg.tratar_comando(f"/addaluguel estado=go {ruim}"))
+    r = tg.tratar_comando("/addaluguel kitnet estado=go cidade=cidade_alfa negocio=venda area=40")
     assert "criada" in r and "40 m²+" in r, r
     b = db.listar_buscas()[-1]
     assert b["termo"] == "kitnet" and b["filtros_extra"] == {"area_min": 40, "cidade": "cidade alfa", "negocio": "venda"}, b
     assert b["condicao"] == "funcionando"
-    assert "criada" in tb.tratar_comando("/addimovel estado=go")                  # o estado inteiro é permitido
+    assert "criada" in tg.tratar_comando("/addimovel estado=go")                  # o estado inteiro é permitido
     cria = lambda **kw: busca_nova(**{"nome": "n", "termo": "", "tipo": "imovel", "estado": "go", **kw})
     assert cria(filtros_extra={"bairros": "Centro, Bairro_Um ,", "cidade": " Cidade   Alfa "}).filtros_extra == \
         {"bairros": ["Centro", "Bairro Um"], "cidade": "Cidade Alfa"}
@@ -3438,7 +3432,7 @@ def test_p13_revisao_independente():
     assert passa({"bairros": ["bairro-um"]}) and passa({"bairros": ["um"]})
     assert not passa({"bairros": ["sul"]}, local="Cidade Alfa, Consulado")
     # Garantia da OLX não existe em imóvel: não pode descartar tudo
-    assert len(scheduler.filtrar_produtos({**_BUSCA_AP, "garantia": "pay"}, [_ap(lid=1)])) == 1
+    assert len(olx.filtrar_produtos({**_BUSCA_AP, "garantia": "pay"}, [_ap(lid=1)])) == 1
     # validador não grava lixo
     for ruim in ({"cidade": None}, {"cidade": True}, {"cidade": "Alfa", "bairros": [None]},
                  {"cidade": "Alfa", "bairros": [["x", "y"]]}, {"cidade": "Alfa", "bairros": ["!!"]}):
@@ -3448,7 +3442,7 @@ def test_p13_revisao_independente():
         except ValueError:
             pass
     novo_banco()
-    assert "criada" in tb.tratar_comando("/addaluguel estado=go cidade=cidade_alfa bairro=Centro,,")
+    assert "criada" in tg.tratar_comando("/addaluguel estado=go cidade=cidade_alfa bairro=Centro,,")
     assert db.listar_buscas()[0]["nome"] == "aluguel centro", db.listar_buscas()[0]["nome"]
     # venda legítima com "troco"/"aceito" no título; a troca de verdade segue vetada
     for termo, t in (("galaxy s23", "Vendo ou troco celular em ótimo estado Galaxy S23"),
@@ -3466,13 +3460,13 @@ def test_p13_republicacao_e_queda_de_imovel():
     """Imóveis diferentes com título/descrição-modelo iguais alertam os dois; o
     mesmo imóvel repostado não; queda só do aluguel não é "entrou no teto"."""
     novo_banco()
-    assert "criada" in tb.tratar_comando("/addaluguel estado=go cidade=cidade_alfa max=3000")
+    assert "criada" in tg.tratar_comando("/addaluguel estado=go cidade=cidade_alfa max=3000")
     b = db.listar_buscas()[0]
     sql("UPDATE buscas SET criado_em=datetime('now','-3 days')")
     modelo = "A Imobiliária Exemplo aluga excelente apartamento pronto para morar, em ótima localização da cidade. "
     def grava(lid, titulo, desc, aluguel=1800, **props):
         ficha = dict(size="60m²", condominio="R$ 500", iptu="R$ 100", rooms="2", garage_spaces="1") | props
-        p = scheduler._mapear_flight_ad(_imovel_olx(lid, titulo, aluguel, **ficha))
+        p = olx._mapear_flight_ad(_imovel_olx(lid, titulo, aluguel, **ficha))
         aid, novo, antigo = db.upsert_anuncio(b["id"], p)
         db.atualizar_descricao(aid, b["id"], desc)
         return aid
@@ -3480,19 +3474,19 @@ def test_p13_republicacao_e_queda_de_imovel():
     a1 = grava(1, "Apartamento 2 quartos Bairro Um", modelo + "Unidade A.")
     a2 = grava(2, "Apartamento 2 quartos no Bairro Um", modelo + "Unidade B.", size="75m²", garage_spaces="2")
     a3 = grava(3, "Apartamento 3 quartos Bairro Um", modelo + "Unidade C.", rooms="3", size="90m²")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert sorted(n.enviados) == [a1, a2, a3], n.enviados
     # estoque: anunciado dias antes de a busca existir não alerta (fica no /top)
     sql("UPDATE buscas SET criado_em=datetime('now')")
-    velho = scheduler._mapear_flight_ad(_imovel_olx(7, "Casa 2 quartos Bairro Seis", 1500, cat="Casas", rooms="2",
+    velho = olx._mapear_flight_ad(_imovel_olx(7, "Casa 2 quartos Bairro Seis", 1500, cat="Casas", rooms="2",
                                                     data=int(time.time()) - 5 * 86400))
     aid, _, _ = db.upsert_anuncio(b["id"], velho)
     db.atualizar_descricao(aid, b["id"], "Casa com quintal, dois quartos e garagem para dois carros, rua tranquila.")
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == 3 and sql("SELECT alerta FROM analises WHERE anuncio_id=?", aid)[0][0] == "novo"
     sql("UPDATE buscas SET criado_em=datetime('now','-3 days')")
     grava(4, "Apartamento 2 quartos Bairro Um!", modelo + "Unidade A.")        # o mesmo imóvel, repostado
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == 3, n.enviados
     # produto: texto do fabricante colado por vendedores de ESTADOS diferentes não é o mesmo vendedor
     bid = criar(termo="rtx 3060", preco_max=1600)
@@ -3504,23 +3498,23 @@ def test_p13_republicacao_e_queda_de_imovel():
                                             "titulo": f"RTX 3060 12GB n{lid}", "preco": 1500, "local": local})
         db.atualizar_descricao(aid, bid, fab)
         ids.append(aid)
-        rodar(avaliador.processar_fila(n))
+        avaliador.processar_fila(n)
     assert n.enviados[3:] == ids[:2], (n.enviados, ids)                       # o 3º (mesmo estado do 1º) é o vendedor em série
     # queda de preço: aluguel 3.100 -> 2.950 "cruza" o teto de 3.000, mas o total (3.550) não
     quedas = []
-    async def queda(busca, p, antigo, aid=None):
+    def queda(busca, p, antigo, aid=None):
         quedas.append(p["titulo"])
         return True
-    notifier.enviar_queda = queda
+    tg.enviar_queda = queda
     caro = _imovel_olx(20, "Apartamento caro", 3100, condominio="R$ 500", iptu="R$ 100", rooms="2")
     eco = '<script>self.__next_f.push([1,"\\"loc_municipality_id\\":\\"1\\""])</script>'
     pag = lambda ad: pagina_olx([ad]).replace("</html>", eco + "</html>")
-    scheduler._preencher_descricoes = _sem_espera
-    scheduler._sessao = OlxFalsa({"pe=": (200, pag(caro)), "o=1": (200, pagina_olx([]))})
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
-    rodar(avaliador.processar_fila(None))
-    scheduler._sessao = OlxFalsa({"pe=": (200, pag({**caro, "priceValue": "R$ 2.950"})), "o=1": (200, pagina_olx([]))})
-    rodar(scheduler.processar_busca(db.obter_busca(b["id"])))
+    monitor._preencher_descricoes = _sem_espera
+    olx._sessao = OlxFalsa({"pe=": (200, pag(caro)), "o=1": (200, pagina_olx([]))})
+    monitor.processar_busca(db.obter_busca(b["id"]))
+    avaliador.processar_fila(None)
+    olx._sessao = OlxFalsa({"pe=": (200, pag({**caro, "priceValue": "R$ 2.950"})), "o=1": (200, pagina_olx([]))})
+    monitor.processar_busca(db.obter_busca(b["id"]))
     assert quedas == [], quedas
 
 
@@ -3529,33 +3523,33 @@ def test_p13_aluguel_raio_e_quartos_max():
     guardado; fora do raio não entra; bairro que o mapa não conhece passa com aviso.
     quartos=1-1 = só 1 quarto."""
     novo_banco()
-    r = tb.tratar_comando("/addaluguel estado=go cidade=cidade_alfa quartos=1-1 perto=-10.0,-50.0 raio=8 max=1500")
+    r = tg.tratar_comando("/addaluguel estado=go cidade=cidade_alfa quartos=1-1 perto=-10.0,-50.0 raio=8 max=1500")
     assert "criada" in r and "raio de 8 km" in r and "até 1 quarto(s)" in r, r
     b = db.listar_buscas()[0]
     assert b["nome"] == "aluguel 1-1q cidade alfa" and b["filtros_extra"]["centro"] == [-10.0, -50.0], b
-    u = scheduler._montar_url(b, 1)
+    u = olx._montar_url(b, 1)
     assert u.endswith("&pe=1650&ros=1") and "ros=2" not in u, u
-    assert scheduler._montar_url({**b, "filtros_extra": {"quartos_max": 3, "quartos_min": 2}}, 1).endswith("&ros=2&ros=3")
+    assert olx._montar_url({**b, "filtros_extra": {"quartos_max": 3, "quartos_min": 2}}, 1).endswith("&ros=2&ros=3")
     for ruim, erro in (("perto=abc raio=8", "latitude,longitude"), ("perto=-10,-50", "raio exige"), ("raio=8", "raio exige"),
                        ("quartos=3-2", "quartos_min maior"), ("perto=-100,-50 raio=8", "latitude,longitude")):
-        assert erro in tb.tratar_comando(f"/addaluguel estado=go cidade=cidade_alfa {ruim}"), (ruim, erro)
+        assert erro in tg.tratar_comando(f"/addaluguel estado=go cidade=cidade_alfa {ruim}"), (ruim, erro)
     # ~0,009 grau de latitude = 1 km
     mapa = {"perto": (-10.02, -50.0), "longe": (-10.2, -50.0), "homonimo": (-25.0, -50.0), "sumido": (None, None)}
     consultas = []
-    def geo(consulta):
+    def consulta_mapa(consulta):
         consultas.append(consulta)
         return mapa[consulta.split(",")[0]]
-    orig = scheduler._geocodificar_sinc
-    scheduler._geocodificar_sinc = geo
+    orig = geo._consultar_mapa
+    geo._consultar_mapa = consulta_mapa
     try:
         ads = [_ap(lid=i, local=f"Cidade Alfa, {nome.capitalize()}", rooms="1", aluguel=900)
                for i, nome in enumerate(("perto", "longe", "homonimo", "sumido", "perto"))] + \
               [_ap(lid=9, local="Cidade Alfa", rooms="1", aluguel=900), _ap(lid=10, local="Cidade Alfa, Perto", rooms="2")]
-        rodar(scheduler._geocodificar(b, ads))
+        geo._geocodificar(b, ads)
         assert consultas == [f"{n}, cidade alfa, go, Brasil" for n in ("perto", "longe", "homonimo", "sumido")], consultas
-        rodar(scheduler._geocodificar(b, ads))
+        geo._geocodificar(b, ads)
         assert len(consultas) == 4                                   # guardado: não consulta de novo
-        ficou = [a["list_id"] for a in scheduler.filtrar_produtos(b, ads)]
+        ficou = [a["list_id"] for a in olx.filtrar_produtos(b, ads)]
         assert ficou == [0, 2, 3, 4, 9], ficou                       # longe sai; 2 quartos sai; desconhecidos passam
         assert "raio de 8 km" in avaliador.passa_filtros_imovel(b, ads[1])[1]
         item = lambda a: {**b, "anuncio_id": 1, "busca_id": b["id"], "instrucoes": "", "criterios_inclusao": [],
@@ -3566,12 +3560,12 @@ def test_p13_aluguel_raio_e_quartos_max():
         def geo_cep(cep):
             ceps.append(cep)
             return mapa_cep.get(cep, (None, None))
-        orig_cep, scheduler._geocodificar_cep_sinc = scheduler._geocodificar_cep_sinc, geo_cep
+        orig_cep, geo._consultar_cep = geo._consultar_cep, geo_cep
         try:
-            assert scheduler._extrair_cep('{"postalCode":"74000-001"}') == scheduler._extrair_cep('"zipcode": "74000001",') == "74000001"
-            assert scheduler._extrair_cep("<html>sem cep</html>") == ""
+            assert olx._extrair_cep('{"postalCode":"74000-001"}') == olx._extrair_cep('"zipcode": "74000001",') == "74000001"
+            assert olx._extrair_cep("<html>sem cep</html>") == ""
             for cep in ("74000001", "74000001", "74000002", "75000003", "75000004", ""):
-                rodar(scheduler._geocodificar_cep(b, cep))
+                geo._geocodificar_cep(b, cep)
             assert ceps == ["74000001", "74000002", "75000003", "75000004"], ceps          # 1 consulta por CEP
             longe_pelo_cep = {**ads[0], "cep": "74000001"}                # bairro "perto", rua a 22 km
             assert "raio de 8 km" in avaliador.passa_filtros_imovel(b, longe_pelo_cep)[1]
@@ -3590,33 +3584,33 @@ def test_p13_aluguel_raio_e_quartos_max():
             # a página do anúncio grava descrição E CEP
             aid, _, _ = db.upsert_anuncio(b["id"], ads[0])
             pag = pagina_anuncio("Kitnet reformada perto de tudo, com armários.").replace("</html>", '<script>{"postalCode":"74000002"}</script></html>')
-            scheduler._sessao = OlxFalsa({"anuncio-": (200, pag)})
-            rodar(scheduler._preencher_descricoes(b))
+            olx._sessao = OlxFalsa({"anuncio-": (200, pag)})
+            monitor._preencher_descricoes(b)
             assert sql("SELECT cep, descricao FROM anuncios WHERE id=?", aid)[0][:1] == ("74000002",)
             assert db.obter_fila_pendente()[0]["cep"] == "74000002"
             assert db.obter_fila_pendente()[0]["estado"] == "go"      # sem o estado a fila não achava o bairro no cache
             # CEP lido com o serviço no limite: localizado numa rodada seguinte, e o anúncio reavaliado
-            rodar(avaliador.processar_fila(None))
+            avaliador.processar_fila(None)
             sql("UPDATE anuncios SET cep='74000009' WHERE id=?", aid)
             mapa_cep["74000009"] = (-10.3, -50.0)
             assert db.ceps_sem_coords(b["id"]) == ["74000009"]
-            rodar(scheduler._preencher_descricoes(b))
+            monitor._preencher_descricoes(b)
             assert db.ceps_sem_coords(b["id"]) == [] and sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == -1
-            rodar(avaliador.processar_fila(None))
+            avaliador.processar_fila(None)
             assert "raio de 8 km" in sql("SELECT motivo FROM analises WHERE anuncio_id=?", aid)[0][0]
         finally:
-            scheduler._geocodificar_cep_sinc = orig_cep
+            geo._consultar_cep = orig_cep
         assert any("medir a distância" in o for o in avaliar(item(ads[3]), [])["observacoes"])
         # mapa fora do ar: nada é gravado, o anúncio passa e a rodada segue
         def fora(consulta):
             raise OSError("sem rede")
-        scheduler._geocodificar_sinc = fora
+        geo._consultar_mapa = fora
         novo = _ap(lid=20, local="Cidade Alfa, Outro", rooms="1", aluguel=900)
-        rodar(scheduler._geocodificar(b, [novo]))
-        assert db.coords_local("go|cidade alfa|outro") is None and scheduler.filtrar_produtos(b, [novo])
+        geo._geocodificar(b, [novo])
+        assert db.coords_local("go|cidade alfa|outro") is None and olx.filtrar_produtos(b, [novo])
         _erros_de_log.clear()
     finally:
-        scheduler._geocodificar_sinc = orig
+        geo._consultar_mapa = orig
 
 
 def test_p13_coluna_nova_em_banco_ja_migrado():
@@ -3698,17 +3692,17 @@ def test_p13_cadastro_do_ibge():
     def fora(uf, cidade):
         chamadas.append((uf, cidade))
         raise OSError("sem rede")
-    scheduler._carregar_ibge_sinc = fora
-    rodar(scheduler._carregar_ibge(db.obter_busca(bid)))
+    geo._baixar_ibge = fora
+    geo._carregar_ibge(db.obter_busca(bid))
     assert chamadas == [("go", "Cidade Alfa")] and not sql("SELECT 1 FROM locais")
     _erros_de_log.clear()
     def ibge(uf, cidade):
         chamadas.append((uf, cidade))
         return [("mun:go|cidade alfa", None, None), ("cep:74000001", -10.01, -50.0), ("go|cidade alfa|bairro um", -10.02, -50.0)]
-    scheduler._carregar_ibge_sinc = ibge
+    geo._baixar_ibge = ibge
     db.salvar_coords("go|cidade alfa|bairro um", None, None)          # o mapa não conhecia: o IBGE preenche
-    rodar(scheduler._carregar_ibge(db.obter_busca(bid)))
-    rodar(scheduler._carregar_ibge(db.obter_busca(bid)))                # já carregado: não repete
+    geo._carregar_ibge(db.obter_busca(bid))
+    geo._carregar_ibge(db.obter_busca(bid))                # já carregado: não repete
     assert len(chamadas) == 2 and db.coords_local("cep:74000001") == (-10.01, -50.0)
     assert db.coords_local("go|cidade alfa|bairro um") == (-10.02, -50.0)
     assert sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == -1     # reavalia em silêncio
@@ -3719,25 +3713,32 @@ def test_p13_cadastro_do_ibge():
         z.writestr("123_CIDADE.csv", "COD;CEP;DSC_LOCALIDADE;LATITUDE;LONGITUDE\n1;74000001;BAIRRO UM;-10.0;-50.0\n"
                                      "2;74000001;BAIRRO UM;-10.2;-50.2\n3;74000002;SETOR ÁGUA;-11.0;-51.0\n4;74000003;X;;\n")
     class R:
-        def __init__(self, corpo=b"", js=None, texto=""):
-            self.content, self._js, self.text, self.headers = corpo, js, texto, {"content-length": str(len(corpo))}
+        def __init__(self, js=None, texto=""):
+            self._js, self.text = js, texto
         def json(self): return self._js
         def raise_for_status(self): pass
-        def iter_content(self, n): yield self.content
+    pedidos, limites = [], []
+    class Sessao:
+        def __init__(self, curl_options=None):
+            limites.append(curl_options)
         def __enter__(self): return self
         def __exit__(self, *a): pass
-    import requests
-    pedidos = []
-    def get(url, **kw):
-        pedidos.append(url)
-        if "localidades" in url:
-            return R(js=[{"id": 5200001, "nome": "Cidade Alfa"}, {"id": 5200002, "nome": "Vizinha do Sul"}])
-        return R(buf.getvalue()) if url.endswith(".zip") else R(texto='<a href="5200001_CIDADE_ALFA.zip">x</a>')
-    orig, requests.get = requests.get, get
+        def get(self, url, timeout=None, content_callback=None):
+            pedidos.append(url)
+            if "localidades" in url:
+                return R(js=[{"id": 5200001, "nome": "Cidade Alfa"}, {"id": 5200002, "nome": "Vizinha do Sul"}])
+            if url.endswith(".zip"):
+                for i in range(0, len(buf.getvalue()), 64):          # em pedaços, como chega da rede
+                    content_callback(buf.getvalue()[i:i + 64])
+                return R()
+            assert content_callback is None
+            return R(texto='<a href="5200001_CIDADE_ALFA.zip">x</a>')
+    orig, geo._sessao = geo._sessao, Sessao
     try:
-        linhas = dict((k, (la, lo)) for k, la, lo in scheduler_ibge_real("go", "cidade alfa"))
+        linhas = dict((k, (la, lo)) for k, la, lo in ibge_real("go", "cidade alfa"))
     finally:
-        requests.get = orig
+        geo._sessao = orig
+    assert limites == [{geo.CurlOpt.MAXFILESIZE_LARGE: geo.IBGE_MAX_MB << 20}], limites   # o limite de tamanho vai ao curl
     assert pedidos[1].endswith("/52_GO/") and pedidos[2].endswith("/52_GO/5200001_CIDADE_ALFA.zip"), pedidos
     assert linhas["mun:go|vizinha do sul"] == (None, None) and linhas["cep:74000002"] == (-11.0, -51.0)
     assert [round(x, 3) for x in linhas["cep:74000001"]] == [-10.1, -50.1] and "go|cidade alfa|setor agua" in linhas
@@ -3752,7 +3753,7 @@ def test_p13_modalidades_separadas_e_links():
     carro = criar(nome="civic", termo="civic", tipo="carro")
     ap = db.criar_busca({"nome": "aluguel centro", "tipo": "imovel", "termo": "", "estado": "go", "preco_max": 3000,
                          "filtros_extra": {"cidade": "Cidade Alfa"}})
-    r = tb.tratar_comando("/buscas")
+    r = tg.tratar_comando("/buscas")
     assert r.index("🛒 Produtos") < r.index("rtx 3090") < r.index("🚗 Carros") < r.index("civic") \
         < r.index("🏠 Imóveis") < r.index("aluguel centro"), r
     a1, _, _ = db.upsert_anuncio(placa, {"url": "https://x/placa-1", "titulo": "RTX 3090 Asus", "preco": 4000})
@@ -3760,25 +3761,25 @@ def test_p13_modalidades_separadas_e_links():
     a2, _, _ = db.upsert_anuncio(ap, _ap(lid=5, titulo="Apartamento 2 quartos amplo", aluguel=1800))
     db.atualizar_descricao(a2, ap, "Apartamento com armários, sala ampla e cozinha planejada, em prédio com elevador.")
     textos = []
-    notifier._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
-    rodar(avaliador.processar_fila(notifier))
+    tg._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
+    avaliador.processar_fila(tg)
     alug = next(t for t in textos if "Apartamento 2 quartos amplo" in t)
     assert alug.startswith("🏠 ALUGUEL · ") and 'href="https://go.olx.com.br/x/anuncio-5"' in alug, alug
     peca = next(t for t in textos if "RTX 3090 Asus" in t)
     assert "ALUGUEL" not in peca and 'href="https://x/placa-1"' in peca, peca
-    top = tb.tratar_comando("/top")
+    top = tg.tratar_comando("/top")
     assert top.index("🏆 <b>🛒 Produtos</b>") < top.index("RTX 3090 Asus") < top.index("🏆 <b>🏠 Imóveis</b>") \
         < top.index("Apartamento 2 quartos amplo"), top
     assert top.count("abrir anúncio</a>") == 2 and 'href="https://x/placa-1"' in top, top
     assert "R$ 2.400/mês" in top and "Bairro Um" in top, top             # imóvel: custo total e bairro
-    so_ap = tb.tratar_comando(f"/top {ap}")
+    so_ap = tg.tratar_comando(f"/top {ap}")
     assert "Produtos" not in so_ap and "🏠 Imóveis</b> — aluguel centro" in so_ap and "anuncio-5" in so_ap, so_ap
     # sem busca, 5 de CADA modalidade (uma enxurrada de aluguéis não esconde as peças)
     for i in range(8):
         aid, _, _ = db.upsert_anuncio(ap, _ap(lid=100 + i, titulo=f"Apartamento reformado {i}", aluguel=1500 + i))
         db.atualizar_descricao(aid, ap, f"Unidade {i}: apartamento reformado, com armários e garagem coberta para um carro.")
-    rodar(avaliador.processar_fila(None))
-    top = tb.tratar_comando("/top")
+    avaliador.processar_fila(None)
+    top = tg.tratar_comando("/top")
     assert "RTX 3090 Asus" in top and top.count("abrir anúncio</a>") == 6, top
 
 
@@ -3803,7 +3804,7 @@ def test_p14_metricas_por_modalidade():
         aid, _, _ = db.upsert_anuncio(ap, _ap(lid=600 + i, aluguel=alug, condominio=cond, size=area, local=local, iptu=""))
         db.atualizar_descricao(aid, ap, f"Apartamento {i} com armários, sala ampla e cozinha planejada. Prédio com elevador.")
         ids.append(aid)
-    rodar(avaliador.processar_fila(None))
+    avaliador.processar_fila(None)
     sql("UPDATE buscas SET ultimo_scan=datetime('now'), ultimo_scan_full=datetime('now')")   # varridas agora
     # ficha em colunas, só p/ imóvel aprovado
     f = dict(sql("SELECT * FROM imoveis WHERE anuncio_id=?", ids[0])[0])
@@ -3832,11 +3833,11 @@ def test_p14_metricas_por_modalidade():
     # /metricas: cada modalidade mostra as suas, com a variação quando há dias anteriores
     sql("INSERT INTO metricas_produto (busca_id, dia, ativos, novos, sumidos, alertas, boas, mediana_mercado) "
         "VALUES (?, date('now','-3 hours','-8 days'), 3, 0, 0, 0, 0, 5000)", placa)
-    t = tb.tratar_comando(f"/metricas {placa}")
+    t = tg.tratar_comando(f"/metricas {placa}")
     assert "Mercado (sem o teto): <b>R$ 6.000</b> (7 dias: +20%)" in t and "maior pechincha -42%" in t and "R$/m²" not in t, t
-    t = tb.tratar_comando(f"/metricas {ap}")
+    t = tg.tratar_comando(f"/metricas {ap}")
     assert "Custo mensal mediano: <b>R$ 2.300</b>" in t and "Bairros: Bairro Um 2 (R$ 2.100)" in t and "Mercado" not in t, t
-    assert "Uso:" in tb.tratar_comando("/metricas") and "não existe" in tb.tratar_comando("/metricas 999")
+    assert "Uso:" in tg.tratar_comando("/metricas") and "não existe" in tg.tratar_comando("/metricas 999")
     # anúncio que sai do ar entra em `encerrados` com o que durou e o quanto baixou
     db.upsert_anuncio(placa, {"url": "https://x/p-0", "list_id": 500, "preco": 3200, "titulo": "RTX 3090 24GB n0"})
     sql("UPDATE anuncios SET ultima_vez=datetime('now','-2 days','-1 hour'), primeira_vez=datetime('now','-12 days') "
@@ -3853,14 +3854,14 @@ def test_p14_metricas_por_modalidade():
     assert dict(sql("SELECT * FROM metricas_produto ORDER BY dia DESC")[0])["sumidos"] == 1
     r = db.resumo_encerrados(placa)
     assert (r["n"], r["baixaram"], round(r["queda_media_pct"], 1)) == (1, 1, 8.6), r
-    assert "Saíram do ar em 30 dias: 1" in tb.tratar_comando(f"/metricas {placa}")
+    assert "Saíram do ar em 30 dias: 1" in tg.tratar_comando(f"/metricas {placa}")
     # voltou a aparecer: não está mais encerrado
     db.upsert_anuncio(placa, {"url": "https://x/p-0", "list_id": 500, "preco": 3200, "titulo": "RTX 3090 24GB n0"})
     avaliador.registrar_metricas()
     assert [r["tipo"] for r in sql("SELECT tipo FROM encerrados")] == ["imovel"]
     # imóvel que deixa de ser aprovado perde a ficha; apagar a busca leva métricas e encerrados
     db.atualizar_busca(ap, {"filtros_extra": {"cidade": "Cidade Alfa", "quartos_min": 3}})
-    rodar(avaliador.processar_fila(None))
+    avaliador.processar_fila(None)
     assert sql("SELECT COUNT(*) FROM imoveis")[0][0] == 0
     db.deletar_busca(ap)
     assert not sql("SELECT 1 FROM metricas_imovel") and not sql("SELECT 1 FROM encerrados")
@@ -3869,8 +3870,8 @@ def test_p14_metricas_por_modalidade():
     chamadas = []
     orig, avaliador.registrar_metricas = avaliador.registrar_metricas, lambda: chamadas.append(1)
     try:
-        rodar(scheduler.ciclo())
-        rodar(scheduler.ciclo())
+        monitor.ciclo()
+        monitor.ciclo()
     finally:
         avaliador.registrar_metricas = orig
     assert chamadas == [1] and not sql("SELECT 1 FROM metricas_produto WHERE dia < date('now','-730 days')")
@@ -3887,7 +3888,7 @@ def test_p14_metricas_por_modalidade():
     for i, cat in enumerate(("Apartamentos", "Casas")):
         aid, _, _ = db.upsert_anuncio(ap2, _ap(lid=700 + i, aluguel=1500 + 100 * i, cat=cat))
         db.atualizar_descricao(aid, ap2, f"Imóvel {i} com armários, sala ampla, cozinha planejada e garagem coberta.")
-    rodar(avaliador.processar_fila(None))
+    avaliador.processar_fila(None)
     sql("UPDATE buscas SET ultimo_scan=datetime('now') WHERE id=?", ap2)
     avaliador.registrar_metricas()
     d = c.get("/api/anuncios?tipo=imovel", auth=("u", "p")).json()
@@ -4043,7 +4044,7 @@ def test_p15_auditoria_do_banco():
     orig, avaliador.registrar_metricas = avaliador.registrar_metricas, foto_instavel
     try:
         for _ in range(3):
-            rodar(scheduler.ciclo())
+            monitor.ciclo()
     finally:
         avaliador.registrar_metricas = orig
     assert chamadas == [1, 1], chamadas
@@ -4053,12 +4054,12 @@ def test_p15_edicao_durante_a_varredura():
     """Anúncio novo triado com a busca ANTIGA (editada no meio da rodada) é reavaliado."""
     novo_banco()
     bid = criar(nome="rtx", termo="rtx 3090")
-    async def raspa_e_edita(busca, fase):
+    def raspa_e_edita(busca, fase):
         db.atualizar_busca(bid, {"termo": "rtx 4090"})                    # o usuário trocou o termo agora
         return [{"url": "https://x/a-9800001", "list_id": 9800001, "titulo": "RTX 4090 24GB", "preco": 4000,
                  "local": "Campinas", "envio": "", "data_postagem": "", "imagem": "", "vendedor": "particular"}]
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspa_e_edita, _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca, monitor._preencher_descricoes = raspa_e_edita, _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
     aid = sql("SELECT id FROM anuncios")[0][0]
     assert sql("SELECT decisao FROM analises WHERE anuncio_id=?", aid)[0][0] != "APROVADO"   # triado pela regra velha
     assert [f["anuncio_id"] for f in db.obter_fila_pendente()] == [aid]                         # mas volta p/ a fila
@@ -4068,7 +4069,7 @@ def test_p16_anuncio_removido_da_olx():
     """Removido da OLX (a página responde 410): sai do painel na hora, fica só nas
     métricas, e a listagem atrasada da OLX não o traz de volta como novo."""
     novo_banco()
-    preencher = scheduler._preencher_descricoes          # o de verdade (o runner restaura após o teste)
+    preencher = monitor._preencher_descricoes          # o de verdade (o runner restaura após o teste)
     bid = criar(nome="rtx", termo="rtx 3090", preco_max=5000)
     an = lambda rec: {"decisao": "APROVADO", "resumo": "", "score": 8, "avaliacao_preco": "bom",
                       "recomendacao": rec, "motivo": ""}
@@ -4094,12 +4095,12 @@ def test_p16_anuncio_removido_da_olx():
     assert [c["id"] for c in db.para_conferir()] == [sumiu, boa_velha, expirado]   # o que engana no painel primeiro
     assert db.para_conferir(2) == db.para_conferir()[:2]
 
-    olx = OlxFalsa({"rtx-9900002": (410, ""), "rtx-9900004": (410, ""), "rtx-9900003": (200, "")})
-    scheduler._sessao = olx
+    falsa = OlxFalsa({"rtx-9900002": (410, ""), "rtx-9900004": (410, ""), "rtx-9900003": (200, "")})
+    olx._sessao = falsa
     db.salvar_analise(visto, an("COMPRAR"))
-    rodar(scheduler._conferir_no_ar())
+    monitor._conferir_no_ar()
     # 3 conferidos + o de controle (o visto por último), só cabeçalho
-    assert [p.split(" ")[0] for p in olx.pedidos] == ["HEAD"] * 4 and olx.pedidos[-1].endswith("rtx-9900001"), olx.pedidos
+    assert [p.split(" ")[0] for p in falsa.pedidos] == ["HEAD"] * 4 and falsa.pedidos[-1].endswith("rtx-9900001"), falsa.pedidos
     ids = {r[0] for r in sql("SELECT id FROM anuncios")}
     assert sumiu not in ids and expirado not in ids and {visto, boa_velha, descartado, conferido} <= ids
     assert not sql("SELECT 1 FROM analises WHERE anuncio_id IN (?, ?)", sumiu, expirado)       # saiu tudo junto
@@ -4117,34 +4118,34 @@ def test_p16_anuncio_removido_da_olx():
     assert sql("SELECT sumidos FROM metricas_produto")[0][0] >= 1
 
     # a listagem da OLX atrasa: o removido ainda vem nela, mas não volta como novo (nem alerta)
-    scheduler.raspar_busca = _fake_raspar([
+    monitor.raspar_busca = _fake_raspar([
         {"url": "https://sp.olx.com.br/x/rtx-9900002", "list_id": 9900002, "titulo": "RTX 3090 n9900002", "preco": 3900},
         {"url": "https://sp.olx.com.br/x/rtx-9900010", "list_id": 9900010, "titulo": "RTX 3090 24GB nova", "preco": 4100}])
-    scheduler._preencher_descricoes = _sem_espera
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor._preencher_descricoes = _sem_espera
+    monitor.processar_busca(db.obter_busca(bid))
     titulos = [r[0] for r in sql("SELECT titulo FROM anuncios")]
     assert "RTX 3090 n9900002" not in titulos and "RTX 3090 24GB nova" in titulos
     assert db.conhecidos(bid, [{"url": "https://sp.olx.com.br/x/rtx-9900002", "list_id": 9900002}])  # o monitor para nele
 
     # trava: se o anúncio de controle (visto agora) também der 410, a OLX está errada: nada é apagado
     sql("UPDATE anuncios SET ultima_vez=datetime('now','-20 hours'), verificado_em=NULL WHERE id=?", conferido)
-    scheduler._sessao = OlxFalsa({"rtx-99000": (410, "")})
-    rodar(scheduler._conferir_no_ar())
+    olx._sessao = OlxFalsa({"rtx-99000": (410, "")})
+    monitor._conferir_no_ar()
     assert conferido in {r[0] for r in sql("SELECT id FROM anuncios")} and not sql("SELECT 1 FROM encerrados WHERE anuncio_id=?", conferido)
     # bloqueio (403): pausa todas as leituras e não apaga nem marca nada
-    scheduler._sessao = OlxFalsa({"rtx-99000": (403, "")})
-    rodar(scheduler._conferir_no_ar())
-    assert scheduler._olx_pausa_ate > time.monotonic() and conferido in {r[0] for r in sql("SELECT id FROM anuncios")}
+    olx._sessao = OlxFalsa({"rtx-99000": (403, "")})
+    monitor._conferir_no_ar()
+    assert monitor._olx_pausa_ate > time.monotonic() and conferido in {r[0] for r in sql("SELECT id FROM anuncios")}
     assert sql("SELECT verificado_em FROM anuncios WHERE id=?", conferido)[0][0] is None
-    scheduler._olx_pausa_ate = 0.0
+    monitor._olx_pausa_ate = 0.0
 
     # descrição: a página deu 410 entre a listagem e a visita -> apagado (antes: baixada de novo a cada volta)
     sql("UPDATE anuncios SET ultima_vez=datetime('now') WHERE id=?", visto)
     novo_id = sql("SELECT id FROM anuncios WHERE titulo='RTX 3090 24GB nova'")[0][0]
-    olx = OlxFalsa({"rtx-9900010": (410, "")})
-    scheduler._sessao = olx
-    rodar(preencher(db.obter_busca(bid)))
-    assert "HTML https://sp.olx.com.br/x/rtx-9900010" in olx.pedidos and olx.pedidos[-1].startswith("HEAD "), olx.pedidos
+    falsa = OlxFalsa({"rtx-9900010": (410, "")})
+    olx._sessao = falsa
+    preencher(db.obter_busca(bid))
+    assert "HTML https://sp.olx.com.br/x/rtx-9900010" in falsa.pedidos and falsa.pedidos[-1].startswith("HEAD "), falsa.pedidos
     assert novo_id not in {r[0] for r in sql("SELECT id FROM anuncios")}
     assert sql("SELECT COUNT(*) FROM removidos WHERE busca_id=?", bid)[0][0] == 3
     # a faxina esquece a marca depois de 30 dias
@@ -4166,52 +4167,52 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     ids = [criar(nome=f"b{i}", termo=f"rtx 40{i}0") for i in range(4)]
     sql("UPDATE buscas SET proximo_scan=datetime('now', '-' || id || ' minutes')")   # todas vencidas
     feitas = []
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         feitas.append(busca["id"])
         return []
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
     # uma por volta, a mais atrasada primeiro; 4 buscas de 30 min caberiam a cada
     # 360 s, mas o teto da espera é PAUSA_ENTRE_BUSCAS
-    assert rodar(scheduler.ciclo(maximo=1)) == scheduler.PAUSA_ENTRE_BUSCAS and feitas == [ids[3]]
+    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS and feitas == [ids[3]]
     nova = criar(nome="nova", termo="rtx 5090")                  # criada no meio da fila
-    rodar(scheduler.ciclo(maximo=1))
+    monitor.ciclo(maximo=1)
     assert feitas == [ids[3], nova]
     db.forcar_scan(ids[3])                                       # "varrer agora"
-    rodar(scheduler.ciclo(maximo=1))
+    monitor.ciclo(maximo=1)
     db.pausar_busca(ids[0]); db.retomar_busca(ids[0])            # retomar
-    rodar(scheduler.ciclo(maximo=1))
+    monitor.ciclo(maximo=1)
     db.atualizar_busca(ids[3], {"termo": "rtx 4031"})            # edição que muda a varredura
-    rodar(scheduler.ciclo(maximo=1))
+    monitor.ciclo(maximo=1)
     assert feitas[2:] == [ids[3], ids[0], ids[3]], feitas
-    rodar(scheduler.ciclo(maximo=1)); rodar(scheduler.ciclo(maximo=1))
+    monitor.ciclo(maximo=1); monitor.ciclo(maximo=1)
     assert feitas[5:] == [ids[2], ids[1]] and not db.buscas_para_processar()
-    assert rodar(scheduler.ciclo(maximo=1)) == scheduler.PAUSA_ENTRE_BUSCAS      # nada vencido: espera cheia
+    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS      # nada vencido: espera cheia
     # sem `maximo` (testes, uso direto) a volta continua fazendo todas as vencidas
     sql("UPDATE buscas SET proximo_scan=NULL")
     feitas.clear()
-    rodar(scheduler.ciclo())
+    monitor.ciclo()
     assert sorted(feitas) == sorted(ids + [nova])
     # buscas demais: a espera encolhe p/ todas caberem em 80% do intervalo
     for i in range(115):
         criar(nome=f"c{i}", termo=f"modelo abc{i}")
     sql("UPDATE buscas SET proximo_scan=NULL")
-    assert rodar(scheduler.ciclo(maximo=1)) == 48 * 30 / 120
+    assert monitor.ciclo(maximo=1) == 48 * 30 / 120
     # o laço usa maximo=1 e dorme o que a volta devolveu
     esperas = []
     class Fim(Exception): pass
-    async def espera(seg):
+    def anota(seg):
         esperas.append(seg)
         if len(esperas) == 3:
             raise Fim
-    orig = scheduler.asyncio.sleep
-    scheduler.asyncio.sleep = espera
+    orig = espera.dormir
+    espera.dormir = anota
     feitas.clear()
     try:
-        rodar(scheduler.loop_scheduler())
+        monitor.laco()
     except Fim:
         pass
     finally:
-        scheduler.asyncio.sleep = orig
+        espera.dormir = orig
     # a cada volta sobra uma vencida a menos e a espera cresce junto
     assert len(feitas) == 3 and esperas == [48 * 30 / n for n in (119, 118, 117)], (feitas, esperas)
 
@@ -4234,60 +4235,60 @@ def test_p18_queda_com_telegram_fora_e_reenviada():
     e sai numa volta seguinte; recusa definitiva (4xx) e anúncio apagado não voltam."""
     novo_banco()
     bid = criar(preco_max=6000)
-    scheduler._preencher_descricoes = _sem_espera
+    monitor._preencher_descricoes = _sem_espera
     chamadas, no_ar, rede = [], [False], [True]
-    async def queda(busca, p, antigo, anuncio_id=None):
+    def queda(busca, p, antigo, anuncio_id=None):
         chamadas.append((anuncio_id, antigo, p["preco"]))
-        notifier.falha_de_rede = rede[0] and not no_ar[0]
+        tg._envio.falha_de_rede = rede[0] and not no_ar[0]
         return no_ar[0]
-    notifier.enviar_queda = queda
+    tg.enviar_queda = queda
     def leitura(preco):                       # o anúncio já alertado como boa opção aparece com outro preço
         if sql("SELECT 1 FROM anuncios"):
             db.salvar_analise(aid, _an18())
             db.marcar_notificado(aid)
             sql("DELETE FROM fila")
-        scheduler.raspar_busca = _fake_raspar([_placa18(1800001, preco)])
-        rodar(scheduler.processar_busca(db.obter_busca(bid)))
+        monitor.raspar_busca = _fake_raspar([_placa18(1800001, preco)])
+        monitor.processar_busca(db.obter_busca(bid))
     try:
         leitura(5000)
         aid = sql("SELECT id FROM anuncios")[0][0]
         leitura(4000)                                                  # caiu 20%, Telegram fora
-        assert chamadas == [(aid, 5000, 4000)] and len(scheduler._quedas_pendentes) == 1
-        rodar(scheduler.ciclo(maximo=1))                               # volta sem busca vencida: tenta de novo
-        assert len(chamadas) == 2 and len(scheduler._quedas_pendentes) == 1
+        assert chamadas == [(aid, 5000, 4000)] and len(monitor._quedas_pendentes) == 1
+        monitor.ciclo(maximo=1)                               # volta sem busca vencida: tenta de novo
+        assert len(chamadas) == 2 and len(monitor._quedas_pendentes) == 1
         leitura(3500)                                                  # caiu de novo: um aviso só, o mais novo
-        assert chamadas[-1] == (aid, 4000, 3500) and len(scheduler._quedas_pendentes) == 1
+        assert chamadas[-1] == (aid, 4000, 3500) and len(monitor._quedas_pendentes) == 1
         no_ar[0] = True                                                # Telegram voltou
-        rodar(scheduler.ciclo(maximo=1))
-        assert len(chamadas) == 4 and chamadas[-1] == (aid, 4000, 3500) and scheduler._quedas_pendentes == []
+        monitor.ciclo(maximo=1)
+        assert len(chamadas) == 4 and chamadas[-1] == (aid, 4000, 3500) and monitor._quedas_pendentes == []
         assert sql("SELECT notificado FROM anuncios")[0][0] == 1
-        rodar(scheduler.ciclo(maximo=1))
+        monitor.ciclo(maximo=1)
         assert len(chamadas) == 4                                      # enviado uma vez só
         no_ar[0], rede[0] = False, False                               # recusa definitiva (4xx): não volta
         leitura(3000)
-        assert len(chamadas) == 5 and scheduler._quedas_pendentes == []
+        assert len(chamadas) == 5 and monitor._quedas_pendentes == []
         rede[0] = True                                                 # pendente de anúncio que saiu do banco: sem aviso
         leitura(2500)
-        assert len(chamadas) == 6 and len(scheduler._quedas_pendentes) == 1
+        assert len(chamadas) == 6 and len(monitor._quedas_pendentes) == 1
         db.remover_anuncios([aid])
         no_ar[0] = True
-        rodar(scheduler.ciclo(maximo=1))
-        assert len(chamadas) == 6 and scheduler._quedas_pendentes == []
+        monitor.ciclo(maximo=1)
+        assert len(chamadas) == 6 and monitor._quedas_pendentes == []
         # aviso que dá exceção não fica na frente da lista derrubando as voltas seguintes
-        async def quebra(*a, **k):
+        def quebra(*a, **k):
             raise RuntimeError("aviso com defeito")
-        notifier.enviar_queda = quebra
+        tg.enviar_queda = quebra
         aid2, _, _ = db.upsert_anuncio(bid, _placa18(1800002, 4000))
         db.salvar_analise(aid2, _an18())
-        scheduler._quedas_pendentes.append((db.obter_busca(bid), aid2, _placa18(1800002, 3000), 4000))
+        monitor._quedas_pendentes.append((db.obter_busca(bid), aid2, _placa18(1800002, 3000), 4000))
         try:
-            rodar(scheduler.ciclo(maximo=1))
+            monitor.ciclo(maximo=1)
         except RuntimeError:
             pass
-        assert scheduler._quedas_pendentes == []
-        rodar(scheduler.ciclo(maximo=1))                               # a volta seguinte roda inteira
+        assert monitor._quedas_pendentes == []
+        monitor.ciclo(maximo=1)                               # a volta seguinte roda inteira
     finally:
-        scheduler._quedas_pendentes.clear()
+        monitor._quedas_pendentes.clear()
 
 
 def test_p18_conferencia_nao_repete_quem_respondeu():
@@ -4307,32 +4308,32 @@ def test_p18_conferencia_nao_repete_quem_respondeu():
     marcados = lambda: [r[0] for r in sql("SELECT id FROM anuncios WHERE verificado_em IS NOT NULL ORDER BY id")]
     assert [c["id"] for c in db.para_conferir()] == ids
     # 404 e 503: responderam; não são removidos (só o 410 é) nem conferidos de novo na volta seguinte
-    olx = OlxFalsa({"placa-1802001": (404, ""), "placa-1802002": (503, ""), "placa-1802003": (200, "")})
-    scheduler._sessao = olx
-    rodar(scheduler._conferir_no_ar()); rodar(scheduler._conferir_no_ar())
-    assert len(olx.pedidos) == 3 and marcados() == ids and db.para_conferir() == [], olx.pedidos
+    falsa = OlxFalsa({"placa-1802001": (404, ""), "placa-1802002": (503, ""), "placa-1802003": (200, "")})
+    olx._sessao = falsa
+    monitor._conferir_no_ar(); monitor._conferir_no_ar()
+    assert len(falsa.pedidos) == 3 and marcados() == ids and db.para_conferir() == [], falsa.pedidos
     assert sql("SELECT COUNT(*) FROM anuncios")[0][0] == 3
     # rede fora: para no 1º (os outros falhariam igual, 15 s cada) e ninguém é marcado
     class RedeFora(OlxFalsa):
-        async def head(self, url, timeout=None, allow_redirects=True):
+        def head(self, url, timeout=None, allow_redirects=True):
             self.pedidos.append("HEAD " + url)
             raise OSError("rede fora")
     sql("UPDATE anuncios SET verificado_em=NULL")
-    olx = RedeFora({})
-    scheduler._sessao = olx
-    rodar(scheduler._conferir_no_ar())
-    assert len(olx.pedidos) == 1 and marcados() == []
+    falsa = RedeFora({})
+    olx._sessao = falsa
+    monitor._conferir_no_ar()
+    assert len(falsa.pedidos) == 1 and marcados() == []
     # bloqueio (403) no meio: pausa as leituras, mas quem já respondeu fica marcado
-    olx = OlxFalsa({"placa-1802002": (403, "")})
-    scheduler._sessao = olx
-    rodar(scheduler._conferir_no_ar())
-    assert len(olx.pedidos) == 2 and marcados() == ids[:1] and scheduler._olx_pausa_ate > time.monotonic()
-    scheduler._olx_pausa_ate = 0.0
+    falsa = OlxFalsa({"placa-1802002": (403, "")})
+    olx._sessao = falsa
+    monitor._conferir_no_ar()
+    assert len(falsa.pedidos) == 2 and marcados() == ids[:1] and monitor._olx_pausa_ate > time.monotonic()
+    monitor._olx_pausa_ate = 0.0
     # 410 continua removendo (com o anúncio de controle no ar)
     sql("UPDATE anuncios SET verificado_em=NULL")
     sql("UPDATE anuncios SET ultima_vez=datetime('now') WHERE id=?", ids[2])        # o de controle
-    scheduler._sessao = OlxFalsa({"placa-1802001": (410, "")})
-    rodar(scheduler._conferir_no_ar())
+    olx._sessao = OlxFalsa({"placa-1802001": (410, "")})
+    monitor._conferir_no_ar()
     assert [r[0] for r in sql("SELECT id FROM anuncios ORDER BY id")] == ids[1:] and marcados() == ids[1:2]
 
 
@@ -4343,39 +4344,39 @@ def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
     O veredito é o do avaliador de verdade: se o texto do motivo mudar, isto avisa."""
     novo_banco()
     bid = criar(preco_max=7000)
-    scheduler._preencher_descricoes = _sem_espera
+    monitor._preencher_descricoes = _sem_espera
     defeito = "Placa com defeito, não liga e não dá vídeo. Vendo no estado, para retirada de peças."
     quedas = []
-    async def queda(busca, p, antigo, anuncio_id=None):
+    def queda(busca, p, antigo, anuncio_id=None):
         quedas.append((p["list_id"], antigo, p["preco"]))
         return True
-    notifier.enviar_queda = queda
-    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 6700), _placa18(1803002, 6700, defeito),
+    tg.enviar_queda = queda
+    monitor.raspar_busca = _fake_raspar([_placa18(1803001, 6700), _placa18(1803002, 6700, defeito),
                                            _placa18(1803003, 6800, "Placa em perfeito estado. Preço fixo, não aceito propostas.")])
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     # mais de 10% acima do teto nem é coletado: o teto só "descarta" quem já estava no banco
     # quando o usuário o baixou (7.000 -> 6.000 deixa os três 12-13% acima)
     db.atualizar_busca(bid, {"preco_max": 6000})
-    rodar(avaliador.processar_fila(None))
+    avaliador.processar_fila(None)
     vistos = {r["url"][-7:]: dict(r) for r in sql(
         "SELECT a.url, an.decisao, an.recomendacao, an.motivo FROM anuncios a JOIN analises an ON an.anuncio_id = a.id")}
     assert all((v["decisao"], v["recomendacao"]) == ("APROVADO", "IGNORAR") for v in vistos.values()), vistos
-    assert scheduler._SO_TETO.fullmatch(vistos["1803001"]["motivo"]) and scheduler._SO_TETO.fullmatch(vistos["1803003"]["motivo"])
-    assert "problema grave" in vistos["1803002"]["motivo"] and not scheduler._SO_TETO.fullmatch(vistos["1803002"]["motivo"])
-    scheduler.raspar_busca = _fake_raspar([_placa18(1803001, 5900), _placa18(1803002, 5900, defeito),
+    assert monitor._SO_TETO.fullmatch(vistos["1803001"]["motivo"]) and monitor._SO_TETO.fullmatch(vistos["1803003"]["motivo"])
+    assert "problema grave" in vistos["1803002"]["motivo"] and not monitor._SO_TETO.fullmatch(vistos["1803002"]["motivo"])
+    monitor.raspar_busca = _fake_raspar([_placa18(1803001, 5900), _placa18(1803002, 5900, defeito),
                                            _placa18(1803003, 5950)])
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     assert quedas == [(1803001, 6700, 5900), (1803003, 6800, 5950)], quedas
     assert sql("SELECT notificado FROM anuncios WHERE url LIKE '%1803002'")[0][0] == 0   # o do defeito: sem aviso...
-    rodar(avaliador.processar_fila(None))                                              # ...e a avaliação segue dizendo não
+    avaliador.processar_fila(None)                                              # ...e a avaliação segue dizendo não
     assert sql("SELECT an.recomendacao FROM analises an JOIN anuncios a ON a.id = an.anuncio_id "
                "WHERE a.url LIKE '%1803002'")[0][0] == "IGNORAR"
     # quem já era opção acima do teto (VER: até 10% acima) continua avisando ao cruzar
     aid = sql("SELECT id FROM anuncios WHERE url LIKE '%1803002'")[0][0]
     db.salvar_analise(aid, _an18("VER", "2% acima do seu teto"))
     sql("UPDATE anuncios SET preco=6100 WHERE id=?", aid)
-    scheduler.raspar_busca = _fake_raspar([_placa18(1803002, 6000, defeito)])           # 6.100 -> 6.000: cruzou
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.raspar_busca = _fake_raspar([_placa18(1803002, 6000, defeito)])           # 6.100 -> 6.000: cruzou
+    monitor.processar_busca(db.obter_busca(bid))
     assert quedas[-1] == (1803002, 6100, 6000) and len(quedas) == 3
 
 
@@ -4387,23 +4388,23 @@ def test_p18_busca_em_monitor_com_resultado_vazio_conclui_o_full():
     novo_banco()
     bid = criar()
     fases = []
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         fases.append(fase)
         return list(resultado)
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
     resultado = []
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     b = db.obter_busca(bid)
     assert (b["fase"], b["ultimo_scan_full"]) == ("scan", None)        # busca nova sem resultado: segue em scan
     resultado = [_placa18(1804001, 4000)]
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     assert db.obter_busca(bid)["fase"] == "monitor"
     sql("UPDATE buscas SET ultimo_scan_full=datetime('now','-2 days')")
     resultado = []                                                     # o anúncio foi vendido: a busca ficou vazia
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     assert fases[-1] == "scan" and not db.full_scan_vencido(bid)
     assert sql("SELECT ultimo_scan_full >= datetime('now','-1 minute') FROM buscas")[0][0] == 1
-    rodar(scheduler.processar_busca(db.obter_busca(bid)))
+    monitor.processar_busca(db.obter_busca(bid))
     assert fases[-1] == "monitor" and db.obter_busca(bid)["fase"] == "monitor"   # não refaz o full no intervalo seguinte
 
 
@@ -4479,22 +4480,22 @@ def test_p18_foto_com_rede_fora_nao_tenta_o_texto():
     chamadas, rede_fora = [], [True]
     def post(metodo, dados, timeout):
         chamadas.append(metodo)
-        notifier.falha_de_rede = rede_fora[0]
+        tg._envio.falha_de_rede = rede_fora[0]
         return False
-    notifier._post = post
+    tg._post = post
     try:
-        assert rodar(notifier._enviar_com_foto("legenda", "https://i/1.jpg", 1)) is False
-        assert chamadas == ["sendPhoto"] and notifier.falha_de_rede
+        assert tg._enviar_com_foto("legenda", "https://i/1.jpg", 1) is False
+        assert chamadas == ["sendPhoto"] and tg.falha_de_rede()
         rede_fora[0] = False                                             # 400 na foto: manda o texto
         chamadas.clear()
-        rodar(notifier._enviar_com_foto("legenda", "https://i/1.jpg", 1))
+        tg._enviar_com_foto("legenda", "https://i/1.jpg", 1)
         assert chamadas == ["sendPhoto", "sendMessage"]
-        notifier.falha_de_rede = True                                    # sobra do envio anterior; anúncio sem foto
+        tg._envio.falha_de_rede = True                                    # sobra do envio anterior; anúncio sem foto
         chamadas.clear()
-        rodar(notifier._enviar_com_foto("legenda", "", 1))
+        tg._enviar_com_foto("legenda", "", 1)
         assert chamadas == ["sendMessage"]
     finally:
-        notifier.falha_de_rede = False
+        tg._envio.falha_de_rede = False
 
 
 def test_p18_grafico_vem_do_proprio_painel():
@@ -4522,10 +4523,10 @@ def test_p18_add_nao_cria_imovel_e_painel_recebe_o_que_le():
     import re
     novo_banco()
     for cmd in ("/add casa tipo=imovel estado=go", "/add casa estado=go categoria=imovel"):
-        assert "/addaluguel" in tb.tratar_comando(cmd), cmd
+        assert "/addaluguel" in tg.tratar_comando(cmd), cmd
     assert not db.listar_buscas()
-    assert "criada" in tb.tratar_comando("/addaluguel estado=go cidade=goiania quartos=2 max=2000")
-    assert "criada" in tb.tratar_comando("/add rtx 3090 max=6000")
+    assert "criada" in tg.tratar_comando("/addaluguel estado=go cidade=goiania quartos=2 max=2000")
+    assert "criada" in tg.tratar_comando("/add rtx 3090 max=6000")
     c, A = cliente(), ("u", "p")
     js = (Path(painel.FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
     bid = db.listar_buscas()[0]["id"]
@@ -4894,7 +4895,7 @@ def test_p19_fila_relida_por_lote():
         return ler(limite)
     db.obter_fila_pendente, n = lendo, NotifierFalso()
     try:
-        rodar(avaliador.processar_fila(n))
+        avaliador.processar_fila(n)
     finally:
         db.obter_fila_pendente = ler
     assert set(leituras) == {200} and len(leituras) == 4, leituras           # 200 + 200 + 50 + vazia
@@ -4908,7 +4909,7 @@ def test_p19_fila_relida_por_lote():
     db.atualizar_busca(bid, {"termo": "rtx 3090"})
     assert db.tamanho_fila() == 250
     n = NotifierFalso()
-    rodar(avaliador.processar_fila(n))
+    avaliador.processar_fila(n)
     assert len(n.enviados) == avaliador.MAX_ALERTAS and len(set(n.enviados)) == avaliador.MAX_ALERTAS, n.enviados
     assert [(r["n"], r["comprar"], r["alertas"], r["sem_alerta"]) for r in n.resumos] == [(250, 250, 5, 245)], n.resumos
     assert sql("SELECT COUNT(*) FROM anuncios WHERE notificado=1")[0][0] == 5
@@ -4917,9 +4918,10 @@ def test_p19_fila_relida_por_lote():
     sql("UPDATE anuncios SET notificado=0")
     db.reenfileirar_busca(bid)
     class Fora(NotifierFalso):
-        falha_de_rede = True
+        def falha_de_rede(self):
+            return True
     fora = Fora(aceita=False)
-    rodar(avaliador.processar_fila(fora))
+    avaliador.processar_fila(fora)
     assert len(fora.enviados) == 1 and db.tamanho_fila() == 250, (fora.enviados, db.tamanho_fila())   # 1 tentativa; todos esperam
 
     # quem falha fica na fila (tentativas+1) e NÃO prende a passada num laço
@@ -4933,7 +4935,7 @@ def test_p19_fila_relida_por_lote():
         return real(item, comps, modelo)
     avaliador.avaliar = quebra
     try:
-        rodar(avaliador.processar_fila(None))
+        avaliador.processar_fila(None)
     finally:
         avaliador.avaliar = real
     assert len(chamadas) == 250 and db.tamanho_fila() == 3, (len(chamadas), db.tamanho_fila())     # cada um 1 vez só
@@ -4981,7 +4983,7 @@ def test_p20_ate_10_por_cento_acima_do_teto_avisa_com_nota_pior():
     # +11%: fora, sem alerta, com o motivo que o aviso "ENTROU NO SEU TETO" reconhece
     assert (mais11["recomendacao"], mais11["alerta"], mais11["avaliacao_preco"], mais11["acima_do_teto"]) == \
         ("IGNORAR", "", "caro", 0), mais11
-    assert mais11["motivo"] == "11% acima do seu teto de R$ 2.000" and scheduler._SO_TETO.fullmatch(mais11["motivo"])
+    assert mais11["motivo"] == "11% acima do seu teto de R$ 2.000" and monitor._SO_TETO.fullmatch(mais11["motivo"])
     assert mais11["referencia"] == "teto" and "(+11% vs seu teto)" in mais11["resumo"], mais11
     # "aceito proposta" não decide mais nada: é um ponto a favor (e "valor fixo", uma observação)
     prop, fixo = _p20(2140, descricao=_DESC20 + " Aceito proposta."), _p20(2140, descricao=_DESC20 + " Valor fixo.")
@@ -5059,22 +5061,22 @@ def test_p20_imovel_acima_do_teto_pelo_custo_total():
 def test_p20_alerta_e_painel_dizem_acima_do_teto():
     """O alerta do Telegram traz "⬆️ N% acima do seu teto" na linha do preço e o rótulo
     de preço; o /top e a análise antiga ("negociavel") não quebram."""
-    textos, foto = [], notifier._enviar_foto
-    notifier._enviar_foto = lambda *a, **k: False
-    notifier._enviar = lambda t, b=None: textos.append(t) or True
+    textos, foto = [], tg._enviar_foto
+    tg._enviar_foto = lambda *a, **k: False
+    tg._enviar = lambda t, b=None: textos.append(t) or True
     try:
         base = {"preco_max": 2000, "titulo": "RTX 3060 12GB Galax", "termo": "rtx 3060"}
-        rodar(notifier.enviar_resultado({**base, "preco": 2060}, _p20(2060)))                    # mercado medido
-        rodar(notifier.enviar_resultado({**base, "preco": 2140}, _p20(2140, mercado=0)))         # só o teto
-        rodar(notifier.enviar_resultado({**base, "preco": 2000}, _p20(2000)))
+        tg.enviar_resultado({**base, "preco": 2060}, _p20(2060))                    # mercado medido
+        tg.enviar_resultado({**base, "preco": 2140}, _p20(2140, mercado=0))         # só o teto
+        tg.enviar_resultado({**base, "preco": 2000}, _p20(2000))
         velha = {**_p20(2060), "avaliacao_preco": "negociavel", "acima_do_teto": 0}             # gravada pela regra antiga
-        rodar(notifier.enviar_resultado({**base, "preco": 2060}, velha))
+        tg.enviar_resultado({**base, "preco": 2060}, velha)
         desc = "Apartamento de 2 quartos com armários, sala ampla e uma vaga de garagem coberta. Prédio com elevador."
         ap = {**_BUSCA_AP, "anuncio_id": 1, "busca_id": 1, "nome": "aluguel", "instrucoes": "", "criterios_inclusao": [],
               "criterios_exclusao": [], **_ap(aluguel=2500), "descricao": desc, "mercado": ""}
-        rodar(notifier.enviar_resultado(ap, avaliar(ap, [])))
+        tg.enviar_resultado(ap, avaliar(ap, []))
     finally:
-        notifier._enviar_foto = foto
+        tg._enviar_foto = foto
     assert "🟢 <b>COMPRAR</b>" in textos[0] and "💰 R$ 2.060 (-31% vs mercado) · ⬆️ 3% acima do seu teto" in textos[0], textos[0]
     assert "💲 ⬆️ Acima do seu teto — nota menor por ser mais caro" in textos[0] and "• ⬆️ 3% acima do seu teto de R$ 2.000" in textos[0]
     assert "VALE NEGOCIAR" in textos[1] and "💰 R$ 2.140 · ⬆️ 7% acima do seu teto" in textos[1] and "vs seu teto" not in textos[1], textos[1]
@@ -5082,37 +5084,37 @@ def test_p20_alerta_e_painel_dizem_acima_do_teto():
     assert "💲 ⬆️ Acima do seu teto" in textos[3], textos[3]
     assert "🏠 ALUGUEL · 🏠 <b>NOVO NO SEU FILTRO</b>" in textos[4] and "💰 R$ 3.100/mês" in textos[4] and \
         "· ⬆️ 3% acima do seu teto" in textos[4] and "💲 ⬆️ Acima do seu teto" in textos[4], textos[4]
-    assert tb._PRECO_TXT["acima_teto"] == tb._PRECO_TXT["negociavel"] == "acima do teto"
+    assert tg._PRECO_TXT["acima_teto"] == tg._PRECO_TXT["negociavel"] == "acima do teto"
     # painel: o cartão troca o "% vs mercado" pelo rótulo do teto, com o percentual do motivo
-    js = (Path(scheduler.__file__).parent / "frontend" / "app.js").read_text()
+    js = (Path(painel.__file__).parent / "frontend" / "app.js").read_text()
     assert 'a.avaliacao_preco === "acima_teto"' in js and "% acima do seu teto/" in js and "acima do teto</span>" in js
 
 
 def test_p20_coleta_ate_10_por_cento_e_avisa():
     """Ponta a ponta: a URL pede até teto+10%, o pós-filtro corta o resto, e o
     anúncio 3% acima é avisado sem "aceito proposta" — com o aviso no texto."""
-    assert "&pe=2200" in scheduler._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1)
-    assert "pe=" not in scheduler._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1, teto=False)     # medição do mercado
-    passa = [p["preco"] for p in scheduler.filtrar_produtos({"preco_max": 2000}, [{"preco": v} for v in (0, 1900, 2000, 2200, 2201, 2300)])]
+    assert "&pe=2200" in olx._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1)
+    assert "pe=" not in olx._montar_url({"termo": "rtx 3060", "preco_max": 2000}, 1, teto=False)     # medição do mercado
+    passa = [p["preco"] for p in olx.filtrar_produtos({"preco_max": 2000}, [{"preco": v} for v in (0, 1900, 2000, 2200, 2201, 2300)])]
     assert passa == [0, 1900, 2000, 2200], passa
-    assert "&pe=3300" in scheduler._montar_url({"tipo": "imovel", "estado": "go", "termo": "", "preco_max": 3000,
+    assert "&pe=3300" in olx._montar_url({"tipo": "imovel", "estado": "go", "termo": "", "preco_max": 3000,
                                                 "filtros_extra": {"cidade": "Cidade Alfa"}}, 1)
     novo_banco()
     bid = criar(termo="rtx 3060", preco_max=2000)
     db.salvar_mercado(bid, {"n": 50, "mediana": 3000, "variantes": {}})
     sql("UPDATE buscas SET criado_em=datetime('now','-3 days'), ultimo_scan_full=datetime('now')")
-    scheduler._preencher_descricoes = _sem_espera
-    scheduler.raspar_busca = _fake_raspar([
+    monitor._preencher_descricoes = _sem_espera
+    monitor.raspar_busca = _fake_raspar([
         {"url": f"https://sp.olx.com.br/x/placa-{2000000 + v}", "list_id": 2000000 + v, "titulo": "RTX 3060 12GB Galax", "preco": v,
          "descricao": _DESC20, "local": f"Cidade {v}", "vendedor": "particular", "envio": "sem_envio"} for v in (2060, 2200, 2250)])
     textos = []
-    notifier._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
-    notifier.TOKEN, notifier.CHAT_ID = "t", "1"
+    tg._post = lambda metodo, dados, timeout: bool(textos.append(dados.get("caption") or dados.get("text"))) or True
+    tg.TOKEN, tg.CHAT_ID = "t", "1"
     try:
-        rodar(scheduler.processar_busca(db.obter_busca(bid)))
-        rodar(avaliador.processar_fila(notifier))
+        monitor.processar_busca(db.obter_busca(bid))
+        avaliador.processar_fila(tg)
     finally:
-        notifier.CHAT_ID = ""
+        tg.CHAT_ID = ""
     vistos = {r["preco"]: (r["notificado"], r["recomendacao"], r["alerta"], r["avaliacao_preco"]) for r in sql(
         "SELECT a.preco, a.notificado, an.recomendacao, an.alerta, an.avaliacao_preco FROM anuncios a JOIN analises an ON an.anuncio_id = a.id")}
     assert vistos == {2060: (1, "COMPRAR", "comprar", "acima_teto"), 2200: (1, "VER", "negociar", "acima_teto")}, vistos   # 2.250 nem entra
@@ -5120,7 +5122,7 @@ def test_p20_coleta_ate_10_por_cento_e_avisa():
     assert len(alertas) == 2 and "⬆️ 3% acima do seu teto" in alertas[0] and "⬆️ 10% acima do seu teto" in alertas[1], alertas
     # a listagem do painel e o /top leem o rótulo novo
     assert {a["avaliacao_preco"] for a in db.anuncios_ativos("produto")} == {"acima_teto"}
-    assert "(acima do teto)" in tb.tratar_comando("/top")
+    assert "(acima do teto)" in tg.tratar_comando("/top")
 
 
 # ── P21: painel sem framework ────────────────
@@ -5450,7 +5452,7 @@ def test_p21_contador_de_versao():
     painel.evento({"tipo": "busca_status", "busca_id": 800})
     s2 = le()
     assert s2["novidades"]["800"] == s2["versao"] - 1 and s2["novidades"]["700"] == s1["versao"]
-    # seguro p/ threads: scheduler, avaliador e painel contam ao mesmo tempo
+    # seguro p/ threads: monitor, avaliador e painel contam ao mesmo tempo
     def rajada():
         for _ in range(2000):
             painel.evento({"tipo": "avaliado", "busca_id": 900})
@@ -5461,14 +5463,14 @@ def test_p21_contador_de_versao():
         t.join()
     s3 = le()
     assert s3["versao"] == s2["versao"] + 16000 and s3["novidades"]["900"] == s3["versao"]
-    # scheduler e avaliador avisam pelo mesmo contador
-    scheduler.set_broadcast(painel.evento); avaliador.set_broadcast(painel.evento)
+    # monitor e avaliador avisam pelo mesmo contador
+    monitor.set_broadcast(painel.evento); avaliador.set_broadcast(painel.evento)
     try:
-        scheduler._broadcast({"tipo": "busca_concluida", "busca_id": 1000})
+        monitor._broadcast({"tipo": "busca_concluida", "busca_id": 1000})
         avaliador._broadcast({"tipo": "avaliado", "busca_id": 1001})
     finally:
-        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
-    scheduler._broadcast({"tipo": "busca_concluida", "busca_id": 1002})         # sem painel (testes, scripts): não explode
+        monitor.set_broadcast(None); avaliador.set_broadcast(None)
+    monitor._broadcast({"tipo": "busca_concluida", "busca_id": 1002})         # sem painel (testes, scripts): não explode
     s4 = le()
     assert (s4["versao"], s4["novidades"]["1000"], s4["novidades"]["1001"]) == (s3["versao"] + 2, s3["versao"] + 1, s3["versao"] + 2)
     assert "1002" not in s4["novidades"]
@@ -5481,33 +5483,32 @@ def test_p21_contador_de_versao():
     assert "mostrar(" not in corpo and "navegar(" not in corpo and "innerHTML" not in corpo
 
 
-def test_p21_scheduler_em_thread_junto_com_o_painel():
-    """Antes tudo rodava num só laço asyncio (nada acontecia "ao mesmo tempo"). Agora
-    o scheduler e o painel são threads: varrer, avaliar e gravar enquanto o painel lê
+def test_p21_monitor_em_thread_junto_com_o_painel():
+    """O monitor e o painel são threads: varrer, avaliar e gravar enquanto o painel lê
     e escreve não pode dar "database is locked" nem derrubar nenhum dos dois."""
     import main
     novo_banco()
     ids = [criar(nome=f"b{i}", termo="rtx 3090", preco_max=6000) for i in range(8)]     # uma por cliente
     serie = [0]
-    async def raspar(busca, fase):
+    def raspar(busca, fase):
         serie[0] += 1
-        return [scheduler._mapear_flight_ad(anuncio_olx(busca["id"] * 100_000 + serie[0] * 10 + k, f"RTX 3090 Asus {serie[0]}-{k}",
+        return [olx._mapear_flight_ad(anuncio_olx(busca["id"] * 100_000 + serie[0] * 10 + k, f"RTX 3090 Asus {serie[0]}-{k}",
                                                          3500 + k)) for k in range(3)]
     fim, voltas, erros_log = threading.Event(), [0], []
-    ciclo_real = scheduler.ciclo
-    async def ciclo(maximo=None):
+    ciclo_real = monitor.ciclo
+    def ciclo(maximo=None):
         if fim.is_set():
-            raise SystemExit                            # encerra a thread do scheduler (o laço só engole Exception)
+            raise espera.Encerrar                       # encerra a thread do monitor (o laço só engole Exception)
         voltas[0] += 1
-        await _sleep_real(0.002)
-        return await ciclo_real(maximo=maximo)
+        time.sleep(0.002)
+        return ciclo_real(maximo=maximo)
     h = logging.Handler(level=logging.ERROR); h.emit = lambda rec: erros_log.append(rec.getMessage())
     logging.getLogger().addHandler(h)
-    orig = (scheduler.ciclo, main._watchdog)
-    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
-    scheduler._sessao = OlxFalsa({})
-    scheduler.ciclo, main._watchdog = ciclo, lambda: fim.wait(60)
-    notifier.alertar = lambda *a, **k: True
+    orig = monitor.ciclo
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
+    olx._sessao = OlxFalsa({})
+    monitor.ciclo = ciclo
+    tg.alertar = lambda *a, **k: True
     v0 = painel.versao
     erros, feitos = [], [0]
     try:
@@ -5545,35 +5546,46 @@ def test_p21_scheduler_em_thread_junto_com_o_painel():
             for t in threads:
                 t.join(10)
     finally:
-        scheduler.ciclo, main._watchdog = orig
-        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
+        monitor.ciclo = orig
+        monitor.set_broadcast(None); avaliador.set_broadcast(None)
         logging.getLogger().removeHandler(h)
     assert not erros and feitos[0] >= 8, (erros[:3], feitos)
-    assert not erros_log, erros_log[:3]                      # nem "Erro no loop do scheduler", nem erro do painel
+    assert not erros_log, erros_log[:3]                      # nem "Erro no laço do monitor", nem erro do painel
     assert not any(t.is_alive() for t in threads)
-    assert voltas[0] > 5 and serie[0] >= 8, (voltas, serie)   # o scheduler varreu de verdade enquanto isso
+    assert voltas[0] > 5 and serie[0] >= 8, (voltas, serie)   # o monitor varreu de verdade enquanto isso
     n = sql("SELECT COUNT(*) FROM anuncios")[0][0]
     assert n == serie[0] * 3 and sql("SELECT COUNT(*) FROM analises")[0][0] > 0, (n, serie)
-    # os eventos do scheduler e do avaliador (outra thread) chegaram ao contador que o navegador lê
+    # os eventos do monitor e do avaliador (outra thread) chegaram ao contador que o navegador lê
     assert status["versao"] > v0 and set(status["novidades"]) & {str(i) for i in ids}, status
 
 
 def test_p21_sem_framework():
-    """Só biblioteca padrão + curl_cffi (e requests, por ora): nada importa os pacotes que saíram."""
+    """Só biblioteca padrão + curl_cffi: nada importa os pacotes que saíram."""
     import sys
     import main  # noqa: F401
-    fora = {"fastapi", "starlette", "uvicorn", "pydantic", "pydantic_core", "websockets", "httpx"}
+    fora = {"fastapi", "starlette", "uvicorn", "pydantic", "pydantic_core", "websockets", "httpx",
+            "requests", "urllib3"}
     assert not fora & {m.split(".")[0] for m in sys.modules}, fora & {m.split(".")[0] for m in sys.modules}
     pasta = Path(__file__).parent
     pacotes = {l.split("==")[0].strip() for l in (pasta / "requirements.txt").read_text().splitlines()
                if l.strip() and not l.startswith("#")}
-    assert pacotes == {"requests", "curl_cffi", "tzdata"}, pacotes
+    assert pacotes == {"curl_cffi", "tzdata"}, pacotes
     assert not (pasta / "models.py").exists()
-    # validacao.py é puro: importa só a biblioteca padrão e não conhece banco nem rede
     import ast
-    mods = {n.names[0].name if isinstance(n, ast.Import) else n.module
-            for n in ast.walk(ast.parse((pasta / "validacao.py").read_text(encoding="utf-8")))
-            if isinstance(n, (ast.Import, ast.ImportFrom))}
+    importa = lambda arq: {n.names[0].name if isinstance(n, ast.Import) else n.module
+                           for n in ast.walk(ast.parse((pasta / arq).read_text(encoding="utf-8")))
+                           if isinstance(n, (ast.Import, ast.ImportFrom))}
+    # tudo síncrono e uma pilha HTTP só (o curl_cffi usa asyncio por dentro: por isso a
+    # conferência é no código do projeto, não no sys.modules)
+    modulos = sorted(a.name for a in pasta.glob("*.py"))
+    assert modulos == ["avaliador.py", "banco.py", "espera.py", "geo.py", "main.py", "monitor.py", "olx.py",
+                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "validacao.py"], modulos
+    for arq in modulos:
+        assert not importa(arq) & {"asyncio", "requests", "urllib3", "aiohttp"}, (arq, importa(arq))
+    for arq in modulos:
+        assert "async def" not in (pasta / arq).read_text(encoding="utf-8").replace('"async def"', ""), arq
+    # validacao.py é puro: importa só a biblioteca padrão e não conhece banco nem rede
+    mods = importa("validacao.py")
     assert mods == {"copy", "json", "re", "unicodedata", "zoneinfo"}, mods
 
 
@@ -5586,11 +5598,11 @@ if __name__ == "__main__":
         if so and f"_{so}_" not in nome:
             continue
         estado = [(m, k, getattr(m, k)) for m, ks in (
-            (scheduler, ("raspar_busca", "_preencher_descricoes", "_sessao", "processar_busca",
-                        "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_canario_proximo",
-                        "_carregar_ibge_sinc", "_geocodificar_sinc", "_geocodificar_cep_sinc")),
-            (notifier, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "falha_de_rede")),
-            (tb, ("_enviar", "_post", "TOKEN", "CHAT_ID"))) for k in ks]
+            (monitor, ("raspar_busca", "_preencher_descricoes", "processar_busca",
+                      "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_canario_proximo")),
+            (olx, ("_sessao",)),
+            (geo, ("_baixar_ibge", "_consultar_mapa", "_consultar_cep")),
+            (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID"))) for k in ks]
         try:
             _erros_de_log.clear()
             assert db.DB_PATH.resolve() != _BANCO_REAL, "teste apontando p/ o banco REAL"
@@ -5605,5 +5617,6 @@ if __name__ == "__main__":
         finally:
             for m, k, v in estado:
                 setattr(m, k, v)
+            tg._envio.falha_de_rede = False
     print(f"=> {'TUDO OK' if not falhas else f'{falhas} FALHA(S)'}")
     raise SystemExit(1 if falhas else 0)

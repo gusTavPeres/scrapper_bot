@@ -10,15 +10,15 @@ Texto negado não conta: "sem defeito", "nunca foi usada em mineração".
 Limite: instruções livres viram palavras-chave ("só com X" exige, "prefiro X"
 pontua); números ("acima de 2015") ficam p/ as opções ano=/km=/min=/max=.
 """
-import asyncio
 import json
 import logging
 import re
 import statistics
+import threading
 import unicodedata
 from datetime import datetime
 
-import database as db
+import banco as db
 from validacao import FUSO, avaliacao
 
 logger = logging.getLogger(__name__)
@@ -702,7 +702,7 @@ def _brl(v: float) -> str:
 
 # ── MERCADO (busca com teto) ──────────────────────────────
 # Com teto, a OLX só devolve até teto+15%: a mediana dos coletados é a do que
-# cabe no bolso, não a do mercado. 1x/dia o scheduler lê a busca SEM o teto e
+# cabe no bolso, não a do mercado. 1x/dia o monitor lê a busca SEM o teto e
 # guarda a mediana; dentro do teto a nota diz se é PECHINCHA (caber no teto não
 # basta: o preço normal do mercado não é oportunidade) ou se é barato demais
 # p/ ser verdade (metade do mercado = golpe ou outro produto).
@@ -970,7 +970,7 @@ def chave_local(estado: str, a: dict) -> str:
 # O local do anúncio vem do CEP que o anunciante digitou. Título e descrição às
 # vezes dizem outra coisa: imóvel de outra cidade cadastrado na capital, ou
 # "Setor A" no título com o cadastro no Setor B. Os nomes vêm do IBGE (municípios
-# do estado e localidades da cidade), carregados 1x pelo scheduler.
+# do estado e localidades da cidade), carregados 1x pelo geo.py.
 _PREFIXO_LUGAR = ("setor ", "jardim ", "vila ", "parque ", "residencial ", "conjunto ", "bairro ")
 # o nome vem depois de rua/prédio/"perto de": é referência, não o endereço
 _ANTES_REFERENCIA = re.compile(
@@ -1894,25 +1894,25 @@ ultimo_processamento: str | None = None
 # bug, como o fuzz que gravou 50 buscas-lixo e mandou 170 alertas) não vira
 # enxurrada. O resto fica no /top e no resumo.
 MAX_ALERTAS = 5
-_lock = asyncio.Lock()   # web e scheduler disparavam a fila em paralelo -> notificação dupla
+_lock = threading.Lock()   # dois disparos da fila em paralelo -> notificação dupla
 
 
-async def processar_fila(notifier=None):
+def processar_fila(notifier=None):
     """Avalia TODA a fila (regras: ~1 ms por anúncio). Prioridade -1 =
     reavaliação silenciosa: salva, mas não notifica nem entra no resumo."""
     global ultimo_processamento
-    if _lock.locked():
+    if not _lock.acquire(blocking=False):
         return
-    async with _lock:
+    try:
         por_busca: dict[int, dict] = {}
         alertas: list[tuple[dict, dict]] = []
         # anúncio reenfileirado (busca editada, descrição que chegou) pode ser avaliado 2x
         # na mesma passada: p/ o alerta e o resumo vale a última avaliação de cada um
         ultimas: dict[int, tuple[dict, dict]] = {}
         modelo, vistos = None, set()
-        # lotes de 200 (não trava o event loop), com a fila RELIDA a cada um: lida uma vez
-        # só, a busca editada durante o `await` entre os lotes era avaliada com a versão
-        # antiga e a linha da fila (a reavaliação pedida pela edição) era apagada
+        # lotes de 200, com a fila RELIDA a cada um: lida uma vez só, a busca editada
+        # (painel, Telegram) no meio da passada era avaliada com a versão antiga e a
+        # linha da fila (a reavaliação pedida pela edição) era apagada
         while True:
             # quem falhou fica na fila (tentativas+1) e voltaria na leitura seguinte: lote
             # sem nenhuma linha nova encerra a passada
@@ -1949,7 +1949,6 @@ async def processar_fila(notifier=None):
                 _broadcast({"tipo": "avaliado", "anuncio_id": item["anuncio_id"],
                             "busca_id": item["busca_id"], "recomendacao": av["recomendacao"],
                             "score": av["score"]})
-            await asyncio.sleep(0)
 
         if not vistos:
             return
@@ -1989,13 +1988,13 @@ async def processar_fila(notifier=None):
                             f"{(item.get('titulo') or '')[:50]}")
             elif r["alertas"] >= MAX_ALERTAS:
                 r["sem_alerta"] += 1
-            elif not adiados and await notifier.enviar_resultado(item, av):
+            elif not adiados and notifier.enviar_resultado(item, av):
                 r["alertas"] += 1
                 enviados_agora.setdefault(chave(item), item["anuncio_id"])
                 db.marcar_notificado(item["anuncio_id"])
                 logger.info(f"alerta {av['alerta']} enviado: [{item.get('nome')}] "
                             f"{(item.get('titulo') or '')[:50]} R$ {item.get('preco') or 0:.0f}")
-            elif adiados or getattr(notifier, "falha_de_rede", False):
+            elif adiados or notifier.falha_de_rede():
                 # Telegram/rede fora: antes o alerta SUMIA (ninguém reenviava). Volta p/
                 # a fila e sai na próxima volta; os desta leva esperam junto (sem gastar
                 # um timeout em cada). Recusa definitiva (4xx) não volta: só o log
@@ -2017,4 +2016,6 @@ async def processar_fila(notifier=None):
                     r["cats"] = {}
                 # lote 100% ignorado só interessa no 1º scan de busca nova
                 if (r["n"] >= 5 and (r["comprar"] + r["ver"] > 0 or recente)) or r["sem_alerta"]:
-                    await notifier.enviar_resumo(bid, r)
+                    notifier.enviar_resumo(bid, r)
+    finally:
+        _lock.release()

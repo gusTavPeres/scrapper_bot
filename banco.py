@@ -1,5 +1,5 @@
 """
-database.py — Camada de dados SQLite
+banco.py — Camada de dados SQLite
 
 Regra permanente: TODO timestamp comparado em SQL é gerado EM SQL
 (datetime('now'), UTC com espaço). Hora local do Python em formato ISO ('T')
@@ -33,7 +33,7 @@ VERSAO_SCHEMA = 1
 def get_conn():
     """Conexão com commit no sucesso e close SEMPRE.
     (`with sqlite3.connect()` NÃO fecha — vazava 1 fd por chamada até
-    estourar o limite de 1024 e derrubar o scheduler.)"""
+    estourar o limite de 1024 e derrubar o laço das buscas.)"""
     DB_PATH.parent.mkdir(exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=15, check_same_thread=False)
     conn.row_factory = sqlite3.Row

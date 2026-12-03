@@ -16,8 +16,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import avaliador
-import database as db
-import telegram_bot
+import banco as db
+import telegram
 import validacao
 
 logger = logging.getLogger(__name__)
@@ -41,13 +41,13 @@ class Erro(Exception):
 # mudou desde a última consulta e `novidades` diz em quais buscas há avaliação
 # nova (é o que decide mostrar o botão "Atualizar a tela").
 
-_trava = threading.Lock()                # scheduler, avaliador e painel rodam em threads diferentes
+_trava = threading.Lock()                # monitor, avaliador e painel rodam em threads diferentes
 versao = 0                               # eventos desde que o processo subiu
 novidades: dict[int, int] = {}           # busca -> versão do último anúncio avaliado / varredura concluída
 
 
 def evento(msg: dict):
-    """Conta um evento do bot. Chamado pelo scheduler, pelo avaliador e pelas rotas de escrita."""
+    """Conta um evento do bot. Chamado pelo monitor, pelo avaliador e pelas rotas de escrita."""
     global versao
     with _trava:
         versao += 1
@@ -210,7 +210,7 @@ def status_sistema():
     return {
         "fila_pendente":        db.tamanho_fila(),
         "ultimo_processamento": avaliador.ultimo_processamento,
-        "classificador":        telegram_bot.status_classificador().removeprefix("🧠 "),
+        "classificador":        telegram.status_classificador().removeprefix("🧠 "),
         "versao":               v,
         "novidades":            novas,
     }
