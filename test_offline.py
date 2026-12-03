@@ -5265,6 +5265,9 @@ def test_p21_corpo_gigante_json_quebrado_e_numero_gigante():
             (boa + b', "preco_min": ' + b"9" * 4000 + b"}", J, 422, "preço mínimo fora do limite permitido (100000000)"),
             (boa + b', "preco_min": ' + b"9" * 5000 + b"}", J, 400, "There was an error parsing the body"),   # o json do Python recusa
             (b'{"nome": "\\ud800", "termo": "rtx 3090"}', J, 422, "valor inválido para nome"),
+            (boa + b', "criterios_inclusao": ["ok", "\\ud83d"]}', J, 422, "valor inválido para critérios de inclusão"),   # dava 500
+            (boa + b', "categorias": "\\ud800", "filtros_extra": {"cidade": "\\udc00"}}', J, 422,
+             "valor inválido para filtros de carro/imóvel; valor inválido para categorias"),
             (boa + b', "intervalo_min": [1], "garantia": {}}', J, 422,
              "valor inválido para garantia (use: , pay, pay_entrega); intervalo precisa ser um número inteiro")):
         r = c.post("/api/buscas", auth=A, content=corpo, headers=cab)

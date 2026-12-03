@@ -334,7 +334,7 @@ class Painel(BaseHTTPRequestHandler):
     # ponytail: HTTP/1.0, uma conexão por requisição (nenhuma thread fica presa a
     # conexão ociosa e não há requisição seguinte p/ confundir com resto de corpo).
     # Se a latência incomodar: protocol_version = "HTTP/1.1"
-    server_version, sys_version = "painel", ""
+    version_string = lambda self: "painel"       # cabeçalho Server sem a versão do Python
     timeout = 30                         # cliente que conecta e não fala não prende a thread p/ sempre
     _descartar = 0                       # bytes de um corpo recusado (413) ainda por chegar
 

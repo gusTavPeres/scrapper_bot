@@ -77,10 +77,6 @@ def _texto(nome: str, v, maximo: int, minimo: int = 0) -> str:
         raise ValueError(f"valor inválido para {nome}")
     # sem caracteres de controle (um NUL num nome corrompia o log inteiro)
     v = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", v).strip()
-    try:
-        v.encode()                               # "\ud800" solto passa no JSON e o SQLite não grava
-    except UnicodeEncodeError:
-        raise ValueError(f"valor inválido para {nome}") from None
     if len(v) < minimo:
         raise ValueError(f"{nome} é obrigatório")
     if len(v) > maximo:
@@ -252,6 +248,12 @@ def _campos(dados, criar: bool) -> dict:
                 b[campo] = copy.copy(padrao)             # [] e {} não são compartilhados entre buscas
             continue
         if dados[campo] is None and not criar:           # null na edição = não mexe
+            continue
+        try:
+            # "\ud800" solto (meio emoji) passa no JSON e o SQLite não grava: num critério dava erro 500
+            json.dumps(dados[campo], ensure_ascii=False).encode()
+        except (TypeError, ValueError, RecursionError):
+            erros.append(f"valor inválido para {nome}")
             continue
         try:
             b[campo] = regra(nome, dados[campo])
