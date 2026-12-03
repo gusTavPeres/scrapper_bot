@@ -37,9 +37,13 @@ PAUSA_ENTRE_BUSCAS = 30           # s entre duas voltas do laço (menos, se há 
 # falha, não do último sucesso:
 # busca diária com um 403 isolado não pode alarmar.
 OLX_ALERTA_APOS = 3600
-# 403/429: TODAS as buscas esperam 15 min, senão cada uma bate sozinha no
-# bloqueio. Insistir no bloqueio só piora o histórico do IP.
+# 403/429: TODAS as buscas esperam, senão cada uma bate sozinha no bloqueio.
+# Insistir no bloqueio só piora o histórico do IP: a pausa começa em 15 min e
+# dobra a cada bloqueio seguido, sem leitura boa no meio (15, 30, 60, 60...).
+# Com a pausa fixa de 15 min, uma onda de bloqueio rendeu 8 tentativas seguidas,
+# uma a cada ~17 min, todas bloqueadas. A 1ª leitura boa volta a pausa p/ 15 min.
 OLX_PAUSA = 900
+OLX_PAUSA_MAX = 3600
 RAM_MAX = 200          # MB; o normal é ~76
 
 _broadcast_fn = None         # painel.evento: conta o evento p/ o navegador que consulta /api/status
@@ -255,39 +259,51 @@ def _conferir_no_ar(limite: int = 30):
 # ── BLOQUEIO DA OLX ───────────────────────────────────────
 
 _olx_falha_desde = None           # 1ª falha da sequência atual (relógio monotônico)
+_olx_erro = ""                    # a falha mais recente dela (vai no texto do aviso)
 _olx_alertado = False
 _olx_pausa_ate = 0.0
+_olx_bloqueios = 0                # bloqueios seguidos, sem leitura boa no meio
 
 
 def _bloqueio(e: Exception) -> bool:
     """403/429 em QUALQUER leitura (busca, mercado, checagem diária): TODAS as
-    buscas esperam OLX_PAUSA. Insistir no bloqueio só piora o histórico do IP."""
-    global _olx_pausa_ate
+    buscas esperam; a pausa dobra a cada bloqueio seguido (ver OLX_PAUSA)."""
+    global _olx_pausa_ate, _olx_bloqueios
     if isinstance(e, OlxIndisponivel) and re.match(r"(403|429) ", str(e)):
-        _olx_pausa_ate = time.monotonic() + OLX_PAUSA
-        logger.info(f"bloqueio da OLX: buscas pausadas por {OLX_PAUSA // 60} min")
+        pausa = min(OLX_PAUSA * 2 ** _olx_bloqueios, OLX_PAUSA_MAX)
+        _olx_bloqueios += 1
+        _olx_pausa_ate = time.monotonic() + pausa
+        logger.info(f"bloqueio da OLX: buscas pausadas por {pausa // 60} min")
         return True
     return False
 
 
 def _olx_respondeu():
-    global _olx_falha_desde, _olx_alertado
+    global _olx_falha_desde, _olx_alertado, _olx_bloqueios
     _olx_falha_desde = None
+    _olx_bloqueios = 0            # leitura boa: o próximo bloqueio volta a pausar OLX_PAUSA
     if _olx_alertado:
         _olx_alertado = False
         telegram.alertar("olx_voltou", "✅ <b>OLX voltou</b>: o bot está lendo os anúncios de novo.", 0)
 
 
 def _olx_falhou(e: Exception):
-    global _olx_falha_desde, _olx_alertado
-    agora = time.monotonic()
+    global _olx_falha_desde, _olx_erro
     if _olx_falha_desde is None:
-        _olx_falha_desde = agora
-    parado = agora - _olx_falha_desde
+        _olx_falha_desde = time.monotonic()
+    _olx_erro = str(e)
+    _avisar_olx_fora()
+
+
+def _avisar_olx_fora():
+    """O aviso de OLX_ALERTA_APOS. Sai numa leitura que falha e, numa onda de
+    bloqueios, também no meio da pausa (ver ciclo)."""
+    global _olx_alertado
+    parado = time.monotonic() - _olx_falha_desde
     if parado >= OLX_ALERTA_APOS and not _olx_alertado:
         _olx_alertado = telegram.alertar(
             "olx",
-            f"⚠️ <b>OLX indisponível</b> há {parado / 60:.0f} min: {telegram.esc(str(e))}\n"
+            f"⚠️ <b>OLX indisponível</b> há {parado / 60:.0f} min: {telegram.esc(_olx_erro)}\n"
             "Bloqueio ou mudança de layout. O bot continua tentando e avisa quando voltar.", 0)
 
 
@@ -521,6 +537,11 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
     global ultimo_ciclo
     if _quedas_pendentes:
         _enviar_quedas()
+    # numa onda de bloqueios a pausa chega a 60 min, e a próxima tentativa (que é
+    # quem dá o aviso de 1 h sem ler) fica longe: o aviso sai daqui, na hora certa.
+    # Só na onda (2+ bloqueios seguidos): um 403 isolado continua sem alarmar
+    if _olx_bloqueios >= 2 and _olx_falha_desde is not None and time.monotonic() < _olx_pausa_ate:
+        _avisar_olx_fora()
     vencidas = db.buscas_para_processar() if time.monotonic() >= _olx_pausa_ate else []
     buscas = vencidas[:maximo]
     # Buscas que vencem juntas (todas, depois de uma pausa por bloqueio) saíam em

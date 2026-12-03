@@ -30,7 +30,7 @@ def _sem_rede_real(*a, **k):
 
 # a sessão do Telegram (alertas, respostas e long-poll) e a do mapa/CEP: nos testes
 # são falsas, e cada teste troca o get/post pelo que precisa (nunca rede real)
-_HTTP_TG_REAL = tg.http
+_HTTP_TG_REAL, _HTTP_GEO_REAL, _SESSAO_GEO_REAL = tg.http, geo.http, geo._sessao
 tg.http = types.SimpleNamespace(get=_sem_rede_real, post=_sem_rede_real)
 geo.http = types.SimpleNamespace(get=_sem_rede_real)
 from avaliador import produto_bate, avaliar, regras_do_texto, afirmado, norm
@@ -220,7 +220,8 @@ olx._sessao = geo._sessao = _SemRede
 
 
 # IBGE, mapa e serviço de CEP têm sessão própria: sem isto um teste de imóvel ia à internet
-ibge_real = geo._baixar_ibge
+ibge_real, _CONSULTAR_MAPA_REAL, _CONSULTAR_CEP_REAL = geo._baixar_ibge, geo._consultar_mapa, geo._consultar_cep
+_PREENCHER_DESCRICOES_REAL = monitor._preencher_descricoes
 geo._baixar_ibge = lambda uf, cidade: []
 geo._consultar_mapa = geo._consultar_cep = _sem_rede_real
 
@@ -5589,6 +5590,524 @@ def test_p21_sem_framework():
     assert mods == {"copy", "json", "re", "unicodedata", "zoneinfo"}, mods
 
 
+# ═══ PARTE 22 — TUDO SÍNCRONO: THREADS, PRAZO, SAÍDA LIMPA E UMA PILHA HTTP SÓ ═══
+
+class _RelogioFalso:
+    """No lugar do módulo time de um módulo do bot: o monotônico anda quando o teste manda."""
+    def __init__(self):
+        self.agora = 1000.0
+
+    def monotonic(self):
+        return self.agora
+
+
+def test_p22_pausa_dobra_a_cada_bloqueio_seguido():
+    """Onda de bloqueio da OLX: com a pausa fixa de 15 min o bot insistia (uma tentativa a
+    cada ~17 min, todas bloqueadas). A pausa dobra a cada bloqueio seguido (15, 30, 60,
+    teto de 60) e volta a 15 depois da 1ª leitura boa. O aviso de 1 h sem ler e o
+    "OLX voltou" continuam valendo, e um 403 isolado continua sem alarmar."""
+    novo_banco()
+    bid = criar()
+    bloqueada, tentativas, alertas = [True], [], []
+    def raspar(busca, fase):
+        tentativas.append(relogio.agora)
+        if bloqueada[0]:
+            raise olx.OlxIndisponivel("403 (bloqueio) em https://www.olx.com.br/x")
+        return []
+    monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
+    tg.alertar = lambda chave, texto, horas=12: alertas.append((chave, texto)) or True
+    relogio, orig = _RelogioFalso(), (monitor.time, monitor._conferir_no_ar)
+    monitor.time, monitor._conferir_no_ar = relogio, lambda: None
+    monitor._canario_proximo = relogio.agora + 10 ** 9
+    t0 = relogio.agora
+    def volta(minuto):
+        """Uma volta do laço no minuto dado, com a busca vencida. Devolve a pausa que sobra (min)."""
+        relogio.agora = t0 + 60 * minuto
+        sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute')")
+        monitor.ciclo(maximo=1)
+        return round((monitor._olx_pausa_ate - relogio.agora) / 60, 1)
+    try:
+        assert monitor.OLX_PAUSA == 900 and monitor.OLX_PAUSA_MAX == 3600
+        assert volta(0) == 15 and len(tentativas) == 1                 # 1º bloqueio: 15 min
+        assert volta(14) == 1 and len(tentativas) == 1                 # na pausa ninguém tenta
+        assert volta(16) == 30 and len(tentativas) == 2                # 2º seguido: 30 min
+        assert volta(45) == 1 and len(tentativas) == 2
+        assert volta(47) == 60 and len(tentativas) == 3                # 3º: 60 min
+        assert alertas == [] and volta(59) == 48 and alertas == []     # ainda não faz 1 h
+        # 1 h sem ler: o aviso sai no meio da pausa (a próxima tentativa só viria no minuto 107)
+        assert volta(61) == 46 and len(tentativas) == 3
+        assert [c for c, _ in alertas] == ["olx"] and "há 61 min" in alertas[0][1] and "403" in alertas[0][1], alertas
+        assert volta(90) == 17 and len(alertas) == 1                   # um aviso só
+        assert volta(108) == 60 and len(tentativas) == 4               # 4º: o teto é 60 min
+        assert volta(169) == 60 and len(tentativas) == 5 and len(alertas) == 1
+        bloqueada[0] = False                                           # a OLX voltou
+        assert volta(230) < 0 and len(tentativas) == 6
+        assert [c for c, _ in alertas] == ["olx", "olx_voltou"] and monitor._olx_bloqueios == 0, alertas
+        bloqueada[0] = True                                            # depois da leitura boa: 15 min de novo
+        assert volta(260) == 15 and volta(276) == 30
+        # o bloqueio conta em qualquer leitura (mercado, checagem diária, conferência); 429 também
+        assert monitor._bloqueio(olx.OlxIndisponivel("429 (limite de requisições) em x"))
+        assert round((monitor._olx_pausa_ate - relogio.agora) / 60) == 60 and monitor._olx_bloqueios == 3
+        # mudança de layout não é bloqueio: não pausa nem entra na conta
+        assert not monitor._bloqueio(olx.OlxIndisponivel("página sem flight data (layout mudou?): x"))
+        assert not monitor._bloqueio(ConnectionError("rede")) and monitor._olx_bloqueios == 3
+        # um 403 isolado (busca diária, nada mais vencendo) não alarma, nem 1 h depois
+        monitor._olx_pausa_ate, monitor._olx_falha_desde, monitor._olx_alertado, monitor._olx_bloqueios = 0.0, None, False, 0
+        alertas.clear(); tentativas.clear()
+        t0 = relogio.agora
+        assert volta(0) == 15 and len(tentativas) == 1
+        for minuto in (30, 61, 120):
+            relogio.agora = t0 + 60 * minuto
+            sql("UPDATE buscas SET proximo_scan=datetime('now','+10 minutes')")      # nada vence
+            monitor.ciclo(maximo=1)
+        assert alertas == [] and len(tentativas) == 1, alertas
+        assert db.obter_busca(bid)["status"] == "erro"                 # a busca segue agendada
+    finally:
+        monitor.time, monitor._conferir_no_ar = orig
+
+
+class _OlxLenta(OlxFalsa):
+    """Cada resposta leva um tempo de relógio de verdade (como a rede)."""
+    demora = 0.03
+
+    def get(self, *a, **k):
+        time.sleep(self.demora)
+        return super().get(*a, **k)
+
+    def head(self, *a, **k):
+        time.sleep(self.demora)
+        return super().head(*a, **k)
+
+
+def test_p22_prazo_por_busca():
+    """Sem asyncio não há wait_for: o prazo da busca é conferido antes de cada requisição
+    à OLX. Estourou = a mesma consequência de antes: erro registrado, a busca volta no
+    intervalo e a seguinte roda na mesma volta. Os `finally` do caminho rodam, e nenhum
+    `except Exception` engole o estouro."""
+    novo_banco()
+    lenta, outra = criar(nome="lenta", termo="rtx 3090"), criar(nome="outra", termo="rtx 4090")
+    sql("UPDATE buscas SET proximo_scan=datetime('now','-2 minutes') WHERE id=?", lenta)     # a lenta primeiro
+    sql("UPDATE buscas SET proximo_scan=datetime('now','-1 minute') WHERE id=?", outra)
+    # a busca lenta nunca acaba sozinha: toda página traz 50 anúncios novos
+    falsa = _OlxLenta({f"q=rtx%203090&o={n}&": (200, pagina_olx([anuncio_olx(n * 1000 + i, f"RTX 3090 n{n}-{i}", 4000)
+                                                                 for i in range(50)])) for n in range(1, 26)})
+    olx._sessao = falsa
+    monitor._preencher_descricoes = _sem_espera
+    erros = []
+    h = logging.Handler(level=logging.ERROR); h.emit = lambda rec: erros.append(rec.getMessage())
+    logging.getLogger("monitor").addHandler(h)
+    try:
+        t0 = time.monotonic()
+        monitor.ciclo(timeout_busca=0.1)
+        durou = time.monotonic() - t0
+    finally:
+        logging.getLogger("monitor").removeHandler(h)
+    paginas_da_lenta = [p for p in falsa.pedidos if "rtx%203090" in p]
+    assert 2 <= len(paginas_da_lenta) <= 8, len(paginas_da_lenta)        # parou logo depois do prazo (seriam 25)
+    assert durou < 2, durou
+    assert erros == ["[lenta] estourou 0 s — próxima tentativa no intervalo"], erros     # nem "Erro no scraping"
+    b = db.obter_busca(lenta)
+    assert b["status"] == "erro" and b["fase"] == "scan" and b["proximo_scan"] and not b["ultimo_scan"], b
+    assert sql("SELECT proximo_scan > datetime('now','+25 minutes') FROM buscas WHERE id=?", lenta)[0][0] == 1
+    assert sql("SELECT COUNT(*) FROM anuncios WHERE busca_id=?", lenta)[0][0] == 0       # nada gravado pela metade
+    assert any("rtx%204090" in p for p in falsa.pedidos)                  # a busca seguinte rodou na mesma volta
+    assert db.obter_busca(outra)["status"] == "ativa" and db.obter_busca(outra)["ultimo_scan"]
+    assert monitor._olx_pausa_ate < time.monotonic() and monitor._olx_falha_desde is None   # prazo não é bloqueio
+    espera.conferir()                                                     # o prazo não sobra p/ depois da busca
+    # a conferência dos anúncios no ar (5 min no laço): o que já respondeu fica anotado (finally)
+    ids = []
+    for i in range(8):
+        aid, _, _ = db.upsert_anuncio(outra, {"url": f"https://sp.olx.com.br/x/placa-{2200000 + i}", "list_id": 2200000 + i,
+                                              "titulo": "RTX 4090", "preco": 9000})
+        db.salvar_analise(aid, {"decisao": "APROVADO", "resumo": "", "score": 9, "avaliacao_preco": "bom",
+                                "recomendacao": "COMPRAR", "motivo": "", "alerta": "comprar"})
+        ids.append(aid)
+    sql("UPDATE anuncios SET ultima_vez=datetime('now','-7 hours')")
+    olx._sessao = falsa = _OlxLenta({})
+    try:
+        espera.com_prazo(0.1, monitor._conferir_no_ar)
+        raise AssertionError("a conferência deveria estourar o prazo")
+    except espera.PrazoEstourado:
+        pass
+    conferidos = sql("SELECT COUNT(*) FROM anuncios WHERE verificado_em IS NOT NULL")[0][0]
+    assert 1 <= conferidos < 8 and conferidos == len(falsa.pedidos), (conferidos, falsa.pedidos)
+    # as descrições: o `except Exception` de cada anúncio não engole o estouro
+    sql("UPDATE anuncios SET ultima_vez=datetime('now'), descricao=''")
+    sql("DELETE FROM analises")
+    olx._sessao = falsa = _OlxLenta({"placa-": (200, pagina_anuncio("Placa em ótimo estado."))})
+    try:
+        espera.com_prazo(0.1, _PREENCHER_DESCRICOES_REAL, db.obter_busca(outra))
+        raise AssertionError("as descrições deveriam estourar o prazo")
+    except espera.PrazoEstourado:
+        pass
+    assert 1 <= len(falsa.pedidos) < 8, falsa.pedidos
+    # o prazo é da thread que o armou: outra thread (o Telegram) não o enxerga
+    visto = []
+    def vencido():
+        time.sleep(0.05)
+        t = threading.Thread(target=lambda: visto.append(espera.conferir() is None))
+        t.start(); t.join(5)
+        espera.conferir()
+    try:
+        espera.com_prazo(0.01, vencido)
+        raise AssertionError("deveria estourar")
+    except espera.PrazoEstourado:
+        pass
+    assert visto == [True]
+
+
+class _Local:
+    """Servidor HTTP de mentira no loopback (porta efêmera), p/ o curl_cffi de verdade.
+    responder(metodo, caminho, corpo) -> (status, bytes[, cabeçalhos])."""
+    def __init__(self, responder):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        local = self
+        self.conexoes, self.pedidos = [0], []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"            # conexão reaproveitada, como no Telegram
+
+            def setup(self):
+                local.conexoes[0] += 1
+                super().setup()
+
+            def log_message(self, *a):
+                pass
+
+            def _atender(self):
+                corpo = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                local.pedidos.append((self.command, self.path, corpo, dict(self.headers)))
+                try:
+                    st, dados, *cab = responder(self.command, self.path, corpo)
+                    self.send_response(st)
+                    for k, v in {"Content-Length": str(len(dados)), **(cab[0] if cab else {})}.items():
+                        if v is not None:
+                            self.send_header(k, v)
+                    self.end_headers()
+                    self.wfile.write(dados)
+                except OSError:                      # o cliente desistiu (prazo, limite de tamanho)
+                    self.close_connection = True
+            do_GET = do_POST = do_HEAD = _atender
+
+        self.servidor = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.servidor.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.servidor.server_address[1]}"
+        threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
+
+    def fechar(self):
+        self.servidor.shutdown()
+        self.servidor.server_close()
+
+
+def _programa_em(tmp, env: str):
+    """Cópia do programa numa pasta vazia (o .env, o banco e o log ficam lá, não no projeto)."""
+    import shutil
+    for arq in Path(__file__).parent.glob("*.py"):
+        if not arq.name.startswith("test_"):
+            shutil.copy(arq, tmp)
+    shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
+    (Path(tmp) / ".env").write_text(env)
+
+
+def test_p22_encerramento_limpo():
+    """SIGTERM/Ctrl+C: o main liga o `parar`, os laços saem da espera em que estão e o
+    processo termina com 0 em menos de 5 s — mesmo com o long-poll do Telegram no ar
+    (até 50 s preso numa requisição)."""
+    import main
+    import signal, socket, subprocess, sys
+    novo_banco()
+    logs = []
+    h = logging.Handler(); h.emit = lambda rec: logs.append(rec.getMessage())
+    logging.getLogger().addHandler(h)
+    # 1) no processo: laços de verdade, long-poll (falso) preso; encerrar() não espera por ele
+    solta, no_poll = threading.Event(), threading.Event()
+    class Resp:
+        ok, status_code, text = True, 200, ""
+        def json(self):
+            return {"ok": True, "result": []}
+    def get(*a, **k):
+        no_poll.set()
+        solta.wait(50)
+        return Resp()
+    orig = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, espera.dormir)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = get, lambda *a, **k: Resp(), "T", "42"
+    espera.dormir = _DORMIR_REAL                       # a espera de verdade: é ela que o `parar` interrompe
+    try:
+        servidor, threads = main.iniciar("127.0.0.1", 0)
+        try:
+            assert no_poll.wait(5) and all(t.is_alive() for t in threads)
+            time.sleep(0.2)                            # o monitor já deu a 1ª volta e dorme os 30 s
+            t0 = time.monotonic()
+            main.encerrar(servidor, threads)
+            durou = time.monotonic() - t0
+            vivas = {t.name for t in threads if t.is_alive()}
+            assert durou < 5, durou
+            assert vivas == {"telegram"}, vivas          # só quem está preso na requisição; é daemon
+            assert not any("MORREU" in m for m in logs) and "Bot encerrado." in logs, logs[-5:]
+        finally:
+            solta.set()
+            for t in threads:
+                t.join(5)
+        assert not any(t.is_alive() for t in threads)    # o long-poll voltou e o laço viu o `parar`
+        try:
+            espera.dormir(30)
+            raise AssertionError("com o `parar` ligado a espera não espera")
+        except espera.Encerrar:
+            pass
+    finally:
+        espera.parar.clear()
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, espera.dormir = orig
+        monitor.set_broadcast(None); avaliador.set_broadcast(None)
+        logging.getLogger().removeHandler(h)
+    # 2) o processo de verdade: `python main.py` com o curl_cffi preso num long-poll (servidor
+    #    de mentira no loopback), SIGTERM e depois Ctrl+C -> sai com 0 em menos de 5 s
+    no_poll = threading.Event()
+    def telegram_falso(metodo, caminho, corpo):
+        if caminho.startswith("/bot1:FALSO/getUpdates"):
+            no_poll.set()
+            solta2.wait(55)
+        return 200, b'{"ok":true,"result":[]}'
+    for sinal in (signal.SIGTERM, signal.SIGINT):
+        solta2 = threading.Event()
+        no_poll.clear()
+        falso = _Local(telegram_falso)
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0)); porta = so.getsockname()[1]
+        tmp = tempfile.mkdtemp(dir=_tmp.name)
+        _programa_em(tmp, f"BOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=1:FALSO\nTELEGRAM_CHAT_ID=42\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("BOT_PASS", "PORT", "HOST", "TELEGRAM_TOKEN",
+                                                                "TELEGRAM_CHAT_ID")}
+        proc = subprocess.Popen([sys.executable, "-c", f"import main, telegram; telegram.API = {falso.url!r}; "
+                                 "main.principal(); raise SystemExit(0)"], cwd=tmp, env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            assert no_poll.wait(20), "o long-poll não começou"
+            assert any(p[1] == "/bot1:FALSO/setMyCommands" for p in falso.pedidos)
+            t0 = time.monotonic()
+            proc.send_signal(sinal)
+            rc = proc.wait(10)
+            durou = time.monotonic() - t0
+            saida = proc.stderr.read().decode()
+        finally:
+            proc.kill(); proc.wait(5)
+            solta2.set()
+            falso.fechar()
+        assert rc == 0 and durou < 5, (sinal, rc, durou, saida[-500:])
+        assert "Bot encerrado." in saida and "Traceback" not in saida and "MORREU" not in saida, saida[-800:]
+        assert (Path(tmp) / "data" / "bot.db").exists()
+
+
+def test_p22_duas_threads_no_telegram():
+    """O monitor manda um alerta enquanto o laço dos comandos responde a um /status.
+    `falha_de_rede` era um global só: a resposta ao comando (que deu certo) apagava a
+    falha de rede que o monitor ia ler — o alerta caía no envio de texto (risco de chegar
+    em dobro) ou sumia sem voltar p/ a fila. Agora cada thread lê a sua."""
+    novo_banco()
+    bid, ids = _popular(n_lixo=0)
+    sql("UPDATE anuncios SET imagem='https://img.olx.com.br/1.jpg'")
+    db.adicionar_fila(ids[0], bid, 2)
+    foto_falhou, resposta_saiu = threading.Event(), threading.Event()
+    posts, rede_fora, erros = [], [True], []
+    class Resp:
+        def __init__(self, j=None): self.j, self.ok, self.status_code, self.text = j or {}, True, 200, ""
+        def json(self): return self.j
+    def post(url, json=None, timeout=None):
+        metodo = url.rsplit("/", 1)[1]
+        posts.append((threading.current_thread().name, metodo, (json or {}).get("text", "")[:20]))
+        if metodo == "sendPhoto" and rede_fora[0]:
+            raise tg.erros.Timeout("a foto não subiu")
+        if metodo == "sendMessage":
+            resposta_saiu.set()
+        return Resp()
+    polls = [0]
+    def get(url, params=None, timeout=None):
+        polls[0] += 1
+        if polls[0] > 1:
+            raise espera.Encerrar
+        assert foto_falhou.wait(10)                      # o comando chega com o alerta do monitor em voo
+        return Resp({"result": [{"update_id": 1, "message": {"chat": {"id": 42}, "text": "/status"}}]})
+    foto_real = tg._enviar_foto
+    def foto(*a):
+        r = foto_real(*a)                                # falhou por rede: a marca é desta thread
+        foto_falhou.set()
+        assert resposta_saiu.wait(10)                    # ...e a resposta ao comando sai antes de ela ser lida
+        return r
+    def em_thread(nome, alvo):
+        def roda():
+            try:
+                alvo()
+            except espera.Encerrar:
+                pass
+            except BaseException as e:
+                erros.append(repr(e))
+        t = threading.Thread(target=roda, name=nome)
+        t.start()
+        return t
+    orig = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._enviar_foto)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._enviar_foto = get, post, "T", "42", foto
+    try:
+        ts = [em_thread("monitor", lambda: avaliador.processar_fila(tg)), em_thread("telegram", tg.laco_comandos)]
+        for t in ts:
+            t.join(20)
+        assert not erros and not any(t.is_alive() for t in ts), erros
+        # o monitor tentou a foto (rede fora) e NÃO mandou o texto; o comando foi respondido
+        assert [p[:2] for p in posts if p[0] == "monitor"] == [("monitor", "sendPhoto")], posts
+        assert [p for p in posts if p[0] == "telegram"] == [("telegram", "setMyCommands", ""),
+                                                            ("telegram", "sendMessage", "📊 fila de avaliação:")], posts
+        # o alerta não se perdeu: voltou p/ a fila e não foi marcado como enviado
+        assert [r[0] for r in sql("SELECT anuncio_id FROM fila")] == [ids[0]]
+        assert sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 0
+        assert tg.falha_de_rede() is False               # a thread do teste nunca enviou nada: a dela é limpa
+        # na volta seguinte, com a rede de volta, o alerta sai (uma vez)
+        rede_fora[0], tg._enviar_foto = False, foto_real
+        posts.clear()
+        avaliador.processar_fila(tg)
+        assert [p[1] for p in posts] == ["sendPhoto"] and sql("SELECT notificado FROM anuncios WHERE id=?", ids[0])[0][0] == 1
+        # muitos envios ao mesmo tempo, metade com a rede fora: cada thread vê só o resultado do seu
+        def envia(i, visto):
+            for _ in range(50):
+                tg._envio.falha_de_rede = None
+                ok = tg._post("sendPhoto" if i % 2 else "editMessageText", {"text": "x"}, 1)
+                visto.append((ok, tg.falha_de_rede()) == ((False, True) if i % 2 else (True, False)))
+        rede_fora[0] = True
+        vistos = [[] for _ in range(8)]
+        ts = [threading.Thread(target=envia, args=(i, vistos[i])) for i in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(30)
+        assert all(len(v) == 50 and all(v) for v in vistos), [sum(v) for v in vistos]
+    finally:
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, tg._enviar_foto = orig
+
+
+def test_p22_pilha_http_de_verdade_no_loopback():
+    """Telegram, CEP, mapa e IBGE falam pelo curl_cffi (o `requests` saiu). Aqui é a sessão
+    de verdade contra um servidor de mentira no loopback: corpo JSON, códigos de erro,
+    tempo esgotado, conexão reaproveitada e o limite de tamanho do download do IBGE."""
+    import io, zipfile
+    respostas = {}
+    def responder(metodo, caminho, corpo):
+        r = respostas[caminho.split("?")[0]]
+        return r(caminho) if callable(r) else r
+    local = _Local(responder)
+    orig = (tg.http, tg.API, tg.TOKEN, tg.CHAT_ID, geo.http, geo._sessao, geo.GEOCODER, geo.GEOCODER_CEP,
+            geo.IBGE_MUNICIPIOS, geo.IBGE_ENDERECOS, geo.IBGE_MAX_MB)
+    logs = []
+    h = logging.Handler(); h.emit = lambda rec: logs.append(rec.getMessage())
+    logging.getLogger().addHandler(h)
+    try:
+        # ── Telegram
+        tg.http, tg.API, tg.TOKEN, tg.CHAT_ID = _HTTP_TG_REAL, local.url, "9:SEGREDO", "42"
+        respostas["/bot9:SEGREDO/sendMessage"] = (200, b'{"ok":true}')
+        assert tg._enviar("olá <b>mundo</b> 🟢") is True and not tg.falha_de_rede()
+        metodo, caminho, corpo, cab = local.pedidos[-1]
+        assert metodo == "POST" and cab["Content-Type"] == "application/json"
+        assert json.loads(corpo) == {"chat_id": "42", "parse_mode": "HTML", "text": "olá <b>mundo</b> 🟢",
+                                     "disable_web_page_preview": True}, corpo
+        respostas["/bot9:SEGREDO/sendMessage"] = (400, b'{"ok":false,"description":"Bad Request: can\'t parse"}')
+        assert tg._enviar("x") is False and not tg.falha_de_rede() and "can't parse" in logs[-1]    # recusa: não reenvia
+        respostas["/bot9:SEGREDO/sendMessage"] = (502, b"Bad Gateway")
+        assert tg._enviar("x") is False and tg.falha_de_rede()                                       # servidor: tenta depois
+        respostas["/bot9:SEGREDO/sendMessage"] = lambda c: time.sleep(1.5) or (200, b"{}")
+        t0 = time.monotonic()
+        assert tg._post("sendMessage", {"text": "x"}, 0.3) is False and tg.falha_de_rede()           # tempo esgotado
+        assert time.monotonic() - t0 < 1.2 and "SEGREDO" not in logs[-1], logs[-1]
+        # long-poll: 3 polls e a resposta a um comando, tudo pela MESMA sessão e conexão
+        polls = [0]
+        def get_updates(caminho):
+            polls[0] += 1
+            if polls[0] == 1:
+                return 200, json.dumps({"ok": True, "result": [
+                    {"update_id": 7, "message": {"chat": {"id": 42}, "text": "/help"}}]}).encode()
+            return 200, b'{"ok":true,"result":[]}'
+        respostas["/bot9:SEGREDO/getUpdates"] = get_updates
+        respostas["/bot9:SEGREDO/setMyCommands"] = respostas["/bot9:SEGREDO/sendMessage"] = (200, b'{"ok":true}')
+        sessao = tg.http
+        class Conta:
+            def post(self, *a, **k):
+                return sessao.post(*a, **k)
+            def get(self, *a, **k):
+                if polls[0] >= 3:
+                    raise espera.Encerrar
+                return sessao.get(*a, **k)
+        tg.http = Conta()
+        n0, c0 = len(local.pedidos), local.conexoes[0]
+        try:
+            tg.laco_comandos()
+        except espera.Encerrar:
+            pass
+        tg.http = sessao
+        feitos = [p[1].split("?")[0].rsplit("/", 1)[1] for p in local.pedidos[n0:]]
+        assert feitos == ["setMyCommands", "getUpdates", "sendMessage", "getUpdates", "getUpdates"], feitos
+        assert "offset=8" in local.pedidos[-1][1] and "timeout=50" in local.pedidos[-1][1], local.pedidos[-1][1]
+        assert "Monitor OLX" in json.loads(local.pedidos[n0 + 2][2])["text"]
+        assert local.conexoes[0] - c0 <= 1, (c0, local.conexoes[0])            # nenhuma conexão nova por poll
+        # o erro de rede do curl_cffi é dos que o laço trata como rotina (pausa de 2 s, sem alarde)
+        porta_fechada = "http://127.0.0.1:1"
+        for classe in (tg.erros.ConnectTimeout, tg.erros.ReadTimeout):
+            assert issubclass(classe, tg.erros.Timeout)
+        try:
+            sessao.get(porta_fechada, timeout=2)
+            raise AssertionError("porta fechada respondeu?")
+        except (tg.erros.Timeout, tg.erros.ConnectionError):
+            pass
+        # ── CEP e mapa
+        geo.http, geo._sessao = _HTTP_GEO_REAL, _SESSAO_GEO_REAL
+        geo.GEOCODER, geo.GEOCODER_CEP = local.url + "/search", local.url + "/cep/"
+        respostas["/cep/74000001"] = (200, b'{"lat":"-10.5","lng":"-50.25"}')
+        respostas["/cep/74000002"] = (404, b'{}')
+        respostas["/cep/74000003"] = (429, b'{}')
+        respostas["/cep/74000004"] = (200, b'{"cep":"74000004"}')
+        assert _CONSULTAR_CEP_REAL("74000001") == (-10.5, -50.25) and _CONSULTAR_CEP_REAL("74000002") == (None, None)
+        assert _CONSULTAR_CEP_REAL("74000004") == (None, None)
+        assert local.pedidos[-1][3]["User-Agent"] == "monitor-olx/1.0"
+        try:
+            _CONSULTAR_CEP_REAL("74000003")
+            raise AssertionError("429 do serviço de CEP tem de virar _LimiteCep")
+        except geo._LimiteCep:
+            pass
+        respostas["/search"] = lambda c: (200, b'[{"lat":"-16.1","lon":"-49.2"}]' if "q=achado" in c else b"[]")
+        assert _CONSULTAR_MAPA_REAL("achado, cidade, go, Brasil") == (-16.1, -49.2)
+        assert "format=json" in local.pedidos[-1][1] and "countrycodes=br" in local.pedidos[-1][1] \
+            and local.pedidos[-1][3]["User-Agent"] == "monitor-olx/1.0", local.pedidos[-1]
+        assert _CONSULTAR_MAPA_REAL("sumido") == (None, None)
+        # ── IBGE: municípios, a pasta, o zip em fluxo e o limite de tamanho
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("5200001_CIDADE.csv", "COD;CEP;DSC_LOCALIDADE;LATITUDE;LONGITUDE\n1;74000001;BAIRRO UM;-10.0;-50.0\n"
+                                             "2;74000001;BAIRRO UM;-10.2;-50.2\n")
+        geo.IBGE_MUNICIPIOS, geo.IBGE_ENDERECOS = local.url + "/municipios/{uf}", local.url + "/cnefe/"
+        respostas["/municipios/GO"] = (200, json.dumps([{"id": 5200001, "nome": "Cidade Alfa"}]).encode())
+        respostas["/cnefe/52_GO/"] = (200, b'<a href="5200001_CIDADE_ALFA.zip">x</a>')
+        respostas["/cnefe/52_GO/5200001_CIDADE_ALFA.zip"] = (200, buf.getvalue())
+        linhas = {k: (la, lo) for k, la, lo in ibge_real("go", "cidade alfa")}
+        assert [round(x, 3) for x in linhas["cep:74000001"]] == [-10.1, -50.1] and "go|cidade alfa|bairro um" in linhas, linhas
+        geo.IBGE_MAX_MB = 1
+        grande = b"\0" * (3 << 20)
+        respostas["/cnefe/52_GO/5200001_CIDADE_ALFA.zip"] = (200, grande)          # o servidor declara 3 MB
+        assert ibge_real("go", "cidade alfa") == [("mun:go|cidade alfa", None, None)]
+        assert "grande demais" in logs[-1], logs[-1]
+        # sem Content-Length (em pedaços): o corte vem no meio do download
+        em_pedacos = b"".join(b"%x\r\n" % (1 << 16) + grande[:1 << 16] + b"\r\n" for _ in range(48)) + b"0\r\n\r\n"
+        respostas["/cnefe/52_GO/5200001_CIDADE_ALFA.zip"] = (200, em_pedacos, {"Content-Length": None,
+                                                                              "Transfer-Encoding": "chunked"})
+        logs.clear()
+        assert ibge_real("go", "cidade alfa") == [("mun:go|cidade alfa", None, None)]
+        assert any("grande demais" in m for m in logs), logs
+        respostas["/cnefe/52_GO/5200001_CIDADE_ALFA.zip"] = (404, b"nao existe")
+        try:
+            ibge_real("go", "cidade alfa")
+            raise AssertionError("404 no zip tem de ser erro (tenta de novo na próxima rodada)")
+        except tg.erros.HTTPError:
+            pass
+    finally:
+        (tg.http, tg.API, tg.TOKEN, tg.CHAT_ID, geo.http, geo._sessao, geo.GEOCODER, geo.GEOCODER_CEP,
+         geo.IBGE_MUNICIPIOS, geo.IBGE_ENDERECOS, geo.IBGE_MAX_MB) = orig
+        logging.getLogger().removeHandler(h)
+        local.fechar()
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
@@ -5599,7 +6118,7 @@ if __name__ == "__main__":
             continue
         estado = [(m, k, getattr(m, k)) for m, ks in (
             (monitor, ("raspar_busca", "_preencher_descricoes", "processar_busca",
-                      "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_canario_proximo")),
+                      "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_olx_bloqueios", "_canario_proximo")),
             (olx, ("_sessao",)),
             (geo, ("_baixar_ibge", "_consultar_mapa", "_consultar_cep")),
             (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID"))) for k in ks]

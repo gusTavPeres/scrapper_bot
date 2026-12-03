@@ -39,7 +39,7 @@ import telegram  # noqa: E402
 from validacao import FUSO  # noqa: E402
 
 SEM_CICLO_MAX = 2700       # s (45 min) sem o monitor dar sinal de vida = travado; cada busca tem teto de 15 min
-SAIDA_MAX = 3              # s que a saída espera as threads terminarem o que estão fazendo
+SAIDA_MAX = 2              # s que a saída espera as threads terminarem o que estão fazendo
 
 logging.basicConfig(
     level=logging.INFO,
