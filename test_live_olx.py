@@ -87,8 +87,12 @@ def main():
         print(f"OK aluguel: {len(ads)} apartamentos na cidade, 2+ quartos, 1+ vaga, ficha completa")
         b["filtros_extra"]["bairros"] = ["Moema"]
         ads = s._pagina_de_busca(sessao, s._montar_url(b, 1), exige="loc_")
-        assert ads and all(avaliador.dados_imovel(x)["bairro"] == "moema" for x in ads), "bairro na URL não filtrou"
-        print(f"OK aluguel por bairro: {len(ads)} anúncios, todos no bairro")
+        no_bairro = [x for x in ads if avaliador.dados_imovel(x)["bairro"] == "moema"]
+        # a OLX mistura alguns anúncios de outros bairros na página do bairro: a URL
+        # tem de trazer a grande maioria de lá, e o filtro local fica só com eles
+        assert len(no_bairro) > 0.8 * len(ads) > 0, "bairro na URL não filtrou"
+        assert s.filtrar_produtos(b, ads) == no_bairro, "o filtro local deixou passar outro bairro"
+        print(f"OK aluguel por bairro: {len(no_bairro)} de {len(ads)} no bairro; o filtro local tira o resto")
         try:
             s._pagina_de_busca(sessao, s._montar_url({**b, "filtros_extra": {"cidade": "Cidade Que Nao Existe"}}, 1),
                                      exige="loc_")
