@@ -248,8 +248,8 @@ def init_db():
 def manutencao_diaria() -> bool:
     """1x/dia (True quando rodou): apaga o que não serve mais e faz backup
     consistente (VACUUM INTO em data/bot.db.bak). Descartado não visto há 30 dias
-    e qualquer anúncio não visto há 180 saem — antes o banco só crescia (8,8 mil
-    anúncios, 97% lixo). Anúncio com 👍/👎 fica: o classificador guarda cópia, mas
+    e qualquer anúncio não visto há 180 saem — antes o banco só crescia (milhares
+    de anúncios, quase tudo lixo). Anúncio com 👍/👎 fica: o classificador guarda cópia, mas
     o painel mostra. Métricas ficam 2 anos; anúncios encerrados, 400 dias."""
     bak = DB_PATH.with_suffix(".db.bak")
     anterior = bak.stat().st_mtime if bak.exists() else 0

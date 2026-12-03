@@ -40,11 +40,14 @@ OLX_ALERTA_APOS = 3600
 # 403/429: TODAS as buscas esperam, senão cada uma bate sozinha no bloqueio.
 # Insistir no bloqueio só piora o histórico do IP: a pausa começa em 15 min e
 # dobra a cada bloqueio seguido, sem leitura boa no meio (15, 30, 60, 60...).
-# Com a pausa fixa de 15 min, uma onda de bloqueio rendeu 8 tentativas seguidas,
-# uma a cada ~17 min, todas bloqueadas. A 1ª leitura boa volta a pausa p/ 15 min.
+# Com a pausa fixa de 15 min, numa onda de bloqueio o bot insistia: uma tentativa
+# a cada ~17 min, todas bloqueadas. A 1ª leitura boa volta a pausa p/ 15 min.
 OLX_PAUSA = 900
 OLX_PAUSA_MAX = 3600
 RAM_MAX = 200          # MB; o normal é ~76
+
+
+# ── EVENTOS P/ O PAINEL ───────────────────────────────────
 
 _broadcast_fn = None         # painel.evento: conta o evento p/ o navegador que consulta /api/status
 
@@ -495,7 +498,7 @@ def processar_busca(busca: dict):
         # Conta o que a OLX devolveu, não o que passou nos filtros locais: busca
         # com tudo filtrado refazia o scan completo (25 págs) a cada intervalo.
         # Busca já em monitor cujo resultado ficou vazio conclui o full diário: sem
-        # isso ele se repetia a CADA intervalo (472 vezes numa busca) e os anúncios
+        # isso ele se repetia a CADA intervalo (centenas de vezes numa busca) e os anúncios
         # dela nunca eram conferidos nem encerrados (ultimo_scan_full parado)
         db.concluir_scan(bid, busca["intervalo_min"],
                          scan_completo=fase == "scan" and (brutos > 0 or busca.get("fase") == "monitor"))
@@ -545,8 +548,8 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
     vencidas = db.buscas_para_processar() if time.monotonic() >= _olx_pausa_ate else []
     buscas = vencidas[:maximo]
     # Buscas que vencem juntas (todas, depois de uma pausa por bloqueio) saíam em
-    # rajada: 45 buscas em ~1 min, e o Cloudflare respondia com 403 — que pausava
-    # tudo por 15 min e juntava as buscas de novo (11 a 16 bloqueios por dia). O
+    # rajada: dezenas de buscas em ~1 min, e o Cloudflare respondia com 403 — que pausava
+    # tudo por 15 min e juntava as buscas de novo (vários bloqueios por dia). O
     # laço agora faz uma por volta, e a espera entre voltas espalha as vencidas por
     # até 80% do intervalo; cada busca é reagendada a partir do próprio fim e, uma
     # vez espalhadas, continuam espalhadas

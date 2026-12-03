@@ -995,7 +995,7 @@ def _regex_nomes(chave: str, carregar):
 
 def _outras_cidades(uf: str, cidade: str) -> list[str]:
     """Municípios do estado, menos a própria cidade e os que são pedaço de nome de
-    bairro dela ("Goiás" x "Jardim Goiás", "Jaraguá" x "Vila Jaraguá"). Sem a
+    bairro dela ("Aurora" x "Jardim Aurora", "Pontal" x "Vila Pontal"). Sem a
     lista de bairros carregada não dá p/ separar: devolve vazio."""
     bairros = db.nomes_locais(f"{uf}|{cidade}|")
     return [n for n in db.nomes_locais(f"mun:{uf}|")
@@ -1003,7 +1003,7 @@ def _outras_cidades(uf: str, cidade: str) -> list[str]:
 
 
 def _mesmo_bairro(x: str, y: str) -> bool:
-    """"Vila Nova" x "Setor Leste Vila Nova", "Centro" x "Central", "Osvaldo" x "Oswaldo"."""
+    """"Vila Nova" x "Setor Vila Nova", "Centro" x "Central", "Osvaldo" x "Oswaldo"."""
     import difflib
     return (x in y or y in x or (len(x) >= 5 and x[:5] == y[:5])
             or difflib.SequenceMatcher(None, x, y).ratio() >= 0.8)
@@ -1891,7 +1891,7 @@ def registrar_metricas():
 
 ultimo_processamento: str | None = None
 # ponytail: teto fixo por busca e passada; o 1º scan de uma busca ampla (ou um
-# bug, como o fuzz que gravou 50 buscas-lixo e mandou 170 alertas) não vira
+# bug, como o teste que gravou dezenas de buscas-lixo e mandou uma enxurrada) não vira
 # enxurrada. O resto fica no /top e no resumo.
 MAX_ALERTAS = 5
 _lock = threading.Lock()   # dois disparos da fila em paralelo -> notificação dupla
@@ -1968,8 +1968,8 @@ def processar_fila(notifier=None):
                     and item.get("descricao") and not _estoque(item):
                 alertas.append((item, av))
         adiados, enviados_agora = 0, {}
-        # mesmo bairro + mesmo preço + mesmo termo, na MESMA leva: um vendedor com 7
-        # anúncios iguais ("Rtx 3060 12gb Msi/Colorful/..." a 1.289, descrição copiada
+        # mesmo bairro + mesmo preço + mesmo termo, na MESMA leva: um vendedor com
+        # vários anúncios iguais (só a marca muda no título, descrição copiada
         # = loja disfarçada ou golpe em série) rendeu 5 alertas numa rodada. A
         # republicação só via os já gravados; aqui vale o que acabou de sair
         chave = lambda it: (it.get("termo"), it.get("local"), round(it.get("preco") or 0))

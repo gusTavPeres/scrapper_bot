@@ -37,7 +37,7 @@ from avaliador import produto_bate, avaliar, regras_do_texto, afirmado, norm
 
 _tmp = tempfile.TemporaryDirectory()
 # NUNCA o banco real: antes, rodar só um grupo de testes ("p6") usava data/bot.db
-# e o fuzz criou 50 buscas-lixo em produção (o bot real as raspou e alertou)
+# e o fuzz criou dezenas de buscas-lixo no banco de verdade (o bot as raspou e alertou)
 _BANCO_REAL = db.DB_PATH.resolve()
 db.DB_PATH = Path(_tmp.name) / "inicial.db"
 db.init_db()
@@ -230,10 +230,10 @@ geo._consultar_mapa = geo._consultar_cep = _sem_rede_real
 
 def test_p1_flight_dos_scripts():
     """C1: o array self.__next_f em runtime vem vazio; os dados estão nos <script>."""
-    html = pagina_olx([anuncio_olx(1546193183, "RTX 4090 MSI", 14500),
+    html = pagina_olx([anuncio_olx(1000000001, "RTX 4090 MSI", 14500),
                        {"advertisingId": "x", "deviceType": "d"}])   # propaganda
     ads = olx.extrair_anuncios(html)
-    assert len(ads) == 1 and ads[0]["list_id"] == 1546193183
+    assert len(ads) == 1 and ads[0]["list_id"] == 1000000001
     assert olx.extrair_anuncios(pagina_olx(flight=False)) is None     # layout mudou
     assert olx.extrair_anuncios(pagina_olx([], total=0)) == []        # busca vazia (como a OLX manda)
     assert olx.extrair_anuncios(pagina_olx(None, total=0)) == []      # sem a lista, mas total 0
@@ -356,11 +356,11 @@ def test_p1_upsert_enriquece():
     """N4: anúncio da era CSS (sem imagem/vendedor, data relativa) é completado."""
     novo_banco()
     bid = criar()
-    sem = {"url": "https://x/a-1499805297", "titulo": "RTX 3090", "preco": 100,
+    sem = {"url": "https://x/a-1000000002", "titulo": "RTX 3090", "preco": 100,
            "data_postagem": "Hoje, 18:35"}
     aid, novo, _ = db.upsert_anuncio(bid, sem)
     assert novo
-    cheio = {**sem, "list_id": 1499805297, "imagem": "https://i/1.jpg", "vendedor": "particular",
+    cheio = {**sem, "list_id": 1000000002, "imagem": "https://i/1.jpg", "vendedor": "particular",
              "atributos": "Condição: Usado", "data_postagem": "2026-10-22T18:35:00"}
     aid2, novo2, antigo = db.upsert_anuncio(bid, cheio)
     a = sql("SELECT * FROM anuncios WHERE id=?", aid)[0]
@@ -370,7 +370,7 @@ def test_p1_upsert_enriquece():
     assert antigo == 100
     assert sql("SELECT COUNT(*) FROM historico_precos WHERE anuncio_id=?", aid)[0][0] == 2
     assert sql("SELECT prioridade FROM fila WHERE anuncio_id=?", aid)[0][0] == 2
-    assert db.hash_anuncio("https://x/a-velho-1499805297") == db.hash_anuncio("q", 1499805297)
+    assert db.hash_anuncio("https://x/a-velho-1000000002") == db.hash_anuncio("q", 1000000002)
 
 
 # ═══ PARTE 2 — CICLO DE VIDA ══════════════════════════════
@@ -1457,7 +1457,7 @@ def test_p7_sinais_que_nunca_rodavam():
     m = avaliar(base, _COMPS)
     assert "usada em mineração" in m["contras"] and m["score"] < avaliar(_item(), _COMPS)["score"], m
     assert "usada em mineração" not in avaliar({**base, "termo": "rtx 3090 mineração"}, _COMPS)["contras"]
-    c = avaliar(_item(descricao=_item()["descricao"] + " Chama no whats 62 99999-1234."), _COMPS)
+    c = avaliar(_item(descricao=_item()["descricao"] + " Chama no whats 11 99999-1234."), _COMPS)
     assert any("fora da OLX" in o for o in c["observacoes"])
     assert avaliador._radical("placas") == "plac" and avaliador._radical("bom") == "bom"
     assert "sem garantia" in avaliar(_item(descricao="Sem garantia, mas funcionando bem e com nota."),
@@ -3634,9 +3634,9 @@ def test_p13_texto_diz_outro_lugar():
     cidade o anúncio sai, e quando dizem outro bairro a distância conta o mais longe."""
     novo_banco()
     db.salvar_coords_lote([("mun:go|cidade alfa", None, None), ("mun:go|vizinha do sul", None, None),
-                           ("mun:go|um", None, None), ("mun:go|goias", None, None),
+                           ("mun:go|um", None, None), ("mun:go|aurora", None, None),
                            ("go|cidade alfa|bairro um", -10.01, -50.0), ("go|cidade alfa|setor longe", -10.2, -50.0),
-                           ("go|cidade alfa|jardim goias", -10.02, -50.0), ("go|cidade alfa|setor central", -10.0, -50.0),
+                           ("go|cidade alfa|jardim aurora", -10.02, -50.0), ("go|cidade alfa|setor central", -10.0, -50.0),
                            ("go|cidade alfa|centro", -10.0, -50.0), ("go|cidade alfa|vila osvaldo", -10.0, -50.0),
                            ("go|cidade alfa|campos", -10.0, -50.0)])
     avaliador._nomes_cache.clear()
@@ -3647,11 +3647,11 @@ def test_p13_texto_diz_outro_lugar():
     assert cit("Kitnet mobiliada em Vizinha do Sul") == ("cidade", "vizinha do sul")
     assert cit("Alugo casa no Pontal-VIZINHA DO SUL") == ("cidade", "vizinha do sul")
     assert cit("Apartamento 2 quartos", "Rua 1, Setor X, Vizinha do Sul - GO. Ótima localização.") == ("cidade", "vizinha do sul")
-    for titulo, desc in (("Casa em Cidade Alfa - Goiás, Bairro Um", ""),                   # o estado não é outra cidade
-                         ("Apartamento no Jardim Goiás", ""), ("Casa", "Fácil acesso à saída para Vizinha do Sul."),
+    for titulo, desc in (("Casa em Cidade Alfa - Aurora, Bairro Um", ""),                  # nome que é pedaço de bairro não é outra cidade
+                         ("Apartamento no Jardim Aurora", ""), ("Casa", "Fácil acesso à saída para Vizinha do Sul."),
                          ("Casa próximo a Vizinha do Sul", ""), ("Casa na Avenida Vizinha do Sul", ""),
                          ("Apartamento Bairro Um", "A 10 min de Vizinha do Sul.")):
-        assert cit(titulo, desc, "Cidade Alfa, Jardim Goiás" if "Jardim" in titulo else "Cidade Alfa, Bairro Um") is None \
+        assert cit(titulo, desc, "Cidade Alfa, Jardim Aurora" if "Jardim" in titulo else "Cidade Alfa, Bairro Um") is None \
             or cit(titulo, desc)[0] != "cidade", (titulo, desc, cit(titulo, desc))
     ex = avaliador.triagem(b, {**_ap(titulo="Kitnet em Vizinha do Sul"), "descricao": ""})
     assert ex == (False, "o texto diz que fica em Vizinha Do Sul, não em Cidade Alfa"), ex
@@ -3668,10 +3668,10 @@ def test_p13_texto_diz_outro_lugar():
     # a distância conta o mais longe dos dois, e a avaliação avisa
     a = {**_ap(titulo="Apartamento no Setor Longe"), "descricao": "Dois quartos, sala e cozinha, com garagem coberta e portão eletrônico."}
     assert round(avaliador.distancia_km(b, a)) == 22 and "raio de 8 km" in avaliador.passa_filtros_imovel(b, a)[1]
-    perto = {**_ap(titulo="Apartamento no Jardim Goiás"), "descricao": a["descricao"]}
+    perto = {**_ap(titulo="Apartamento no Jardim Aurora"), "descricao": a["descricao"]}
     av = avaliar({**b, "anuncio_id": 1, "busca_id": 1, "instrucoes": "", "criterios_inclusao": [], "criterios_exclusao": [],
                   "preco_max": 3000, **perto}, [])
-    assert av["decisao"] == "APROVADO" and any("o texto cita Jardim Goias" in o for o in av["observacoes"]), av
+    assert av["decisao"] == "APROVADO" and any("o texto cita Jardim Aurora" in o for o in av["observacoes"]), av
     assert "a ~2,2 km" in " ".join(av["pros"])
     # sem as listas carregadas (cidade sem cadastro), nada é inventado
     novo_banco()
@@ -4160,7 +4160,7 @@ def test_p16_anuncio_removido_da_olx():
 
 
 def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
-    """45 buscas venciam juntas e saíam em ~1 min: o Cloudflare respondia 403, tudo
+    """Dezenas de buscas venciam juntas e saíam em ~1 min: o Cloudflare respondia 403, tudo
     pausava 15 min e elas se juntavam de novo. O laço faz UMA busca por volta e a
     espera entre voltas espalha as vencidas por até 80% do intervalo; pedido do
     usuário (busca nova, varrer agora, retomar, edição) passa na frente."""
@@ -4218,7 +4218,7 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     assert len(feitas) == 3 and esperas == [48 * 30 / n for n in (119, 118, 117)], (feitas, esperas)
 
 
-# ═══ PARTE 18 — AUDITORIA DE 24/11 (scheduler, banco, painel, Telegram) ═══
+# ═══ PARTE 18 — AUDITORIA (laço das buscas, banco, painel, Telegram) ═══
 
 def _an18(rec="COMPRAR", motivo=""):
     return {"decisao": "APROVADO", "resumo": "", "score": 9 if rec == "COMPRAR" else 6, "avaliacao_preco": "bom",
@@ -4383,8 +4383,8 @@ def test_p18_entrou_no_teto_so_para_quem_o_teto_descartou():
 
 def test_p18_busca_em_monitor_com_resultado_vazio_conclui_o_full():
     """Busca já em monitor cujo resultado ficava vazio nunca atualizava
-    `ultimo_scan_full`: o "full re-scan diário" se repetia a CADA intervalo (472
-    vezes numa busca de produção) e os anúncios dela nunca eram conferidos nem
+    `ultimo_scan_full`: o "full re-scan diário" se repetia a CADA intervalo (centenas
+    de vezes numa busca) e os anúncios dela nunca eram conferidos nem
     encerrados. O 1º scan vazio continua sem virar monitor."""
     novo_banco()
     bid = criar()
@@ -4411,8 +4411,8 @@ def test_p18_busca_em_monitor_com_resultado_vazio_conclui_o_full():
 
 def test_p18_sumidos_contam_um_dia_so():
     """`sumidos` da foto diária usava 3 dias sobre `visto_ate`: o removido da OLX
-    (visto há pouco) entrava em 3 fotos seguidas (19-31 encerrados por dia viravam
-    46-80). Agora é `encerrado_em` nas últimas 24 h; a coluna entra em banco que já
+    (visto há pouco) entrava em 3 fotos seguidas (o número do dia saía quase
+    triplicado). Agora é `encerrado_em` nas últimas 24 h; a coluna entra em banco que já
     existe pelo init_db."""
     novo_banco()
     bid = criar()
@@ -4526,7 +4526,7 @@ def test_p18_add_nao_cria_imovel_e_painel_recebe_o_que_le():
     for cmd in ("/add casa tipo=imovel estado=go", "/add casa estado=go categoria=imovel"):
         assert "/addaluguel" in tg.tratar_comando(cmd), cmd
     assert not db.listar_buscas()
-    assert "criada" in tg.tratar_comando("/addaluguel estado=go cidade=goiania quartos=2 max=2000")
+    assert "criada" in tg.tratar_comando("/addaluguel estado=go cidade=cidade_alfa quartos=2 max=2000")
     assert "criada" in tg.tratar_comando("/add rtx 3090 max=6000")
     c, A = cliente(), ("u", "p")
     js = (Path(painel.FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
@@ -4581,8 +4581,8 @@ def test_p19_area_de_casa():
 
 
 def test_p19_restricao_de_morador():
-    """"para moça" no singular (16844), "um único locatário" (16797, 17332...) e "sem
-    filhos" (16553) saíam como 🟢: restrição de morador aparece, mas não avisa."""
+    """"para moça" no singular, "um único locatário" e "sem filhos" saíam como 🟢:
+    restrição de morador aparece, mas não avisa."""
     assert avaliar(_ap19(), [])["alerta"] == "novo"
     for frase, rotulo in (("Aluga-se kitnet para moça.", "🚫 só para moças"),
                           ("Somente para moças.", "🚫 só para moças"),
@@ -4594,7 +4594,7 @@ def test_p19_restricao_de_morador():
 
 def test_p19_sem_video_integrado():
     """Processador "F" não tem vídeo integrado: é a especificação, não defeito
-    (17093 a R$ 280, 28% abaixo do mercado, saía IGNORAR "problema grave: sem vídeo")."""
+    (um a R$ 280, 28% abaixo do mercado, saía IGNORAR "problema grave: sem vídeo")."""
     for texto in ("Sem vídeo integrado (o F indica que precisa de placa de vídeo dedicada).",
                   "Processador Intel i5 9400F (F sem vídeo) LGA 1151", "Atenção versão sem vídeo onboard.",
                   "i5 9400F sem vídeo, precisa de placa"):
@@ -4610,11 +4610,11 @@ def test_p19_sem_video_integrado():
 
 
 def test_p19_negacao_em_lista():
-    """A negação vale p/ a lista inteira: item do meio (14116, 16560) e depois de
-    "ou qualquer" (14072) saíam "problema grave" em placa anunciada sem defeito."""
-    for texto in ("Placa 100% funcional, sem defeitos, artefatos ou qualquer tipo de problema.",       # 14116
-                  "Está em pleno funcionamento, sem artefatos, travamentos ou qualquer defeito.",       # 14072
-                  "Excelente estado de conservação, sem qualquer avaria, defeito ou marcas de uso.",    # 16560
+    """A negação vale p/ a lista inteira: item do meio e depois de "ou qualquer"
+    saíam "problema grave" em placa anunciada sem defeito."""
+    for texto in ("Placa 100% funcional, sem defeitos, artefatos ou qualquer tipo de problema.",
+                  "Está em pleno funcionamento, sem artefatos, travamentos ou qualquer defeito.",
+                  "Excelente estado de conservação, sem qualquer avaria, defeito ou marcas de uso.",
                   "Não possui riscos, amassados ou defeitos.", "Funcionando perfeitamente, defeito nenhum."):
         assert avaliador.problemas(norm(texto), "produto", []) == {}, (texto, avaliador.problemas(norm(texto), "produto", []))
         assert avaliar(_gpu19(descricao=_gpu19()["descricao"] + " " + texto), [])["alerta"] == "comprar", texto
@@ -4628,11 +4628,11 @@ def test_p19_negacao_em_lista():
 
 def test_p19_condominio_incluso():
     """O que o condomínio COBRE ("condomínio incluso água") e a taxa com valor próprio
-    ("inclusa, condomínio R$ 180") não são "condomínio incluso no aluguel" (15560: o
+    ("inclusa, condomínio R$ 180") não são "condomínio incluso no aluguel" (o
     total saía 1.314 em vez de 1.514, acima do teto, e o anúncio virava 🟢)."""
     custo = lambda texto, **kw: avaliador.custo_imovel(_ap(**kw), norm(texto))[0]
-    assert custo("Apartamento 201 R$ 2.000,00. Valor do condomínio incluso água R$ 500,00.") == 2600       # 15560
-    assert custo("Garagem coberta inclusa condomínio R$ 500,00 mensal incluso água e gás IPTU mensal 100,00.") == 2600   # 15584
+    assert custo("Apartamento 201 R$ 2.000,00. Valor do condomínio incluso água R$ 500,00.") == 2600
+    assert custo("Garagem coberta inclusa condomínio R$ 500,00 mensal incluso água e gás IPTU mensal 100,00.") == 2600
     assert custo("Condomínio incluso (água e gás).") == 2600
     # o incluso de verdade continua valendo
     assert custo("Condomínio incluso no aluguel.") == 2100 and custo("Valor já incluso IPTU e condomínio.") == 2000
@@ -4640,12 +4640,12 @@ def test_p19_condominio_incluso():
 
 
 def test_p19_kitnet_para_uma_pessoa():
-    """"Kitnet para 1 pessoa" é a moradia inteira (15252, a 0,2 km do ponto, saía
+    """"Kitnet para 1 pessoa" é a moradia inteira (a 0,2 km do ponto, saía
     "quarto/vaga compartilhada"): passa na triagem e a restrição desce a nota."""
     tri = lambda t, d="": avaliador.triagem({"tipo": "imovel", "termo": "", "filtros_extra": {}},
                                             {**_ap(titulo=t), "descricao": d})
-    for t in ("Kitnet para 1 pessoa no Setor Leste Universitário", "Apartamento para uma pessoa",
-              "Quarto, sala e cozinha no Setor Universitário", "Alugo quarto, sala e cozinha", "Quarto/sala mobiliado"):
+    for t in ("Kitnet para 1 pessoa no Setor Leste", "Apartamento para uma pessoa",
+              "Quarto, sala e cozinha no Setor Um", "Alugo quarto, sala e cozinha", "Quarto/sala mobiliado"):
         assert tri(t) == (True, ""), (t, tri(t))
     for t in ("Aluguel para 1 pessoa, com água inclusa", "Vaga para uma pessoa", "Quarto individual com banheiro",
               "Alugo quarto perto da universidade", "Quarto mobiliado"):
@@ -4655,7 +4655,7 @@ def test_p19_kitnet_para_uma_pessoa():
 
 
 def test_p19_para_nao_e_acessorio():
-    """"PRA SAIR LOGO! RTX 5060" (13495, R$ 1.999 com mercado a 3.000) e "Placa de
+    """"PRA SAIR LOGO! RTX 5060" (R$ 1.999 com mercado a 3.000) e "Placa de
     vídeo para jogos" não são item PARA o produto."""
     for termo, titulo in (("rtx 5060", "PRA SAIR LOGO! RTX 5060 ASUS PRIME"), ("rtx 3060", "Para vender hoje RTX 3060 12GB"),
                           ("rtx 3060", "Placa de vídeo para jogos RTX 3060 12GB"),
@@ -4669,8 +4669,8 @@ def test_p19_para_nao_e_acessorio():
 
 
 def test_p19_cpu_e_o_processador():
-    """Em busca de processador, "CPU Intel Core i7-9700" é o processador (14206,
-    13994 saíam "anúncio é de cpu"); com o resto da máquina no título é o PC."""
+    """Em busca de processador, "CPU Intel Core i7-9700" é o processador
+    (saía "anúncio é de cpu"); com o resto da máquina no título é o PC."""
     for termo, titulo in (("i7 9700", "CPU Intel Core i7-9700 3.0ghz (4.7ghz Turbo Max), LGA 1151, Ddr4, 12Mb Cache, UHD 630"),
                           ("i5 9400f", "Processador Cpu Intel Core I5 9400F + Cooler Intel Original")):
         assert produto_bate(termo, titulo) == (True, ""), (titulo, produto_bate(termo, titulo))
@@ -4705,9 +4705,9 @@ def test_p19_atencao_nao_esconde_golpe():
 
 
 def test_p19_metade_exata_e_frase_pronta():
-    """Exatamente a metade do mercado é "metade" (17114: R$ 900 com o mercado a 1.800
+    """Exatamente a metade do mercado é "metade" (R$ 900 com o mercado a 1.800
     saía 🟢), e a descrição que é só o texto pronto da OLX conta como descrição
-    curta (13971, 16318: -43% e -49% saíam 🟢)."""
+    curta (-43% e -49% saíam 🟢)."""
     pronta = ("Potencialize seu setup com a Placa de Vídeo Gigabyte GeForce RTX 3060 Gaming OC 8GB GDDR6! Desfrute "
               "de gráficos incríveis, Ray Tracing e DLSS para uma experiência de jogo imersiva e fluida. Ideal para "
               "gamers e criadores de conteúdo que buscam alta performance.")
@@ -4725,7 +4725,7 @@ def test_p19_metade_exata_e_frase_pronta():
 def test_p19_acessorio_antes_do_produto():
     """A posição do produto no título é por palavra inteira (o "ti" casava dentro de
     "venTIlador", o "pro" em "PROtetor"), e dissipador/GPU block são acessório
-    (17144, 17139, 16760, 16949, 16748 passavam na identidade)."""
+    (vários passavam na identidade)."""
     for termo, titulo in (("rtx 3060 ti", "Ventilador Cooler RTX 3060 Ti"), ("iphone 13 pro", "Protetor de tela iPhone 13 Pro"),
                           ("rtx 4080", "DISSIPADOR RTX 4080 ASUS ROG"), ("rtx 4090", "Gpu block msi rtx 4090 trio"),
                           ("rtx 3070 ti", "Dissipador e Ventoinhas RTX 3070 TI 1 Click Galax"), ("rtx 3070", "GPU BLOCK RTX 3070")):
@@ -4756,19 +4756,19 @@ def test_p19_criterio_que_comeca_com_sem():
 
 
 def test_p19_bairro_citado_na_descricao():
-    """Na descrição, "no centro da cidade" (16846), "Centro Odontológico" (15457), o
-    nome de prédio (17082) e o que vem depois de "próximo" (16337) não são o endereço."""
+    """Na descrição, "no centro da cidade", "Centro Odontológico", o nome de prédio
+    e o que vem depois de "próximo" não são o endereço."""
     novo_banco()
     db.salvar_coords_lote([("mun:go|cidade alfa", None, None), ("go|cidade alfa|bairro um", -10.01, -50.0),
-                           ("go|cidade alfa|centro", -10.0, -50.0), ("go|cidade alfa|campinas", -10.1, -50.0),
+                           ("go|cidade alfa|centro", -10.0, -50.0), ("go|cidade alfa|aurora", -10.1, -50.0),
                            ("go|cidade alfa|setor sul", -10.05, -50.0), ("go|cidade alfa|setor longe", -10.2, -50.0)])
     avaliador._nomes_cache.clear()
     b = {"tipo": "imovel", "estado": "go", "termo": "", "filtros_extra": {"cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 8}}
     cit = lambda desc, titulo="Apartamento 2 quartos": avaliador.local_citado(b, {**_ap(titulo=titulo), "descricao": desc})
     for desc in ("O prédio fica praticamente no centro da cidade, próximo a supermercados.",
-                 "O imóvel fica próximo ao Crool Centro Odontológico e a colégios.",
-                 "Localizado na cobertura do Gran Campinas, o apartamento tem posição nascente.",
-                 "Localizado na rua 222, próximo ao Cepal do Setor Sul, em região de fácil acesso."):
+                 "O imóvel fica próximo ao Alfa Centro Odontológico e a colégios.",
+                 "Localizado na cobertura do Gran Aurora, o apartamento tem posição nascente.",
+                 "Localizado na rua 10, próximo ao ginásio do Setor Sul, em região de fácil acesso."):
         assert cit(desc) is None, (desc, cit(desc))
     assert cit("Imóvel localizado no Setor Longe, perto de tudo.") == ("bairro", "setor longe")
     assert cit("Fica no Setor Sul, a duas quadras da praça.") == ("bairro", "setor sul")
@@ -4777,7 +4777,7 @@ def test_p19_bairro_citado_na_descricao():
 
 
 def test_p19_proposta_de_troca_nao_e_negociar():
-    """"Aceito propostas de troca" não é aceitar proposta de preço (16922: R$ 1.900
+    """"Aceito propostas de troca" não é aceitar proposta de preço (R$ 1.900
     com teto de 1.750 saiu como "negociável até o seu teto")."""
     it = lambda frase: _item(termo="rtx 3070", titulo="Troco ou vendo RTX 3070", preco=1900, preco_max=1750,
                              descricao="VENDO OU TROCO - RTX 3070 ZOTAC OC 8GB. Tenho interesse em venda ou troca por "
@@ -4795,8 +4795,8 @@ def test_p19_proposta_de_troca_nao_e_negociar():
 
 
 def test_p19_temporada_e_quarto_na_descricao():
-    """A descrição também entrega a diária (15996, 15269) e o quarto avulso (17074,
-    "Alugo quarto para [evento]" a R$ 200, que saiu como ⚠️); "limpeza diária" não."""
+    """A descrição também entrega a diária e o quarto avulso ("Alugo quarto para
+    [evento]" a R$ 200, que saiu como ⚠️); "limpeza diária" não."""
     tri = lambda d, t="Flat mobiliado no Bairro Um": avaliador.triagem(
         {"tipo": "imovel", "termo": "", "filtros_extra": {}}, {**_ap(titulo=t), "descricao": d})
     for d in ("Excelente estrutura para hospedagem na cidade. Diárias: 2 hóspedes R$ 250/dia.",
@@ -4813,7 +4813,7 @@ def test_p19_temporada_e_quarto_na_descricao():
 
 
 def test_p19_familia_do_processador_digitada_errado():
-    """"intel i8 8700k" (17345, R$ 350 com teto de 550): o modelo confere e é único
+    """"intel i8 8700k" (R$ 350 com teto de 550): o modelo confere e é único
     entre as famílias; só o dígito do "i7" saiu errado. Outro modelo segue fora."""
     assert produto_bate("i7 8700k", "intel i8 8700k") == (True, "")
     assert produto_bate("i7 8700k", "Processador i8-8700K 3.7ghz") == (True, "")
@@ -4825,7 +4825,7 @@ def test_p19_familia_do_processador_digitada_errado():
 
 
 def test_p19_fundo_de_terreno():
-    """"Imóvel de fundo de terreno" (17338) é casa de fundos: desce a nota."""
+    """"Imóvel de fundo de terreno" é casa de fundos: desce a nota."""
     limpa = avaliar(_ap19(), [])
     fundo = avaliar(_ap19("ATENÇÃO: Imóvel de fundo de terreno, sendo assim NÃO tem vaga de garagem."), [])
     assert "casa de fundos" in fundo["contras"] and fundo["score"] == limpa["score"] - 1, (limpa, fundo)
@@ -4834,7 +4834,7 @@ def test_p19_fundo_de_terreno():
 
 
 def test_p19_instabilidade_declarada():
-    """17422 saiu 🟢 com o vendedor dizendo que a placa "apresentou lag" e que pode ser
+    """Um anúncio saiu 🟢 com o vendedor dizendo que a placa "apresentou lag" e que pode ser
     "a fonte morrendo": é ressalva (🟡 vale negociar). Quem nega o problema não paga."""
     d = ("Rtx 2060 Galax 1 click na caixa, super fria, só usada pra rodar jogos leves. Quando atualizei o driver essa "
          "semana ela apresentou lag no cs go, um amigo instalou o afterburner e reduziu em apenas 20mhz e a placa "
@@ -4901,7 +4901,7 @@ def test_p19_fila_relida_por_lote():
         db.obter_fila_pendente = ler
     assert set(leituras) == {200} and len(leituras) == 4, leituras           # 200 + 200 + 50 + vazia
     assert db.tamanho_fila() == 0
-    # todos pela regra NOVA (antes: 250 avaliados como "rtx 3090", fila apagada, 5 alertas errados)
+    # todos pela regra NOVA (antes: todos avaliados como "rtx 3090", fila apagada, alertas errados)
     assert sql("SELECT COUNT(*) FROM analises WHERE decisao='EXCLUIDO' AND motivo LIKE '%4090%'")[0][0] == 250
     assert n.enviados == [] and sql("SELECT COUNT(*) FROM anuncios WHERE notificado != 0")[0][0] == 0
     assert [(r["n"], r["comprar"], r["alertas"]) for r in n.resumos] in ([], [(250, 0, 0)]), n.resumos

@@ -34,8 +34,9 @@ navegador) e avisa no Telegram quando aparece uma oportunidade.
   ter certeza vem com o aviso); vendedor em série também não (mesma descrição ao
   mesmo preço em qualquer bairro, ou o 3º anúncio no mesmo bairro e preço);
   anúncio só de troca não alerta. Bloqueio da OLX
-  só vira aviso depois de 1 h sem conseguir ler; Telegram fora do ar não perde
-  alerta (sai quando ele volta).
+  pausa todas as buscas (15 min; 30 e depois 60 se o bloqueio se repete, de volta
+  a 15 na primeira leitura boa) e só vira aviso depois de 1 h sem conseguir ler;
+  Telegram fora do ar não perde alerta (sai quando ele volta).
 - **Imóveis para alugar** (`/addaluguel`, ou tipo "Imóvel" no painel): cidade e
   bairro vão na URL da OLX; quartos, vagas, área e tipo (apartamento, casa,
   quarto) filtram pela ficha do anúncio. O teto vale para o **custo total do
@@ -150,6 +151,31 @@ confere um anúncio sabidamente no ar: se ele também der 410, não apaga nada.
 Anúncio que só sumiu da busca há 2 dias, mas cuja página ainda existe, sai da
 lista de disponíveis e fica na caixa "sumiram da busca".
 
+## Arquitetura
+
+Só a biblioteca padrão do Python e o `curl_cffi` (HTTP com TLS de Chrome), sem
+framework. Um processo, código síncrono, uma thread para cada trabalho:
+
+| Módulo | O que faz |
+|---|---|
+| `main.py` | Entrada: lê o `.env`, inicia o banco, sobe o painel e os dois laços, vigia e encerra |
+| `monitor.py` | O laço das buscas: uma busca por volta, descrições, mercado, conferência dos anúncios no ar, quedas de preço, pausa por bloqueio, vigia de RAM |
+| `olx.py` | Leitura da OLX: sessão HTTP, URL e filtros da busca, payload RSC/HTML, descrição, CEP, checagem diária do formato |
+| `geo.py` | Raio de imóvel: coordenadas de CEP e bairro (IBGE, serviço de CEP, OpenStreetMap) |
+| `avaliador.py` | As regras: identidade, problemas, golpe, preço, classificador, fila de avaliação, métricas |
+| `telegram.py` | Telegram: envio dos alertas e comandos (long-poll), numa sessão HTTP só |
+| `painel.py` | API e arquivos do painel (`http.server`) |
+| `validacao.py` | Validação das buscas, a mesma para o painel e para o Telegram |
+| `banco.py` | Camada de dados (SQLite) |
+| `espera.py` | A espera única do programa, o pedido de saída e o prazo por busca |
+
+As threads: a do monitor, a do Telegram, uma por conexão do painel e a principal,
+que fica de cão de guarda (45 min sem o monitor dar sinal de vida = o processo se
+reinicia). Toda espera passa por `espera.dormir()`, que acaba na hora quando chega
+um SIGTERM ou Ctrl+C: o programa fecha o painel, dá 2 s para as threads saírem e
+termina com código 0. Cada busca tem 15 min de prazo, conferido antes de cada
+requisição à OLX; a que estoura fica marcada com erro e a próxima segue.
+
 ## Segurança
 
 O painel usa HTTP Basic **sem HTTPS**: ok em casa/VPN. Para expor na internet,
@@ -160,6 +186,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 153 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 158 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```
