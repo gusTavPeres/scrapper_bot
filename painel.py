@@ -336,6 +336,7 @@ class Painel(BaseHTTPRequestHandler):
     # Se a latência incomodar: protocol_version = "HTTP/1.1"
     server_version, sys_version = "painel", ""
     timeout = 30                         # cliente que conecta e não fala não prende a thread p/ sempre
+    _descartar = 0                       # bytes de um corpo recusado (413) ainda por chegar
 
     def log_message(self, *a):           # sem log de acesso
         pass
@@ -356,6 +357,10 @@ class Painel(BaseHTTPRequestHandler):
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(corpo)
+            # corpo recusado: depois de responder, lê e joga fora o que o cliente ainda está
+            # mandando (até um teto). Fechar com dados por ler vira RST e ele nem vê o 413
+            while self._descartar > 0 and (lido := self.rfile.read(min(self._descartar, 65536))):
+                self._descartar -= len(lido)
         except ConnectionError:          # o navegador desistiu no meio: não há a quem responder
             self.close_connection = True
 
@@ -381,14 +386,10 @@ class Painel(BaseHTTPRequestHandler):
         if not (tamanho.isascii() and tamanho.isdigit()):
             raise Erro(400, "Content-Length inválido")
         tamanho = int(tamanho)
-        if tamanho <= LIMITE_CORPO:
-            return self.rfile.read(tamanho)
-        # lê e joga fora antes de responder (até um teto): fechar a conexão com dados
-        # por ler vira RST e o cliente nem chega a ver o 413
-        resto = min(tamanho, 16 * LIMITE_CORPO)
-        while resto > 0 and (lido := self.rfile.read(min(resto, 65536))):
-            resto -= len(lido)
-        raise Erro(413, "corpo grande demais")
+        if tamanho > LIMITE_CORPO:
+            self._descartar = min(tamanho, 16 * LIMITE_CORPO)
+            raise Erro(413, "corpo grande demais")
+        return self.rfile.read(tamanho)
 
     def _rotear(self):
         corpo = self._ler_corpo()

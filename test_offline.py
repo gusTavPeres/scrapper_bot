@@ -5123,6 +5123,380 @@ def test_p20_coleta_ate_10_por_cento_e_avisa():
     assert "(acima do teto)" in tb.tratar_comando("/top")
 
 
+# ── P21: painel sem framework ────────────────
+# O painel passou do FastAPI/uvicorn p/ o http.server da biblioteca padrão, a
+# validação saiu do pydantic e o WebSocket virou um contador consultado pelo
+# navegador. Aqui fica o que o framework fazia sozinho e agora é código do bot.
+
+def _cru(porta: int, pedido: bytes) -> bytes:
+    """Manda bytes crus ao painel e devolve tudo o que ele respondeu até fechar."""
+    import socket
+    with socket.create_connection(("127.0.0.1", porta), timeout=10) as so:
+        so.sendall(pedido)
+        so.shutdown(socket.SHUT_WR)
+        partes = []
+        while (parte := so.recv(65536)):
+            partes.append(parte)
+    return b"".join(partes)
+
+
+def test_p21_metodo_desconhecido_head_e_tipos():
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    bid = criar()
+    # método que o painel não conhece: a resposta é a do roteador (JSON), nunca 500 nem página de erro
+    for metodo, caminho, codigo in (("FOO", "/api/buscas", 405), ("PUT", f"/api/buscas/{bid}", 405),
+                                    ("PROPFIND", "/", 405), ("FOO", "/static/app.js", 405),
+                                    ("OPTIONS", "/api/buscas", 405), ("DELETE", "/api/status", 405),
+                                    ("POST", "/", 405), ("FOO", "/nada", 404), ("GET", "/api", 404),
+                                    ("GET", "/api/buscas/", 404), ("GET", f"/api/buscas/{bid}", 405)):
+        r = c.pedir(metodo, caminho, auth=A)
+        assert r.status_code == codigo and r.headers["content-type"] == "application/json", (metodo, caminho, r.status_code)
+        assert set(r.json()) == {"detail"}
+    assert c.pedir("PUT", f"/api/buscas/{bid}", auth=A).headers["allow"] == "PATCH, DELETE"
+    assert c.pedir("FOO", "/api/buscas").status_code == 405                       # nem chega a pedir senha
+    assert c.pedir("FOO", "/api/buscas", auth=A, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert c.pedir("DELETE", "/static/app.js", headers={"Origin": "http://site-de-fora.example"}).status_code == 403
+    assert db.obter_busca(bid)["status"] == "ativa"
+    # HEAD: só nos arquivos, com o tamanho e sem corpo
+    r = c.pedir("HEAD", "/static/app.js")
+    assert r.status_code == 200 and r.content == b""
+    assert int(r.headers["content-length"]) == (painel.FRONTEND_DIR / "app.js").stat().st_size
+    for caminho in ("/", "/api/buscas"):
+        r = c.pedir("HEAD", caminho, auth=A)
+        assert r.status_code == 405 and r.content == b"", caminho
+    # tipo de cada arquivo (sem ele o navegador não carrega o JS nem o CSS) e tamanho exato
+    for caminho, tipo in (("/", "text/html"), ("/static/app.js", "javascript"), ("/static/style.css", "text/css"),
+                          ("/static/chart-4.4.0.umd.js", "javascript"), ("/static/app.js?v=2", "javascript"),
+                          ("/static/%61pp.js", "javascript")):
+        r = c.get(caminho, auth=A)
+        assert r.status_code == 200 and tipo in r.headers["content-type"], (caminho, r.headers)
+        assert "charset=utf-8" in r.headers["content-type"] and int(r.headers["content-length"]) == len(r.content) > 0
+    assert c.get("/static/app.js").content == (painel.FRONTEND_DIR / "app.js").read_bytes()
+    assert c.get("/api/buscas", auth=A).headers["content-type"] == "application/json"
+    # o navegador que já tem o arquivo não baixa de novo
+    r = c.get("/static/style.css")
+    r304 = c.get("/static/style.css", headers={"If-Modified-Since": r.headers["last-modified"]})
+    assert r304.status_code == 304 and r304.content == b""
+    for velho in ("Thu, 01 Jan 1970 00:00:00 GMT", "lixo", ""):
+        assert c.get("/static/style.css", headers={"If-Modified-Since": velho}).status_code == 200, velho
+    assert "Python" not in r.headers.get("server", "") and "BaseHTTP" not in r.headers.get("server", "")
+    # pedido que nem é HTTP: recusa do próprio servidor, sem derrubar nada
+    r = _cru(c.porta, b"\x16\x03\x01lixo\r\n\r\n")
+    assert b"Error code: 400" in r and b"Traceback" not in r, r[:200]
+    assert _cru(c.porta, b"") == b""
+    assert c.get("/api/buscas", auth=A).status_code == 200
+
+
+def test_p21_authorization_malformado():
+    novo_banco()
+    c = cliente()
+    b64 = lambda t: base64.b64encode(t if isinstance(t, bytes) else t.encode()).decode()
+    ruins = ["Basic", "Basic ", "Basic !!!", "Basic " + b64("sem-dois-pontos"), "Bearer " + b64("u:p"), b64("u:p"),
+             "Basic " + b64("u:p") + "x", "Basic " + b64(b"u\xe3:p"), "Basic " + b64(b"\xff\xfe:p"),
+             "Basic " + b64("u:errada"), "Basic " + b64("x:p"), "Basic " + b64(":"), "Basic " + b64("u:"),
+             "Basic " + b64(":p"), "Basic " + b64("u:p:"), "Basic " + b64("U:p"), "Basic " + b64("u:p\n"),
+             "Digest username=u", "Basic " + "A" * 20000, "Basic=" + b64("u:p"), "Negotiate"]
+    for cab in ruins:
+        for metodo, caminho in (("GET", "/"), ("GET", "/api/buscas"), ("POST", "/api/buscas/1/pausar")):
+            r = c.pedir(metodo, caminho, headers={"Authorization": cab})
+            assert r.status_code == 401 and r.headers["www-authenticate"] == "Basic", (cab[:40], caminho, r.status_code)
+            assert set(r.json()) == {"detail"}
+    r = c.post("/api/buscas", json={"nome": "n", "termo": "rtx 3090"}, headers={"Authorization": ruins[3]})
+    assert r.status_code == 401 and db.listar_buscas() == []
+    for cab in ("Basic " + b64("u:p"), "basic " + b64("u:p"), "BASIC   " + b64("u:p") + " "):
+        assert c.get("/api/buscas", headers={"Authorization": cab}).status_code == 200, cab
+    original = painel.SENHA
+    try:
+        painel.SENHA = "a:b c"                                 # dois-pontos e espaço na senha
+        assert c.get("/", headers={"Authorization": "Basic " + b64("u:a:b c")}).status_code == 200
+        assert c.get("/", headers={"Authorization": "Basic " + b64("u:a")}).status_code == 401
+        painel.SENHA = ""                                      # sem senha configurada ninguém entra
+        assert c.get("/", headers={"Authorization": "Basic " + b64("u:")}).status_code == 401
+    finally:
+        painel.SENHA = original
+
+
+def test_p21_corpo_gigante_json_quebrado_e_numero_gigante():
+    import socket
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    J = {"Content-Type": "application/json"}
+    boa = b'{"nome": "n", "termo": "rtx 3090"'
+    # corpo além do limite: 413 em qualquer rota, sem ler p/ a memória e sem gravar nada
+    grande = boa + b', "lixo": "' + b"x" * painel.LIMITE_CORPO + b'"}'
+    for metodo, caminho in (("POST", "/api/buscas"), ("POST", "/api/buscas/1/pausar"), ("PATCH", "/api/buscas/1"),
+                            ("GET", "/api/buscas"), ("POST", "/static/app.js"), ("POST", "/nada")):
+        r = c.pedir(metodo, caminho, auth=A, content=grande, headers=J)
+        assert r.status_code == 413 and r.json() == {"detail": "corpo grande demais"}, (metodo, caminho, r.status_code)
+    assert c.post("/api/buscas", content=boa + b', "x": "' + b"x" * (8 * painel.LIMITE_CORPO) + b'"}',
+                  headers=J).status_code == 413                                  # 8 MiB, e sem senha
+    assert db.listar_buscas() == []
+    no_limite = boa + b', "lixo": "' + b"x" * (painel.LIMITE_CORPO - len(boa) - 13) + b'"}'
+    assert len(no_limite) == painel.LIMITE_CORPO
+    assert c.post("/api/buscas", auth=A, content=no_limite, headers=J).status_code == 201       # campo a mais é ignorado
+    # tamanho declarado e não mandado: responde na hora (não espera 100 GB que nunca chegam)
+    with socket.create_connection(("127.0.0.1", c.porta), timeout=10) as so:
+        so.sendall(b"POST /api/buscas HTTP/1.1\r\nHost: testserver\r\nContent-Length: 99999999999\r\n\r\n")
+        t0 = time.monotonic()
+        assert so.recv(65536).startswith(b"HTTP/1.0 413 ") and time.monotonic() - t0 < 5
+    for tamanho in (b"abc", b"-1", b"1.5", b"0x10", b"\xc2\xb2", b"1 2"):
+        r = _cru(c.porta, b"POST /api/buscas HTTP/1.1\r\nHost: testserver\r\nContent-Length: " + tamanho + b"\r\n\r\n")
+        assert r.startswith(b"HTTP/1.0 400 ") and b"Traceback" not in r, (tamanho, r[:60])
+    r = _cru(c.porta, b"POST /api/buscas HTTP/1.1\r\nHost: testserver\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    assert r.startswith(b"HTTP/1.0 411 ")
+    # JSON quebrado ou do tipo errado: 4xx com a frase, nunca 500
+    for corpo, cab, codigo, detalhe in (
+            (b'{"nome": ', J, 422, "dados inválidos"),
+            (b"{'nome': 'n'}", J, 422, "dados inválidos"),
+            (b"", J, 422, " é obrigatório"),
+            (b"null", J, 422, " é obrigatório"),
+            (b"[]", J, 422, "dados inválidos"),
+            (b'"texto"', J, 422, "dados inválidos"),
+            (b"5", J, 422, "dados inválidos"),
+            (b'{"nome": "\xff"}', J, 400, "There was an error parsing the body"),
+            (b"[" * 200_000, J, 400, "There was an error parsing the body"),
+            (boa + b"}", {"Content-Type": "text/plain"}, 422, "dados inválidos"),
+            (boa + b"}", {}, 422, "dados inválidos"),
+            (boa + b', "criterios_inclusao": "' + b"[" * 200_000 + b'"}', J, 422, "cada item tem no máximo 200 caracteres"),
+            (boa + b', "filtros_extra": "' + b"[" * 200_000 + b'"}', J, 422, "valor inválido para filtros de carro/imóvel"),
+            (boa + b', "preco_max": 1e999}', J, 422, "valor inválido para preço máximo"),
+            (boa + b', "preco_min": NaN}', J, 422, "valor inválido para preço mínimo"),
+            (boa + b', "preco_min": ' + b"9" * 4000 + b"}", J, 422, "preço mínimo fora do limite permitido (100000000)"),
+            (boa + b', "preco_min": ' + b"9" * 5000 + b"}", J, 400, "There was an error parsing the body"),   # o json do Python recusa
+            (b'{"nome": "\\ud800", "termo": "rtx 3090"}', J, 422, "valor inválido para nome"),
+            (boa + b', "intervalo_min": [1], "garantia": {}}', J, 422,
+             "valor inválido para garantia (use: , pay, pay_entrega); intervalo precisa ser um número inteiro")):
+        r = c.post("/api/buscas", auth=A, content=corpo, headers=cab)
+        assert (r.status_code, r.json()["detail"]) == (codigo, detalhe), (corpo[:50], r.status_code, r.text[:200])
+        assert r.headers["content-type"] == "application/json" and "Traceback" not in r.text
+    assert c.post("/api/buscas", auth=A, content=boa + b"}", headers={"Content-Type": "application/vnd.x+json; charset=utf-8"}).status_code == 201
+    bid = c.post("/api/buscas", auth=A, content=boa + b"}", headers={"Content-Type": "APPLICATION/JSON"}).json()["id"]
+    assert len(db.listar_buscas()) == 3
+    aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-2100001", "titulo": "t", "preco": 1})
+    for corpo, detalhe in ((b"{}", "gostou é obrigatório"), (b'{"gostou": "talvez"}', "valor inválido para gostou"),
+                           (b'{"gostou": 2}', "valor inválido para gostou"), (b"[true]", "dados inválidos")):
+        r = c.post(f"/api/anuncios/{aid}/feedback", auth=A, content=corpo, headers=J)
+        assert (r.status_code, r.json()["detail"]) == (422, detalhe), (corpo, r.text)
+    for corpo, gravado in ((b'{"gostou": true}', 1), (b'{"gostou": "false"}', 0), (b'{"gostou": null}', None)):
+        assert c.post(f"/api/anuncios/{aid}/feedback", auth=A, content=corpo, headers=J).status_code == 200
+        assert [r["feedback"] for r in db.listar_resultados(bid) if r["id"] == aid] == [gravado], corpo
+    # id, offset e limite: gigantes ou que não são número
+    G = "9" * 20
+    for caminho, detalhe in (
+            (f"/api/buscas/{G}/stats", "número grande demais"),
+            (f"/api/buscas/{G}/categorias", "número grande demais"),
+            (f"/api/buscas/{bid}/resultados?offset={G}", "número grande demais"),
+            (f"/api/buscas/{'9' * 5000}/stats", "valor inválido para bid"),
+            ("/api/buscas/abc/stats", "bid precisa ser um número inteiro"),
+            (f"/api/buscas/{bid}/resultados?limite=muitos", "limite precisa ser um número inteiro"),
+            (f"/api/buscas/{bid}/resultados?limite=", "limite precisa ser um número inteiro"),
+            (f"/api/buscas/{bid}/resultados?ativos=talvez", "valor inválido para ativos"),
+            ("/api/buscas/x/resultados?limite=y&offset=1.5&ativos=2",
+             "bid precisa ser um número inteiro; limite precisa ser um número inteiro; "
+             "offset precisa ser um número inteiro; valor inválido para ativos"),
+            ("/api/anuncios?limite=1e3", "limite precisa ser um número inteiro"),
+            ("/api/anuncios?tipo=barco", "tipo deve ser produto, carro ou imovel"),
+            ("/api/metricas?tipo=", "tipo deve ser produto, carro ou imovel")):
+        r = c.get(caminho, auth=A)
+        assert (r.status_code, r.json()["detail"]) == (422, detalhe), (caminho[:60], r.status_code, r.text[:200])
+    for metodo, caminho in (("POST", f"/api/buscas/{G}/pausar"), ("DELETE", f"/api/buscas/{G}"),
+                            ("POST", f"/api/anuncios/{G}/feedback")):
+        r = c.pedir(metodo, caminho, auth=A, json={"gostou": True})
+        assert (r.status_code, r.json()["detail"]) == (422, "número grande demais"), (caminho, r.text)
+    r = c.patch(f"/api/buscas/{G}", auth=A, json={"nome": "x"})
+    assert (r.status_code, r.json()["detail"]) == (422, "número grande demais")
+    # o que continua valendo: limite além do teto é cortado, negativos não quebram, repetido vale o último
+    assert c.get(f"/api/buscas/{bid}/resultados?limite={G}&offset=-5&ativos=1&q=%25&ordem=xyz", auth=A).json() == []
+    assert len(c.get(f"/api/buscas/{bid}/resultados?limite=abc&limite=1", auth=A).json()) == 1
+    assert c.get("/api/buscas/-1/stats", auth=A).status_code == 200 and c.post("/api/buscas/-1/pausar", auth=A).status_code == 404
+    assert c.get(f"/api/buscas/%20{bid}.0/categorias", auth=A).status_code == 200            # " 5.0" ainda é o 5
+
+
+def test_p21_erro_interno_nao_vaza_traceback():
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    logs = []
+    h = logging.Handler(); h.emit = lambda rec: logs.append((rec.getMessage(), bool(rec.exc_info)))
+    reg = logging.getLogger("painel")
+    reg.addHandler(h); reg.propagate = False
+    original = db.listar_buscas
+    db.listar_buscas = lambda: (_ for _ in ()).throw(RuntimeError("segredo-do-banco"))
+    try:
+        r = c.get("/api/buscas?x=1", auth=A)
+    finally:
+        db.listar_buscas = original
+        reg.removeHandler(h); reg.propagate = True
+    assert r.status_code == 500 and r.text == "Internal Server Error"
+    assert "segredo" not in r.text and "Traceback" not in r.text
+    assert logs == [("painel: erro em GET '/api/buscas?x=1'", True)], logs       # o traceback fica no log
+    assert c.get("/api/buscas", auth=A).status_code == 200                          # e o painel segue de pé
+
+
+def test_p21_static_so_serve_o_frontend():
+    c, A = cliente(), ("u", "p")
+    assert (painel.FRONTEND_DIR.parent / "main.py").is_file()
+    for caminho in ("/static/../main.py", "/static/%2e%2e/main.py", "/static/..%2fmain.py", "/static/%2e%2e%2fmain.py",
+                    "/static/..%5cmain.py", "/static/./../main.py", "/static/app.js/../../main.py",
+                    "/static/../frontend/../main.py", "/static//etc/passwd", "/static/%2fetc%2fpasswd",
+                    "/static/../../../../../../../etc/passwd", "/static/%252e%252e/main.py", "/static/....//main.py",
+                    "/static/", "/static", "/static/.", "/static/..", "/static/%00", "/static/app.js%00.css",
+                    "/static/nao-existe.js", "/static/" + "a" * 5000, "/static/app.js/x",
+                    "/..%2fmain.py", "/../main.py", "/static/..%2f.env", "/static/%2e%2e/data/bot.db"):
+        r = c.get(caminho, auth=A)
+        assert r.status_code == 404 and r.json() == {"detail": "Not Found"}, (caminho[:60], r.status_code, r.text[:80])
+    # link simbólico p/ fora não serve; subpasta de dentro serve
+    tmp = Path(tempfile.mkdtemp(dir=_tmp.name))
+    (tmp / "segredo.txt").write_text("senha=123")
+    raiz = tmp / "frontend"
+    (raiz / "sub").mkdir(parents=True)
+    (raiz / "sub" / "x.css").write_text("a{}")
+    (raiz / "ok.txt").write_text("ok")
+    (raiz / "sem-extensao").write_text("ok")
+    (raiz / "fora.txt").symlink_to(tmp / "segredo.txt")
+    (raiz / "pasta-fora").symlink_to(tmp)
+    original = painel.FRONTEND_DIR
+    painel.FRONTEND_DIR = raiz
+    try:
+        assert c.get("/static/ok.txt").text == "ok" and c.get("/static/sub/x.css").headers["content-type"].startswith("text/css")
+        assert c.get("/static/sem-extensao").headers["content-type"].startswith("text/plain")
+        assert c.get("/static/sub/../ok.txt").text == "ok"
+        for caminho in ("/static/fora.txt", "/static/pasta-fora/segredo.txt", "/static/../segredo.txt", "/static/sub"):
+            r = c.get(caminho)
+            assert r.status_code == 404 and "senha" not in r.text, caminho
+        assert c.get("/", auth=A).status_code == 404                              # sem index.html: 404, não 500
+    finally:
+        painel.FRONTEND_DIR = original
+
+
+def test_p21_conexoes_simultaneas_e_cliente_lento():
+    import socket
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    bid = criar()
+    # clientes que conectam e não terminam o pedido não seguram os outros
+    lentos = [socket.create_connection(("127.0.0.1", c.porta)) for _ in range(20)]
+    for i, so in enumerate(lentos):
+        so.sendall(b"POST /api/buscas HTTP/1.1\r\nContent-Length: 50\r\n\r\n{" if i % 2 else b"GET /api/bus")
+    erros, feitos = [], []
+    def trabalho(i):
+        try:
+            for j in range(5):
+                assert bid in [b["id"] for b in c.get("/api/buscas", auth=A).json()]
+                assert c.post(f"/api/buscas/{bid}/{'pausar' if i % 2 else 'retomar'}", auth=A).json() == {"ok": True}
+                assert len(c.get("/static/style.css").content) > 1000
+                r = c.post("/api/buscas", auth=A, json={"nome": f"n{i}-{j}", "termo": "rtx 3090"})
+                assert r.status_code == 201, r.text
+                assert c.get("/api/status", auth=A).status_code == 200
+            feitos.append(i)
+        except Exception as e:
+            erros.append(repr(e))
+    v0 = painel.versao
+    ts = [threading.Thread(target=trabalho, args=(i,)) for i in range(30)]
+    t0 = time.monotonic()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(120)
+    assert not erros and len(feitos) == 30, (erros[:3], len(feitos))
+    nomes = [b["nome"] for b in db.listar_buscas()]
+    assert len(nomes) == 151 and len(set(nomes)) == 151                         # nenhuma escrita perdida nem repetida
+    assert painel.versao == v0 + 300                                             # 150 buscas criadas + 150 pausar/retomar
+    assert time.monotonic() - t0 < 60
+    for so in lentos:
+        so.close()
+    assert c.get("/api/status", auth=A).status_code == 200
+
+
+def test_p21_contador_de_versao():
+    import re
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    le = lambda: c.get("/api/status", auth=A).json()
+    v = le()["versao"]
+    assert le()["versao"] == v                                                   # consultar não conta
+    # cada escrita pelo painel conta um evento (o que antes ia pelo WebSocket)
+    bid = c.post("/api/buscas", auth=A, json={"nome": "n", "termo": "rtx 3090"}).json()["id"]
+    assert le()["versao"] == v + 1
+    for i, (metodo, caminho, corpo) in enumerate((("POST", f"/api/buscas/{bid}/pausar", None),
+                                                  ("POST", f"/api/buscas/{bid}/retomar", None),
+                                                  ("PATCH", f"/api/buscas/{bid}", {"nome": "outro"}),
+                                                  ("PATCH", f"/api/buscas/{bid}", {"nome": "outro"}))):
+        assert c.pedir(metodo, caminho, auth=A, **({"json": corpo} if corpo else {})).status_code == 200
+        assert le()["versao"] == v + 2 + i, caminho
+    v = le()["versao"]
+    # leitura, scan-agora (o evento vem quando a varredura roda) e pedido recusado não contam
+    for metodo, caminho, kw, codigo in (("GET", "/api/buscas", {}, 200), ("GET", f"/api/buscas/{bid}/stats", {}, 200),
+                                        ("POST", f"/api/buscas/{bid}/scan-agora", {}, 200),
+                                        ("POST", "/api/buscas/999/pausar", {}, 404),
+                                        ("PATCH", f"/api/buscas/{bid}", {"json": {"termo": ""}}, 422),
+                                        ("POST", "/api/buscas", {"json": {"nome": ""}}, 422),
+                                        ("DELETE", f"/api/buscas/{bid}", {"headers": {"Sec-Fetch-Site": "cross-site"}}, 403)):
+        assert c.pedir(metodo, caminho, auth=A, **kw).status_code == codigo, caminho
+    assert c.delete(f"/api/buscas/{bid}").status_code == 401 and le()["versao"] == v
+    assert c.delete(f"/api/buscas/{bid}", auth=A).status_code == 200 and le()["versao"] == v + 1
+    # novidades: só anúncio avaliado e varredura concluída, por busca (é o que oferece o botão "Atualizar")
+    antes = le()
+    painel.evento({"tipo": "busca_status", "busca_id": 700, "status": "rodando"})
+    painel.evento({"tipo": "fila", "tamanho": 0})
+    assert "700" not in le()["novidades"] and le()["versao"] == antes["versao"] + 2
+    painel.evento({"tipo": "avaliado", "busca_id": 700, "anuncio_id": 1})
+    s1 = le()
+    assert s1["novidades"]["700"] == s1["versao"] == antes["versao"] + 3
+    painel.evento({"tipo": "busca_concluida", "busca_id": 800, "fase": "scan"})
+    painel.evento({"tipo": "busca_status", "busca_id": 800})
+    s2 = le()
+    assert s2["novidades"]["800"] == s2["versao"] - 1 and s2["novidades"]["700"] == s1["versao"]
+    # seguro p/ threads: scheduler, avaliador e painel contam ao mesmo tempo
+    def rajada():
+        for _ in range(2000):
+            painel.evento({"tipo": "avaliado", "busca_id": 900})
+    ts = [threading.Thread(target=rajada) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    s3 = le()
+    assert s3["versao"] == s2["versao"] + 16000 and s3["novidades"]["900"] == s3["versao"]
+    # scheduler e avaliador avisam pelo mesmo contador
+    scheduler.set_broadcast(painel.evento); avaliador.set_broadcast(painel.evento)
+    try:
+        scheduler._broadcast({"tipo": "busca_concluida", "busca_id": 1000})
+        avaliador._broadcast({"tipo": "avaliado", "busca_id": 1001})
+    finally:
+        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
+    scheduler._broadcast({"tipo": "busca_concluida", "busca_id": 1002})         # sem painel (testes, scripts): não explode
+    s4 = le()
+    assert (s4["versao"], s4["novidades"]["1000"], s4["novidades"]["1001"]) == (s3["versao"] + 2, s3["versao"] + 1, s3["versao"] + 2)
+    assert "1002" not in s4["novidades"]
+    # o navegador: sem WebSocket; consulta em intervalo e ao voltar p/ a aba; nunca redesenha sozinho
+    js = (painel.FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
+    assert "WebSocket" not in js and "/ws" not in js and "conectarWS" not in js
+    assert re.search(r"setInterval\(carregarStatus, 1[0-5]000\)", js) and "visibilitychange" in js
+    corpo = js[js.index("async function carregarStatus"):js.index("let _novidadesTimer")]
+    assert "avisarNovidades()" in corpo and "carregarBuscas()" in corpo and "s.versao !== versao" in corpo
+    assert "mostrar(" not in corpo and "navegar(" not in corpo and "innerHTML" not in corpo
+
+
+def test_p21_sem_framework():
+    """Só biblioteca padrão + curl_cffi (e requests, por ora): nada importa os pacotes que saíram."""
+    import sys
+    import main  # noqa: F401
+    fora = {"fastapi", "starlette", "uvicorn", "pydantic", "pydantic_core", "websockets", "httpx"}
+    assert not fora & {m.split(".")[0] for m in sys.modules}, fora & {m.split(".")[0] for m in sys.modules}
+    pasta = Path(__file__).parent
+    pacotes = {l.split("==")[0].strip() for l in (pasta / "requirements.txt").read_text().splitlines()
+               if l.strip() and not l.startswith("#")}
+    assert pacotes == {"requests", "curl_cffi", "tzdata"}, pacotes
+    assert not (pasta / "models.py").exists()
+    # validacao.py é puro: importa só a biblioteca padrão e não conhece banco nem rede
+    import ast
+    mods = {n.names[0].name if isinstance(n, ast.Import) else n.module
+            for n in ast.walk(ast.parse((pasta / "validacao.py").read_text(encoding="utf-8")))
+            if isinstance(n, (ast.Import, ast.ImportFrom))}
+    assert mods == {"copy", "json", "re", "unicodedata", "zoneinfo"}, mods
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
