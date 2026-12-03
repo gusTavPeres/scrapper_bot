@@ -47,6 +47,7 @@ novidades: dict[int, int] = {}           # busca -> versão do último anúncio 
 
 
 def evento(msg: dict):
+    """Conta um evento do bot. Chamado pelo scheduler, pelo avaliador e pelas rotas de escrita."""
     global versao
     with _trava:
         versao += 1
@@ -259,8 +260,8 @@ def _api(metodo: str, caminho: str, consulta: dict, cabecalhos, corpo: bytes):
     """Acha a rota, confere a senha, valida os parâmetros e chama a função.
     Devolve (código, objeto)."""
     achou, metodos = None, []
-    for m, padrao, funcao, na_url, validador in _ROTAS:
-        if (casou := padrao.fullmatch(caminho)):
+    for m, rota, funcao, na_url, validador in _ROTAS:
+        if (casou := rota.fullmatch(caminho)):
             metodos.append(m)
             if m == metodo:
                 achou = casou, funcao, na_url, validador

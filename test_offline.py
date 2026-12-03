@@ -5481,6 +5481,83 @@ def test_p21_contador_de_versao():
     assert "mostrar(" not in corpo and "navegar(" not in corpo and "innerHTML" not in corpo
 
 
+def test_p21_scheduler_em_thread_junto_com_o_painel():
+    """Antes tudo rodava num só laço asyncio (nada acontecia "ao mesmo tempo"). Agora
+    o scheduler e o painel são threads: varrer, avaliar e gravar enquanto o painel lê
+    e escreve não pode dar "database is locked" nem derrubar nenhum dos dois."""
+    import main
+    novo_banco()
+    ids = [criar(nome=f"b{i}", termo="rtx 3090", preco_max=6000) for i in range(8)]     # uma por cliente
+    serie = [0]
+    async def raspar(busca, fase):
+        serie[0] += 1
+        return [scheduler._mapear_flight_ad(anuncio_olx(busca["id"] * 100_000 + serie[0] * 10 + k, f"RTX 3090 Asus {serie[0]}-{k}",
+                                                         3500 + k)) for k in range(3)]
+    fim, voltas, erros_log = threading.Event(), [0], []
+    ciclo_real = scheduler.ciclo
+    async def ciclo(maximo=None):
+        if fim.is_set():
+            raise SystemExit                            # encerra a thread do scheduler (o laço só engole Exception)
+        voltas[0] += 1
+        await _sleep_real(0.002)
+        return await ciclo_real(maximo=maximo)
+    h = logging.Handler(level=logging.ERROR); h.emit = lambda rec: erros_log.append(rec.getMessage())
+    logging.getLogger().addHandler(h)
+    orig = (scheduler.ciclo, main._watchdog)
+    scheduler.raspar_busca, scheduler._preencher_descricoes = raspar, _sem_espera
+    scheduler._sessao = OlxFalsa({})
+    scheduler.ciclo, main._watchdog = ciclo, lambda: fim.wait(60)
+    notifier.alertar = lambda *a, **k: True
+    v0 = painel.versao
+    erros, feitos = [], [0]
+    try:
+        servidor, threads = main.iniciar("127.0.0.1", 0)
+        c, A = Cliente(servidor.server_address[1]), ("u", "p")
+        def trabalho(i):
+            try:
+                t0 = time.monotonic()
+                while time.monotonic() - t0 < 2.5:
+                    bid = ids[i]
+                    for metodo, caminho, kw in (("GET", "/api/buscas", {}), ("GET", f"/api/buscas/{bid}/resultados?limite=1000", {}),
+                                                ("GET", f"/api/buscas/{bid}/stats", {}), ("GET", "/api/anuncios", {}),
+                                                ("GET", "/api/status", {}), ("POST", f"/api/buscas/{bid}/scan-agora", {}),
+                                                ("PATCH", f"/api/buscas/{bid}", {"json": {"instrucoes": f"prefiro nota {i}"}}),
+                                                ("POST", f"/api/buscas/{bid}/pausar", {}), ("POST", f"/api/buscas/{bid}/retomar", {})):
+                        r = c.pedir(metodo, caminho, auth=A, **kw)
+                        assert r.status_code == 200, (metodo, caminho, r.status_code, r.text[:200])
+                    lista = c.get(f"/api/buscas/{bid}/resultados?limite=5", auth=A).json()
+                    if lista:
+                        r = c.post(f"/api/anuncios/{lista[0]['id']}/feedback", auth=A, json={"gostou": bool(i % 2)})
+                        assert r.status_code in (200, 404), r.text
+                    feitos[0] += 1
+            except Exception as e:
+                erros.append(repr(e))
+        ts = [threading.Thread(target=trabalho, args=(i,)) for i in range(8)]
+        try:
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+            status = c.get("/api/status", auth=A).json()
+        finally:
+            fim.set()
+            servidor.shutdown(); servidor.server_close()
+            for t in threads:
+                t.join(10)
+    finally:
+        scheduler.ciclo, main._watchdog = orig
+        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
+        logging.getLogger().removeHandler(h)
+    assert not erros and feitos[0] >= 8, (erros[:3], feitos)
+    assert not erros_log, erros_log[:3]                      # nem "Erro no loop do scheduler", nem erro do painel
+    assert not any(t.is_alive() for t in threads)
+    assert voltas[0] > 5 and serie[0] >= 8, (voltas, serie)   # o scheduler varreu de verdade enquanto isso
+    n = sql("SELECT COUNT(*) FROM anuncios")[0][0]
+    assert n == serie[0] * 3 and sql("SELECT COUNT(*) FROM analises")[0][0] > 0, (n, serie)
+    # os eventos do scheduler e do avaliador (outra thread) chegaram ao contador que o navegador lê
+    assert status["versao"] > v0 and set(status["novidades"]) & {str(i) for i in ids}, status
+
+
 def test_p21_sem_framework():
     """Só biblioteca padrão + curl_cffi (e requests, por ora): nada importa os pacotes que saíram."""
     import sys
