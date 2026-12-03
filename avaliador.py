@@ -19,12 +19,11 @@ import unicodedata
 from datetime import datetime
 
 import database as db
-from models import FUSO, Avaliacao
+from validacao import FUSO, avaliacao
 
 logger = logging.getLogger(__name__)
 
-_broadcast_fn = None
-_tarefas: set = set()        # o loop só guarda weakref: task sem referência pode sumir
+_broadcast_fn = None         # painel.evento: conta o evento p/ o navegador que consulta /api/status
 
 
 def set_broadcast(fn):
@@ -34,9 +33,7 @@ def set_broadcast(fn):
 
 def _broadcast(msg: dict):
     if _broadcast_fn:
-        t = asyncio.create_task(_broadcast_fn(msg))
-        _tarefas.add(t)
-        t.add_done_callback(_tarefas.discard)
+        _broadcast_fn(msg)
 
 
 # ── TEXTO ─────────────────────────────────────────────────
@@ -1437,7 +1434,7 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
             else " (sem referência de preço)")
     custo = f"{_brl(total)}" + ("" if venda else "/mês") + (f" ({detalhe})" if " + " in detalhe else "")
     cidade, _, bairro = (item.get("local") or "").partition(", ")
-    return Avaliacao(
+    return avaliacao(
         decisao="APROVADO", resumo=f"{titulo[:70]} — {custo}{base}",
         pros=pros, contras=contras, observacoes=obs, score=score,
         preco_vs_mercado_pct=pct, avaliacao_preco=rotulo, recomendacao=rec, alerta=alerta,
@@ -1450,15 +1447,15 @@ def avaliar_imovel(item: dict, texto: str, regras: list, modelo, descartado: str
                "cidade": cidade, "bairro": bairro,
                "subtipo": m.group(1).strip() if (m := re.search(
                    r"(?:^|· )Tipo: (?:Aluguel|Venda) - ([^·]+)", item.get("atributos") or "")) else None},
-    ).model_dump()
+    )
 
 
 # ── AVALIAÇÃO ─────────────────────────────────────────────
 
 def excluido(titulo: str, motivo: str) -> dict:
-    return Avaliacao(decisao="EXCLUIDO", resumo=(titulo or "")[:80], score=1,
+    return avaliacao(decisao="EXCLUIDO", resumo=(titulo or "")[:80], score=1,
                      avaliacao_preco="sem_base", recomendacao="IGNORAR",
-                     motivo=motivo).model_dump()
+                     motivo=motivo)
 
 
 def _veto_das_regras(item: dict, texto: str, regras: list) -> dict | None:
@@ -1731,14 +1728,14 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
             else f" ({pct:+d}% vs mediana {_brl(ref)} de {n} anúncios)" if pct is not None
             else f" (sem base de preço: {-n} anúncios com preços variados demais)" if n < 0
             else f" (sem base de preço: {n} comparáveis)")
-    return Avaliacao(
+    return avaliacao(
         decisao="APROVADO", resumo=f"{titulo[:80]} — {_brl(preco)}{base}",
         pros=pros, contras=contras, observacoes=obs, score=score,
         preco_vs_mercado_pct=pct, avaliacao_preco=avp, recomendacao=rec, alerta=alerta,
         referencia="mercado" if vs_mercado else "teto" if teto and pct is not None else "",
         acima_do_teto=acima if excesso else 0,
         motivo="; ".join(motivos) or "produto confere, sem sinais relevantes",
-    ).model_dump()
+    )
 
 
 # ── FILA ──────────────────────────────────────────────────

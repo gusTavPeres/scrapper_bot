@@ -10,10 +10,9 @@ import os
 import re
 
 import requests
-from pydantic import ValidationError
 
 import database as db
-from models import BuscaCreate, mensagem_erro
+import validacao
 import avaliador
 from notifier import _enviar, _post, esc, sem_token, teclado
 
@@ -188,13 +187,12 @@ def _parse_add(args: list[str], tipo: str = "produto"):
 
 
 def _criar(dados: dict) -> tuple[int | None, str]:
-    """Valida com o MESMO schema da API web (antes o Telegram gravava direto)."""
+    """Valida com as MESMAS regras da API web (antes o Telegram gravava direto)."""
     try:
-        busca = BuscaCreate(**dados)
-    except ValidationError as e:
-        erros = "; ".join(dict.fromkeys(mensagem_erro(err) for err in e.errors()))
-        return None, f"❌ {esc(erros)}"
-    return db.criar_busca(busca.model_dump()), ""
+        busca = validacao.busca_nova(dados)
+    except ValueError as e:
+        return None, f"❌ {esc(e)}"
+    return db.criar_busca(busca), ""
 
 
 def status_classificador() -> str:

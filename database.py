@@ -611,7 +611,7 @@ def _serializar(campos: dict) -> dict:
 
 
 def criar_busca(dados: dict) -> int:
-    """`dados` já validado por models.BuscaCreate (listas/dicts ainda nativos)."""
+    """`dados` já validado por validacao.busca_nova (listas/dicts ainda nativos)."""
     # status/fase EXPLÍCITOS: o banco de produção nasceu com DEFAULT 'pendente'
     # (schema antigo) e busca nova ficava fora de buscas_para_processar
     campos = {**_serializar(dados), "status": "ativa", "fase": "scan"}

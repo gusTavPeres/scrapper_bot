@@ -91,6 +91,7 @@ async function api(method, path, body) {
 // ── ESTADO DO BOT (canto superior) ────────────────────────
 
 let fila = 0, conectado = false, detalheEstado = "";
+let versao = null;      // contador de eventos do bot na última consulta (null = ainda não consultou)
 
 function pintarEstado() {
   const el = $("estado");
@@ -100,46 +101,30 @@ function pintarEstado() {
   el.title = detalheEstado;
 }
 
+// Consultado a cada 12 s e ao voltar para a aba. Quando o contador de eventos do
+// bot muda, algo aconteceu desde a última consulta (busca criada, pausada,
+// varrida, anúncio avaliado). Evento do bot NUNCA redesenha a tela sozinho (a
+// rolagem voltava ao topo no meio da leitura): atualiza a lista lateral e, se
+// há avaliação nova no que está aberto, oferece o botão "Atualizar".
 async function carregarStatus() {
   try {
     const s = await api("GET", "/status");
     fila = Number(s.fila_pendente) || 0;
     detalheEstado = [s.ultimo_processamento && "Última avaliação: " + dataLocal(s.ultimo_processamento),
                      s.classificador].filter(Boolean).join("\n");
-  } catch (_) {}
-  pintarEstado();
-}
-
-// ── WEBSOCKET ─────────────────────────────────────────────
-// Evento do bot NUNCA redesenha a tela sozinho (a rolagem voltava ao topo no meio
-// da leitura): atualiza a lista lateral e oferece o botão "Atualizar".
-
-function conectarWS() {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen    = () => { conectado = true; pintarEstado(); };
-  ws.onmessage = e => handleWS(JSON.parse(e.data));
-  ws.onclose   = () => { conectado = false; pintarEstado(); setTimeout(conectarWS, 3000); };
-}
-
-function handleWS(msg) {
-  switch (msg.tipo) {
-    case "fila":
-      fila = Number(msg.tamanho) || 0;
-      pintarEstado();
-      break;
-    case "busca_status":
-    case "busca_criada":
-    case "busca_deletada":
+    conectado = true;
+    if (versao !== null && s.versao !== versao) {
       carregarBuscas();
-      break;
-    case "busca_concluida":
-      carregarBuscas();
-      // falls through
-    case "avaliado":
-      if (visao !== "buscas" || msg.busca_id == buscaAtiva) avisarNovidades();
-      break;
+      // novidades: busca -> contador na última avaliação/varredura concluída dela
+      if (Object.entries(s.novidades).some(([bid, v]) => v > versao && (visao !== "buscas" || bid == buscaAtiva))) {
+        avisarNovidades();
+      }
+    }
+    versao = s.versao;
+  } catch (_) {
+    conectado = false;
   }
+  pintarEstado();
 }
 
 let _novidadesTimer = null;
@@ -1151,8 +1136,8 @@ async function init() {
   ligarEventos();
   await Promise.all([carregarStatus(), carregarBuscas()]);
   navegar();
-  conectarWS();
-  setInterval(carregarStatus, 30000);
+  setInterval(carregarStatus, 12000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) carregarStatus(); });
 }
 
 init();

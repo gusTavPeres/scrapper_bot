@@ -33,12 +33,11 @@ from curl_cffi.requests import AsyncSession
 import avaliador
 import database as db
 import notifier
-from models import FUSO
+from validacao import FUSO
 
 logger = logging.getLogger(__name__)
 
-_broadcast_fn = None
-_tarefas: set = set()        # o loop só guarda weakref: task sem referência pode sumir
+_broadcast_fn = None         # painel.evento: conta o evento p/ o navegador que consulta /api/status
 
 def set_broadcast(fn):
     global _broadcast_fn
@@ -46,9 +45,7 @@ def set_broadcast(fn):
 
 def _broadcast(msg: dict):
     if _broadcast_fn:
-        t = asyncio.create_task(_broadcast_fn(msg))
-        _tarefas.add(t)
-        t.add_done_callback(_tarefas.discard)
+        _broadcast_fn(msg)
 
 
 class OlxIndisponivel(Exception):

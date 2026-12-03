@@ -1,8 +1,11 @@
 """Regressão offline: um teste por avaria já encontrada (sem rede, banco temporário).
 Uso:  ./venv/bin/python test_offline.py          (canário na OLX real: test_live_olx.py)"""
 import asyncio
+import base64
+import http.client
 import json
 import os
+import threading
 import time
 import sqlite3
 import tempfile
@@ -13,9 +16,11 @@ os.environ.update(TELEGRAM_TOKEN="", TELEGRAM_CHAT_ID="", BOT_USER="u", BOT_PASS
 import database as db
 import avaliador
 import notifier
+import painel
 import scheduler
 import telegram_bot as tb
 import types
+import validacao
 # o laço do Telegram usa uma sessão: nos testes ela repassa p/ tb.requests.get/post,
 # que cada teste troca por um falso (nunca rede real)
 _SESSAO_TG_REAL = tb._sessao_tg
@@ -46,9 +51,77 @@ def sql(q, *a):
         return c.execute(q, a).fetchall()
 
 
+class _Busca(dict):
+    """Busca validada com os campos também como atributos (as asserções leem `.condicao`)."""
+    __getattr__ = dict.__getitem__
+
+
+def busca_nova(**kw) -> _Busca:
+    return _Busca(validacao.busca_nova(kw))
+
+
+def busca_editada(**kw) -> _Busca:
+    return _Busca(validacao.busca_editada(kw))
+
+
 def criar(**kw) -> int:
-    from models import BuscaCreate
-    return db.criar_busca(BuscaCreate(**{"nome": "b", "termo": "rtx 3090", **kw}).model_dump())
+    return db.criar_busca(busca_nova(**{"nome": "b", "termo": "rtx 3090", **kw}))
+
+
+# ── Cliente HTTP de teste ─────────────────────────────────
+
+class _Resposta:
+    def __init__(self, r):
+        self.status_code, self.content = r.status, r.read()
+        self.headers = {k.lower(): v for k, v in r.getheaders()}
+        self.text = self.content.decode()
+
+    def json(self):
+        return json.loads(self.content)
+
+
+class Cliente:
+    """Fala HTTP de verdade com o painel (no lugar do TestClient do FastAPI, com a
+    mesma interface). O Host é "testserver", como era lá."""
+    def __init__(self, porta: int):
+        self.porta = porta
+
+    def pedir(self, metodo, caminho, auth=None, content=None, headers=None, **kw):
+        cab = {"Host": "testserver", **(headers or {})}
+        if "json" in kw:
+            content, cab["Content-Type"] = json.dumps(kw["json"]), "application/json"
+        if auth:
+            cab["Authorization"] = "Basic " + base64.b64encode(":".join(auth).encode()).decode()
+        con = http.client.HTTPConnection("127.0.0.1", self.porta, timeout=20)
+        try:
+            con.request(metodo, caminho, body=content.encode() if isinstance(content, str) else content, headers=cab)
+            return _Resposta(con.getresponse())
+        finally:
+            con.close()
+
+    def get(self, *a, **k):
+        return self.pedir("GET", *a, **k)
+
+    def post(self, *a, **k):
+        return self.pedir("POST", *a, **k)
+
+    def patch(self, *a, **k):
+        return self.pedir("PATCH", *a, **k)
+
+    def delete(self, *a, **k):
+        return self.pedir("DELETE", *a, **k)
+
+
+_servidor_de_teste = None
+
+
+def cliente() -> Cliente:
+    """O painel num servidor de verdade, numa porta efêmera (um só p/ a suíte toda)."""
+    global _servidor_de_teste
+    if not _servidor_de_teste:
+        _servidor_de_teste = painel.servidor("127.0.0.1", 0)
+        threading.Thread(target=_servidor_de_teste.serve_forever, daemon=True).start()
+    return Cliente(_servidor_de_teste.server_address[1])
 
 
 # ── OLX falsa ─────────────────────────────────────────────
@@ -602,11 +675,10 @@ def test_p3_carro_mesmo_ano():
 def test_p3_procurando_defeito():
     """Quem QUER peça com defeito: defeito conta a favor, peça funcionando cai,
     e o preço compara só com outras quebradas (não vira 'golpe')."""
-    from models import BuscaCreate
-    assert BuscaCreate(nome="n", termo="rtx 3090 com defeito").condicao == "defeito"   # deduz
-    assert BuscaCreate(nome="n", termo="rtx 3090", criterios_inclusao=["para peças"]).condicao == "defeito"
-    assert BuscaCreate(nome="n", termo="rtx 3090 com defeito", condicao="qualquer").condicao == "qualquer"
-    assert BuscaCreate(nome="n", termo="rtx 3090").condicao == "funcionando"
+    assert busca_nova(nome="n", termo="rtx 3090 com defeito").condicao == "defeito"   # deduz
+    assert busca_nova(nome="n", termo="rtx 3090", criterios_inclusao=["para peças"]).condicao == "defeito"
+    assert busca_nova(nome="n", termo="rtx 3090 com defeito", condicao="qualquer").condicao == "qualquer"
+    assert busca_nova(nome="n", termo="rtx 3090").condicao == "funcionando"
     quebradas = [{"id": i, "titulo": "RTX 3090 com defeito", "atributos": "",
                   "descricao": "não dá vídeo", "preco": p} for i, p in enumerate([1000, 1100, 1200, 1300, 1400])]
     boas = [{"id": 10 + i, "titulo": "RTX 3090", "atributos": "", "descricao": "perfeita",
@@ -1023,10 +1095,8 @@ def test_p4_telegram():
 # ═══ PARTE 5 — API / SEGURANÇA / PAINEL ═══════════════════
 
 def test_p5_api():
-    from fastapi.testclient import TestClient
-    import main
     novo_banco()
-    c, A = TestClient(main.app), ("u", "p")
+    c, A = cliente(), ("u", "p")
     assert c.get("/").status_code == 401 and c.get("/", auth=("u", "x")).status_code == 401
     assert c.get("/", auth=A).status_code == 200
     assert c.get("/openapi.json").status_code == 404 and c.get("/docs").status_code == 404
@@ -1065,35 +1135,25 @@ def test_p5_api():
     assert c.post("/api/anuncios/999999/feedback", auth=A, json={"gostou": False}).status_code == 404
     st = c.get("/api/status", auth=A).json()
     assert "avaliações" in st["classificador"]
-    assert set(st) == {"fila_pendente", "ultimo_processamento", "classificador"}      # só o que o painel lê
-    # WS: sem credencial é recusado; com credencial conecta
-    from starlette.websockets import WebSocketDisconnect
-    from anyio import ClosedResourceError
-    try:
-        with c.websocket_connect("/ws") as ws:
-            ws.receive_text()
-        raise AssertionError("WS aceitou sem senha")
-    except (WebSocketDisconnect, ClosedResourceError):
-        pass
-    import base64
-    h = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode()}
-    with c.websocket_connect("/ws", headers=h):
-        pass
-    m = main.WSManager()
-    m.desconectar(object())                                                # não explode
+    assert set(st) == {"fila_pendente", "ultimo_processamento", "classificador",
+                       "versao", "novidades"}                                         # só o que o painel lê
+    # contador de eventos (era o WS): sem credencial é recusado; com credencial lê
+    assert c.get("/api/status").status_code == 401
+    assert c.get("/api/status", auth=A).json()["versao"] == painel.versao
+    assert c.get("/ws", auth=A).status_code == 404                         # o WS não existe mais
+    painel.evento({})                                                      # evento sem tipo: não explode
 
 
 def test_p5_sem_senha_nao_sobe():
     import main
-    main.SENHA, original = "", main.SENHA
+    painel.SENHA, original = "", painel.SENHA
     try:
-        from fastapi.testclient import TestClient
-        with TestClient(main.app):
-            raise AssertionError("subiu sem BOT_PASS")
+        main.iniciar("127.0.0.1", 0)
+        raise AssertionError("subiu sem BOT_PASS")
     except RuntimeError as e:
         assert "BOT_PASS" in str(e)
     finally:
-        main.SENHA = original
+        painel.SENHA = original
 
 
 def test_p5_painel_escapa_html():
@@ -1235,14 +1295,15 @@ def test_p6_alerta_falha_prolongada():
 
 def test_p6_app_sobe_por_main_py():
     """`python main.py` sobe o painel na PORT do ambiente (ponto de entrada único)."""
-    import socket, subprocess, sys, time, urllib.request
+    import re, socket, subprocess, sys, time, urllib.request
     with socket.socket() as so:
         so.bind(("127.0.0.1", 0)); porta = so.getsockname()[1]
     # senha e porta SÓ no .env (como no Windows, sem `source .env`): main.py lê sozinho
     env = {k: v for k, v in os.environ.items() if k not in ("BOT_PASS", "PORT", "HOST", "TELEGRAM_TOKEN")}
     tmp = tempfile.mkdtemp(dir=_tmp.name)
     import shutil
-    for f in ("main.py", "database.py", "scheduler.py", "avaliador.py", "notifier.py", "telegram_bot.py", "models.py"):
+    for f in ("main.py", "database.py", "scheduler.py", "avaliador.py", "notifier.py", "telegram_bot.py", "painel.py",
+              "validacao.py"):
         shutil.copy(Path(__file__).parent / f, tmp)
     shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
     (Path(tmp) / ".env").write_text(f"# comentário\nBOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=\n")
@@ -1260,19 +1321,21 @@ def test_p6_app_sobe_por_main_py():
         else:
             raise AssertionError("main.py não subiu")
         assert (Path(tmp) / "data" / "bot.db").exists()     # banco criado do zero
-        # WebSocket do painel: sem compressão e sem vazar (a config antiga do uvicorn
-        # prendia ~76 KB de memória nativa por conexão: 300 conexões = +22 MB)
-        import base64, websockets
+        # conexões do painel não vazam memória (era o WebSocket: a config antiga do uvicorn
+        # prendia ~76 KB de memória nativa por conexão: 300 conexões = +22 MB). Agora é
+        # uma thread por conexão: tem de morrer com ela
         cab = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode()}
         rss = lambda: int(Path(f"/proc/{proc.pid}/statm").read_text().split()[1]) * 4096 >> 20
-        async def conecta(n):
+        def conecta(n):
             for _ in range(n):
-                async with websockets.connect(f"ws://127.0.0.1:{porta}/ws", additional_headers=cab) as w:
-                    assert not w.response.headers.get("Sec-WebSocket-Extensions")
-        rodar(conecta(50))
+                with urllib.request.urlopen(urllib.request.Request(
+                        f"http://127.0.0.1:{porta}/api/status", headers=cab), timeout=5) as r:
+                    assert r.status == 200 and "versao" in json.loads(r.read())
+        conecta(50)
         antes = rss()
-        rodar(conecta(300))
+        conecta(300)
         assert rss() - antes < 6, (antes, rss())
+        assert int(re.search(r"Threads:\s+(\d+)", Path(f"/proc/{proc.pid}/status").read_text()).group(1)) < 20
     finally:
         proc.terminate(); proc.wait(5)
 
@@ -1281,7 +1344,7 @@ def test_p6_log_no_fuso_de_brasilia():
     """Log e datas no horário de Brasília em qualquer máquina (container é UTC)."""
     __import__("main")                    # configura o logging
     from datetime import datetime, timezone
-    from models import FUSO
+    from validacao import FUSO
     rec = logging.LogRecord("x", logging.INFO, "f", 1, "msg", None, None)
     rec.created = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc).timestamp()
     assert logging.Formatter("%(asctime)s").format(rec).startswith("2026-01-01 09:00")   # UTC-3
@@ -1326,7 +1389,7 @@ def test_p7_broadcast_e_full_scan_diario():
     bid = criar()
     sql("UPDATE buscas SET fase='monitor', ultimo_scan_full=datetime('now','-2 days')")
     msgs, fases = [], []
-    async def bc(m):
+    def bc(m):
         msgs.append(m["tipo"])
     async def raspar(busca, fase):
         fases.append(fase)
@@ -1335,7 +1398,6 @@ def test_p7_broadcast_e_full_scan_diario():
     async def roda():
         scheduler.set_broadcast(bc)
         await scheduler.processar_busca(db.obter_busca(bid))
-        await _sleep_real(0.01)                    # deixa as tasks de broadcast rodarem
     try:
         rodar(roda())
     finally:
@@ -1537,10 +1599,8 @@ def test_p7_telegram_ramos_restantes():
 
 
 def test_p7_api_rotas_restantes():
-    from fastapi.testclient import TestClient
-    import main
     novo_banco()
-    c, A = TestClient(main.app), ("u", "p")
+    c, A = cliente(), ("u", "p")
     bid = c.post("/api/buscas", auth=A, json={"nome": "n", "termo": "rtx 3090", "preco_min": 100}).json()["id"]
     assert c.patch(f"/api/buscas/{bid}", auth=A, json={"preco_max": 50}).status_code == 422   # max < min salvo
     assert c.patch(f"/api/buscas/{bid}", auth=A, json={"termo": ""}).status_code == 422
@@ -1560,40 +1620,53 @@ def test_p7_api_rotas_restantes():
 
 
 def test_p7_app_sobe_e_desce_com_as_tarefas():
-    """lifespan de verdade: as 3 tarefas sobem, a que morre é registrada, e o
-    encerramento cancela todas."""
-    from fastapi.testclient import TestClient
+    """main.iniciar de verdade: o painel e as 3 tarefas sobem (cada uma na sua
+    thread, daemon: nenhuma segura o processo ao sair), a que morre é registrada,
+    e ao pedir o fim todas terminam."""
     import main
     novo_banco()
-    vivas = []
+    vivas, fim = [], threading.Event()
     async def eterna(nome):
         vivas.append(nome)
-        try:
-            await _sleep_real(60)
-        except asyncio.CancelledError:
-            vivas.remove(nome); raise
+        while not fim.is_set():
+            await _sleep_real(0.01)
+        vivas.remove(nome)
+    def watchdog():
+        vivas.append("watchdog")
+        fim.wait(60)
+        vivas.remove("watchdog")
     orig = (scheduler.loop_scheduler, main.telegram_bot.loop_comandos, main._watchdog)
     scheduler.loop_scheduler = lambda: eterna("scheduler")
     main.telegram_bot.loop_comandos = lambda: eterna("telegram")
-    main._watchdog = lambda: eterna("watchdog")
+    main._watchdog = watchdog
     try:
-        with TestClient(main.app) as c:
-            assert c.get("/", auth=("u", "p")).status_code == 200
+        servidor, threads = main.iniciar("127.0.0.1", 0)
+        try:
+            assert Cliente(servidor.server_address[1]).get("/", auth=("u", "p")).status_code == 200
+            for _ in range(200):
+                if len(vivas) == 3:
+                    break
+                time.sleep(0.01)
             assert sorted(vivas) == ["scheduler", "telegram", "watchdog"]
-        assert vivas == []                                                 # encerrou tudo
+            assert [t.name for t in threads] == ["painel", "scheduler", "telegram", "watchdog"]
+            assert all(t.daemon and t.is_alive() for t in threads)
+            assert scheduler._broadcast_fn is painel.evento and avaliador._broadcast_fn is painel.evento
+        finally:
+            fim.set()
+            servidor.shutdown(); servidor.server_close()
+            for t in threads:
+                t.join(5)
+        assert vivas == [] and not any(t.is_alive() for t in threads)      # encerrou tudo
     finally:
         scheduler.loop_scheduler, main.telegram_bot.loop_comandos, main._watchdog = orig
+        scheduler.set_broadcast(None); avaliador.set_broadcast(None)
     logs = []
     h = logging.Handler(); h.emit = lambda rec: logs.append(rec.getMessage())
     logging.getLogger("main").addHandler(h)
     async def morre():
         raise RuntimeError("bug na tarefa")
-    async def checa():
-        t = asyncio.create_task(morre(), name="x")
-        t.add_done_callback(main._task_morreu)
-        await _sleep_real(0.01)
     try:
-        rodar(checa())
+        main._em_thread("x", lambda: asyncio.run(morre())).join(5)
     finally:
         logging.getLogger("main").removeHandler(h)
     assert any("TASK x MORREU" in m for m in logs), logs
@@ -1602,57 +1675,59 @@ def test_p7_app_sobe_e_desce_com_as_tarefas():
 def test_p7_watchdog_reinicia_quem_travou():
     import main
     saidas, esperas = [], []
-    async def sleep(seg):
+    class Chega(Exception):
+        pass
+    def sleep(seg):
         esperas.append(seg)
         if len(esperas) > 2:
-            raise asyncio.CancelledError
-    orig = (main.asyncio.sleep, main.os._exit, scheduler.ultimo_ciclo)
-    main.asyncio.sleep, main.os._exit = sleep, lambda code: saidas.append(code)
+            raise Chega
+    orig = (main.os._exit, scheduler.ultimo_ciclo)
+    main.os._exit = lambda code: saidas.append(code)
     try:
         scheduler.ultimo_ciclo = time.monotonic()                         # saudável: não mata
         try:
-            rodar(main._watchdog())
-        except asyncio.CancelledError:
+            main._watchdog(sleep)
+        except Chega:
             pass
-        assert saidas == []
+        assert saidas == [] and esperas[0] == 60
         esperas.clear()
         scheduler.ultimo_ciclo = time.monotonic() - 3000                  # travado há 50 min
         try:
-            rodar(main._watchdog())
-        except asyncio.CancelledError:
+            main._watchdog(sleep)
+        except Chega:
             pass
         assert saidas and saidas[0] == 1
     finally:
-        main.asyncio.sleep, main.os._exit, scheduler.ultimo_ciclo = orig
+        main.os._exit, scheduler.ultimo_ciclo = orig
 
 
-def test_p7_ws_broadcast_derruba_conexao_morta():
-    import main
-    m = main.WSManager()
-    class Viva:
-        def __init__(self): self.msgs = []
-        async def send_text(self, t): self.msgs.append(t)
-    class Morta:
-        async def send_text(self, t): raise RuntimeError("cliente sumiu")
-    viva, morta = Viva(), Morta()
-    m.conexoes = [viva, morta]
-    rodar(m.broadcast({"tipo": "x"}))
-    assert m.conexoes == [viva] and json.loads(viva.msgs[0]) == {"tipo": "x"}
+def test_p7_evento_chega_a_quem_consulta_e_cliente_morto_nao_atrapalha():
+    """Era o broadcast do WS (a conexão morta saía da lista e a viva recebia). Agora
+    o evento só soma no contador: chega a quem consulta, e um cliente que sumiu no
+    meio da requisição não prende nem derruba nada."""
+    import socket
+    novo_banco()
+    c, A = cliente(), ("u", "p")
+    v = c.get("/api/status", auth=A).json()["versao"]
+    morta = socket.create_connection(("127.0.0.1", c.porta))
+    morta.sendall(b"GET /api/status HTTP/1.1\r\nHost: testserver\r\n")    # cliente sumiu no meio do pedido
+    morta.close()
+    painel.evento({"tipo": "x"})
+    st = c.get("/api/status", auth=A).json()
+    assert st["versao"] == v + 1 and st["novidades"] == c.get("/api/status", auth=A).json()["novidades"]
 
 
 def test_p7_validacoes_dos_modelos():
-    from models import BuscaCreate
-    from pydantic import ValidationError
-    ok = BuscaCreate(nome="n", termo="rtx 3090", criterios_inclusao="a, b", filtros_extra='{"ano_min": 2010}')
+    ok = busca_nova(nome="n", termo="rtx 3090", criterios_inclusao="a, b", filtros_extra='{"ano_min": 2010}')
     assert ok.criterios_inclusao == ["a", "b"] and ok.filtros_extra == {"ano_min": 2010}
-    assert BuscaCreate(nome="n", termo="rtx 3090", criterios_inclusao='["c"]').criterios_inclusao == ["c"]
-    assert BuscaCreate(nome="n", termo="rtx 3090", filtros_extra="").filtros_extra == {}
+    assert busca_nova(nome="n", termo="rtx 3090", criterios_inclusao='["c"]').criterios_inclusao == ["c"]
+    assert busca_nova(nome="n", termo="rtx 3090", filtros_extra="").filtros_extra == {}
     for ruim in ({"filtros_extra": {"ano_min": 1800}}, {"filtros_extra": {"km_max": -1}},
                  {"filtros_extra": {"motor": "18"}}, {"filtros_extra": {"x": 1}}, {"estado": "zz"}):
         try:
-            BuscaCreate(nome="n", termo="rtx 3090", **ruim)
+            busca_nova(nome="n", termo="rtx 3090", **ruim)
             raise AssertionError(ruim)
-        except ValidationError:
+        except ValueError:
             pass
 
 
@@ -1663,12 +1738,11 @@ def test_p7_ultimos_ramos():
     aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-9700001", "titulo": "RTX 3090", "preco": 1})
     db.adicionar_fila(aid, bid, 2)
     msgs = []
-    async def bc(m):
+    def bc(m):
         msgs.append(m["tipo"])
     async def roda():
         avaliador.set_broadcast(bc)
         await avaliador.processar_fila(None)
-        await _sleep_real(0.01)
     try:
         rodar(roda())
     finally:
@@ -1726,23 +1800,23 @@ def test_p7_paginacao_limites_e_rsc_corrompido():
 
 
 def test_p7_mensagens_de_erro_em_portugues():
-    from models import BuscaCreate, mensagem_erro
-    from pydantic import ValidationError
     def msgs(**d):
         try:
-            BuscaCreate(**d)
-        except ValidationError as e:
-            return "; ".join(mensagem_erro(x) for x in e.errors())
+            busca_nova(**d)
+        except ValueError as e:
+            return str(e)
         return ""
     assert msgs(nome="n", termo="a" * 200) == "termo longo demais"
     assert msgs(termo="rtx 3090") == "nome é obrigatório"
     assert msgs(nome="n", termo="rtx 3090", intervalo_min="abc") == "intervalo precisa ser um número inteiro"
     assert msgs(nome="n", termo="rtx 3090", criterios_inclusao=5) == "valor inválido para critérios de inclusão"
-    assert mensagem_erro({"type": "x"}) == "dados inválidos"
-    from fastapi.testclient import TestClient
-    import main
+    try:                                          # o que nem é um objeto: a frase genérica
+        validacao.busca_nova(["x"])
+        raise AssertionError("aceitou uma lista como busca")
+    except ValueError as e:
+        assert str(e) == "dados inválidos"
     novo_banco()
-    c = TestClient(main.app)
+    c = cliente()
     bid = c.post("/api/buscas", auth=("u", "p"), json={"nome": "n", "termo": "rtx 3090"}).json()["id"]
     r = c.patch(f"/api/buscas/{bid}", auth=("u", "p"), json={"estado": None, "categorias": None,
                                                              "filtros_extra": None, "nome": "novo"})
@@ -1815,9 +1889,8 @@ def test_p8_revisao_avaliador():
     d = _item(descricao="Placa com defeito, não dá vídeo.")
     assert avaliar({**d, "instrucoes": "prefiro sem defeito"}, _COMPS)["recomendacao"] == "IGNORAR"
     assert avaliar({**d, "criterios_inclusao": ["sem defeito"]}, _COMPS)["recomendacao"] == "IGNORAR"
-    from models import BuscaCreate
-    assert BuscaCreate(nome="n", termo="rtx 3090", criterios_inclusao=["sem defeito"]).condicao == "funcionando"
-    assert BuscaCreate(nome="n", termo="rtx 3090 com defeito").condicao == "defeito"
+    assert busca_nova(nome="n", termo="rtx 3090", criterios_inclusao=["sem defeito"]).condicao == "funcionando"
+    assert busca_nova(nome="n", termo="rtx 3090 com defeito").condicao == "defeito"
     m = avaliar({**_item(descricao="Usada em mineração, nota e caixa."), "instrucoes": "prefiro nunca minerada"}, _COMPS)
     assert "usada em mineração" in m["contras"], m
     # explicação do classificador usa palavras do anúncio
@@ -1830,18 +1903,16 @@ def test_p8_revisao_avaliador():
 
 
 def test_p8_termo_e_texto_seguros():
-    from models import BuscaCreate
-    from pydantic import ValidationError
     for ruim in ("F", "T", "Lu", "a b", "[", "😀", "?!"):
         try:
-            BuscaCreate(nome="n", termo=ruim)
+            busca_nova(nome="n", termo=ruim)
             raise AssertionError(f"aceitou termo genérico {ruim!r}")
-        except ValidationError:
+        except ValueError:
             pass
     for bom in ("ps5", "s23", "rtx 3090", "geladeira", "iphone 13", "x1"):
-        assert BuscaCreate(nome="n", termo=bom).termo == bom
-    assert BuscaCreate(nome="a\x00b\x07", termo="rtx\x00 3090").nome == "ab"
-    assert BuscaCreate(nome="carros", termo="", tipo="carro", preco_max=30000).termo == ""
+        assert busca_nova(nome="n", termo=bom).termo == bom
+    assert busca_nova(nome="a\x00b\x07", termo="rtx\x00 3090").nome == "ab"
+    assert busca_nova(nome="carros", termo="", tipo="carro", preco_max=30000).termo == ""
     assert "genérico demais" in tb.tratar_comando("/add F")
     # fuzz de comandos: não pode criar busca a partir de lixo
     novo_banco()
@@ -2565,10 +2636,8 @@ def test_p12_painel_seguranca_e_validacao():
     e abria o /ws; filtros_extra com número em texto deixava a busca em erro p/
     sempre; carro sem modelo e sem filtro (o /addcarro já recusava); DELETE de
     busca inexistente dava 200; número gigante dava 500; senha com acento travava."""
-    from fastapi.testclient import TestClient
-    import main
     novo_banco()
-    c, A = TestClient(main.app), ("u", "p")
+    c, A = cliente(), ("u", "p")
     bid = c.post("/api/buscas", auth=A, json={"nome": "n", "termo": "rtx 3090"}).json()["id"]
     outro = {"Sec-Fetch-Site": "cross-site"}
     assert c.post(f"/api/buscas/{bid}/pausar", auth=A, headers=outro).status_code == 403
@@ -2576,15 +2645,10 @@ def test_p12_painel_seguranca_e_validacao():
     assert c.post(f"/api/buscas/{bid}/pausar", auth=A, headers={"Sec-Fetch-Site": "same-origin"}).status_code == 200
     assert c.post(f"/api/buscas/{bid}/retomar", auth=A).status_code == 200          # script/curl: sem o cabeçalho
     assert c.get("/api/buscas", auth=A, headers=outro).status_code == 200          # leitura não muda nada
-    import base64
-    cab = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode(), **outro}
-    try:
-        with c.websocket_connect("/ws", headers=cab) as w:
-            w.receive_text()
-        aberto = True
-    except Exception:
-        aberto = False
-    assert not aberto
+    # (era: outro site não abre o /ws) o contador vem por GET, e outro site só leria a
+    # resposta se o painel mandasse cabeçalho de CORS: não manda
+    r = c.get("/api/status", auth=A, headers={**outro, "Origin": "http://site-de-fora.example"})
+    assert r.status_code == 200 and not [k for k in r.headers if k.startswith("access-control-")]
     r = c.post("/api/buscas", auth=A, json={"nome": "l", "tipo": "carro", "termo": "linea",
                                              "filtros_extra": {"ano_min": "2011", "km_max": "120000"}})
     assert r.status_code == 201 and db.obter_busca(r.json()["id"])["filtros_extra"] == {"ano_min": 2011, "km_max": 120000}
@@ -2598,17 +2662,17 @@ def test_p12_painel_seguranca_e_validacao():
     assert c.delete("/api/buscas/99999", auth=A).status_code == 404
     assert c.get("/api/buscas/99999999999999999999/resultados", auth=A).status_code == 422
     import os
+    import main
     try:
-        main.SENHA = "pão123"
+        painel.SENHA = "pão123"
         try:
-            with TestClient(main.app):
-                pass
+            main.iniciar("127.0.0.1", 0)
             subiu = True
         except RuntimeError:
             subiu = False
         assert not subiu
     finally:
-        main.SENHA = os.environ["BOT_PASS"]
+        painel.SENHA = os.environ["BOT_PASS"]
 
 
 def test_p12_telegram_recusa_e_mensagem_longa():
@@ -2660,7 +2724,6 @@ def test_p12_avaliador_revisao():
     Max, Lite/OLED, Air/Pro), ano/km como lista de modelos, PC/comparação/troca no
     título, regra "ou com defeito", "só com X" negado, placeholder no modo defeito,
     ⚠️ em IGNORAR e negação no termo ligando o modo defeito."""
-    from models import BuscaCreate
     BOA = _item()["descricao"]
     falhas, total = [], 0
     def ok(nome, cond, info=""):
@@ -2813,13 +2876,13 @@ def test_p12_avaliador_revisao():
                {"termo": "iphone 13", "criterios_inclusao": ["sem tela quebrada"]},
                {"termo": "iphone 13", "criterios_inclusao": ["nunca foi quebrado"]},
                {"termo": "rtx 3090", "criterios_inclusao": ["não pode estar queimada"]}):
-        c = BuscaCreate(nome="x", **kw).condicao
+        c = busca_nova(nome="x", **kw).condicao
         ok(f"condicao {kw}", c == "funcionando", c)
     for kw in ({"termo": "rtx 3090 com defeito"}, {"termo": "rtx 3090", "criterios_inclusao": ["para peças"]}):
-        c = BuscaCreate(nome="x", **kw).condicao
+        c = busca_nova(nome="x", **kw).condicao
         ok(f"condicao {kw} (pede defeito)", c == "defeito", c)
     try:
-        BuscaCreate(nome="x", termo="vw up"); ok("termo 'vw up' aceito", True)
+        busca_nova(nome="x", termo="vw up"); ok("termo 'vw up' aceito", True)
     except Exception as e:
         ok("termo 'vw up' aceito", False, str(e)[:80])
 
@@ -3266,7 +3329,6 @@ def test_p13_aluguel_ponta_a_ponta():
 
 def test_p13_aluguel_telegram_e_validacao():
     """Opções do /addaluguel e as regras entre campos, iguais ao criar e ao editar."""
-    from models import BuscaCreate
     novo_banco()
     assert "/addaluguel estado=uf" in tb.tratar_comando("/addaluguel") and "/addaluguel" in tb.tratar_comando("/help")
     assert "exige o estado" in tb.tratar_comando("/addaluguel cidade=cidade_alfa max=2000")
@@ -3283,7 +3345,7 @@ def test_p13_aluguel_telegram_e_validacao():
     assert b["termo"] == "kitnet" and b["filtros_extra"] == {"area_min": 40, "cidade": "cidade alfa", "negocio": "venda"}, b
     assert b["condicao"] == "funcionando"
     assert "criada" in tb.tratar_comando("/addimovel estado=go")                  # o estado inteiro é permitido
-    cria = lambda **kw: BuscaCreate(**{"nome": "n", "termo": "", "tipo": "imovel", "estado": "go", **kw})
+    cria = lambda **kw: busca_nova(**{"nome": "n", "termo": "", "tipo": "imovel", "estado": "go", **kw})
     assert cria(filtros_extra={"bairros": "Centro, Bairro_Um ,", "cidade": " Cidade   Alfa "}).filtros_extra == \
         {"bairros": ["Centro", "Bairro Um"], "cidade": "Cidade Alfa"}
     assert cria(termo="apartamento para reforma com defeito").condicao == "funcionando"
@@ -3302,10 +3364,8 @@ def test_p13_aluguel_telegram_e_validacao():
         except ValueError as e:
             assert "não valem" in str(e), e
     # API: editar respeita as mesmas regras e mudar o filtro reavalia e remede
-    import main
-    from fastapi.testclient import TestClient
-    main.USUARIO, main.SENHA = "u", "p"
-    c, A = TestClient(main.app), ("u", "p")
+    painel.USUARIO, painel.SENHA = "u", "p"
+    c, A = cliente(), ("u", "p")
     h = {"Sec-Fetch-Site": "same-origin"}
     r = c.post("/api/buscas", auth=A, headers=h, json={"nome": "ap", "tipo": "imovel", "estado": "go", "preco_max": 2500,
                                                         "filtros_extra": {"cidade": "Cidade Alfa", "quartos_min": "2"}})
@@ -3380,11 +3440,10 @@ def test_p13_revisao_independente():
     # Garantia da OLX não existe em imóvel: não pode descartar tudo
     assert len(scheduler.filtrar_produtos({**_BUSCA_AP, "garantia": "pay"}, [_ap(lid=1)])) == 1
     # validador não grava lixo
-    from models import BuscaCreate
     for ruim in ({"cidade": None}, {"cidade": True}, {"cidade": "Alfa", "bairros": [None]},
                  {"cidade": "Alfa", "bairros": [["x", "y"]]}, {"cidade": "Alfa", "bairros": ["!!"]}):
         try:
-            BuscaCreate(nome="n", tipo="imovel", estado="go", filtros_extra=ruim)
+            busca_nova(nome="n", tipo="imovel", estado="go", filtros_extra=ruim)
             assert False, f"aceitou {ruim}"
         except ValueError:
             pass
@@ -3816,10 +3875,8 @@ def test_p14_metricas_por_modalidade():
         avaliador.registrar_metricas = orig
     assert chamadas == [1] and not sql("SELECT 1 FROM metricas_produto WHERE dia < date('now','-730 days')")
     # API: a série e o resumo vão junto das estatísticas da busca
-    import main
-    from fastapi.testclient import TestClient
-    main.USUARIO, main.SENHA = "u", "p"
-    c = TestClient(main.app)
+    painel.USUARIO, painel.SENHA = "u", "p"
+    c = cliente()
     st = c.get(f"/api/buscas/{placa}/stats", auth=("u", "p")).json()
     assert [m["dia"] for m in st["metricas"]] == sorted(m["dia"] for m in st["metricas"]) and st["metricas"][-1]["preco_min"]
     assert "dias_medio" in st["encerrados"]
@@ -3925,24 +3982,20 @@ def test_p15_auditoria_do_banco():
     assert 999999 not in vivos and ids[0] in vivos
 
     # 10) motor numérico vira texto (o filtro compara texto)
-    from models import BuscaCreate
-    assert BuscaCreate(nome="c", tipo="carro", termo="civic", filtros_extra={"motor": 1.8}).filtros_extra["motor"] == "1.8"
+    assert busca_nova(nome="c", tipo="carro", termo="civic", filtros_extra={"motor": 1.8}).filtros_extra["motor"] == "1.8"
 
     # salvar pelo formulário do painel (que sempre manda negocio/imovel, e números como texto) sem
     # mudar nada não refaz a varredura
-    im = db.criar_busca(BuscaCreate(nome="ap", tipo="imovel", termo="", estado="go", preco_max=1500, filtros_extra={
-        "cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 5, "quartos_min": 1}).model_dump())
-    from models import BuscaUpdate
-    do_painel = BuscaUpdate(nome="ap renomeado", filtros_extra={"negocio": "aluguel", "imovel": "qualquer", "cidade": "Cidade Alfa",
+    im = db.criar_busca(busca_nova(nome="ap", tipo="imovel", termo="", estado="go", preco_max=1500, filtros_extra={
+        "cidade": "Cidade Alfa", "centro": [-10.0, -50.0], "raio_km": 5, "quartos_min": 1}))
+    do_painel = busca_editada(nome="ap renomeado", filtros_extra={"negocio": "aluguel", "imovel": "qualquer", "cidade": "Cidade Alfa",
                                                              "centro": "-10.0, -50.0", "raio_km": "5", "quartos_min": "1"})
-    assert db.atualizar_busca(im, do_painel.model_dump(exclude_none=True)) == {"nome"}
+    assert db.atualizar_busca(im, do_painel) == {"nome"}
     db.deletar_busca(im)
 
     # 7) imóvel não vira produto (nem o contrário): ficha e fotos ficariam órfãs; produto <-> carro pode
-    import main
-    from fastapi.testclient import TestClient
-    main.USUARIO, main.SENHA = "u", "p"
-    c = TestClient(main.app)
+    painel.USUARIO, painel.SENHA = "u", "p"
+    c = cliente()
     r = c.patch(f"/api/buscas/{bid}", auth=("u", "p"), json={"tipo": "imovel", "estado": "go"})
     assert r.status_code == 422 and "crie outra busca" in r.json()["detail"], r.text
     ap = db.criar_busca({"nome": "aluguel", "tipo": "imovel", "termo": "", "estado": "go", "preco_max": 3000,
@@ -4395,11 +4448,8 @@ def test_p18_painel_recusa_outra_origem_sem_sec_fetch():
     em HTTPS ou localhost. No painel aberto por http://IP:8080 (o uso do README) a
     checagem não barrava nada: POST e /ws de outro site passavam. Sem o cabeçalho,
     vale o Origin contra o Host."""
-    from fastapi.testclient import TestClient
-    import base64
-    import main
     novo_banco()
-    c, A = TestClient(main.app), ("u", "p")
+    c, A = cliente(), ("u", "p")
     bid = c.post("/api/buscas", auth=A, json={"nome": "n", "termo": "rtx 3090"}).json()["id"]
     pausar = lambda cab: c.post(f"/api/buscas/{bid}/pausar", auth=A, headers=cab).status_code
     for cab in ({"Origin": "http://site-de-fora.example"}, {"Origin": "null"},
@@ -4412,14 +4462,13 @@ def test_p18_painel_recusa_outra_origem_sem_sec_fetch():
     assert pausar({"Origin": "https://painel.example", "Sec-Fetch-Site": "same-origin"}) == 200
     assert pausar({"Origin": "http://testserver", "Sec-Fetch-Site": "cross-site"}) == 403
     assert c.get("/api/buscas", auth=A, headers={"Origin": "http://site-de-fora.example"}).status_code == 200   # leitura
-    def ws_abre(origem):
-        cab = {"Authorization": "Basic " + base64.b64encode(b"u:p").decode(), **({"Origin": origem} if origem else {})}
-        try:
-            with c.websocket_connect("/ws", headers=cab):
-                return True
-        except Exception:
-            return False
-    assert ws_abre("http://testserver") and ws_abre(None) and not ws_abre("http://site-de-fora.example")
+    # (era: /ws só abre do próprio painel) o contador é lido por GET do próprio painel e de
+    # script; a outro site o navegador não entrega a resposta, porque não há cabeçalho de CORS
+    def le_contador(origem):
+        r = c.get("/api/status", auth=A, headers={"Origin": origem} if origem else {})
+        return r.status_code == 200 and "versao" in r.json(), [k for k in r.headers if k.startswith("access-control-")]
+    assert le_contador("http://testserver") == (True, []) and le_contador(None) == (True, [])
+    assert le_contador("http://site-de-fora.example") == (True, [])
 
 
 def test_p18_foto_com_rede_fora_nao_tenta_o_texto():
@@ -4454,9 +4503,7 @@ def test_p18_grafico_vem_do_proprio_painel():
     servido pelo próprio bot; nenhum <script> de fora."""
     import hashlib
     import re
-    from fastapi.testclient import TestClient
-    import main
-    c = TestClient(main.app)
+    c = cliente()
     pagina = c.get("/", auth=("u", "p")).text
     fontes = re.findall(r'<script[^>]*\ssrc="([^"]+)"', pagina)
     assert fontes == ["/static/chart-4.4.0.umd.js", "/static/app.js"], fontes
@@ -4473,22 +4520,20 @@ def test_p18_add_nao_cria_imovel_e_painel_recebe_o_que_le():
     (as opções de imóvel só existem no /addaluguel). E a faxina de campos que nada
     lia: o que o app.js lê de /stats e /status continua vindo."""
     import re
-    from fastapi.testclient import TestClient
-    import main
     novo_banco()
     for cmd in ("/add casa tipo=imovel estado=go", "/add casa estado=go categoria=imovel"):
         assert "/addaluguel" in tb.tratar_comando(cmd), cmd
     assert not db.listar_buscas()
     assert "criada" in tb.tratar_comando("/addaluguel estado=go cidade=goiania quartos=2 max=2000")
     assert "criada" in tb.tratar_comando("/add rtx 3090 max=6000")
-    c, A = TestClient(main.app), ("u", "p")
-    js = (Path(main.FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
+    c, A = cliente(), ("u", "p")
+    js = (Path(painel.FRONTEND_DIR) / "app.js").read_text(encoding="utf-8")
     bid = db.listar_buscas()[0]["id"]
     stats = c.get(f"/api/buscas/{bid}/stats", auth=A).json()
     lidos = set(re.findall(r"\bstats\.(\w+)", js))
     assert lidos and lidos <= set(stats), lidos - set(stats)
     status = c.get("/api/status", auth=A).json()
-    corpo = js[js.index("async function carregarStatus"):js.index("function conectarWS")]
+    corpo = js[js.index("async function carregarStatus"):js.index("let _novidadesTimer")]
     lidos = set(re.findall(r"\bs\.(\w+)", corpo))
     assert lidos and lidos <= set(status), lidos - set(status)
     busca = c.get("/api/buscas", auth=A).json()[0]
