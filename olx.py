@@ -426,8 +426,6 @@ def _passa_filtros_carro(busca: dict, p: dict) -> bool:
     return True
 
 
-
-
 # ── CANÁRIO ───────────────────────────────────────────────
 
 # Checagem diária da OLX numa busca ampla e estável: pega mudança de formato
