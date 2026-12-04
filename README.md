@@ -104,6 +104,13 @@ venv\Scripts\python main.py
 inicie o programa. Sem `TELEGRAM_CHAT_ID`, mande qualquer mensagem ao bot: ele
 responde com o seu chat id. Coloque-o no `.env` e reinicie.
 
+**Imóveis num segundo chat (opcional):** com `TELEGRAM_CHAT_ID_IMOVEIS`, alertas, quedas de
+preço e resumos das buscas de imóvel vão só para esse chat, que também só enxerga e
+comanda as buscas de imóvel (`/buscas`, `/top`, `/addaluguel`, `/pausar`...); o chat
+principal fica com produtos e carros e com os avisos de operação. Para descobrir o id:
+a pessoa manda `/start` ao bot e ele responde com o chat id dela. O painel continua
+mostrando tudo, em abas por modalidade.
+
 ## Usar
 
 Telegram: `/add rtx 5060 max=1.900`, `/add rtx 3090 com defeito`,
@@ -186,6 +193,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 158 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 161 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```

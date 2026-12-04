@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import threading
+from contextlib import contextmanager
 import time
 
 from curl_cffi.requests import Session, exceptions as erros
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 API     = "https://api.telegram.org"
 TOKEN   = os.getenv("TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# Opcional: um segundo chat só para os IMÓVEIS (quem procura a casa não é quem
+# procura a placa de vídeo). Com ele configurado, alertas, quedas e resumos de
+# imóvel vão só para lá, e cada chat só enxerga e comanda as suas modalidades;
+# os avisos de operação (OLX bloqueada, busca falhando) seguem para o principal.
+CHAT_IMOVEIS = os.getenv("TELEGRAM_CHAT_ID_IMOVEIS", "")
 # Uma sessão p/ os alertas, as respostas e o long-poll, com a conexão TLS
 # reaproveitada: uma nova a cada poll (~1.600/dia) custava ~6 ms de CPU (contexto
 # TLS + certificados); reaproveitada, <1 ms. Dentro dela o curl_cffi dá uma conexão
@@ -72,6 +78,34 @@ def falha_de_rede() -> bool:
     return getattr(_envio, "falha_de_rede", False)
 
 
+def _separado() -> bool:
+    return bool(CHAT_IMOVEIS) and str(CHAT_IMOVEIS) != str(CHAT_ID)
+
+
+def chat_de(tipo) -> str | None:
+    """Chat que recebe os avisos da modalidade (None = o principal)."""
+    return str(CHAT_IMOVEIS) if tipo == "imovel" and _separado() else None
+
+
+def tipos_do(chat) -> tuple | None:
+    """Modalidades que o chat enxerga e comanda; None = não é um chat do bot."""
+    if not CHAT_ID or str(chat) not in (str(CHAT_ID), str(CHAT_IMOVEIS)):
+        return None
+    if not _separado():
+        return ("produto", "carro", "imovel")
+    return ("imovel",) if str(chat) == str(CHAT_IMOVEIS) else ("produto", "carro")
+
+
+@contextmanager
+def _para(chat):
+    """Os envios feitos dentro do bloco, nesta thread, vão para `chat` (None = o principal)."""
+    anterior, _envio.chat = getattr(_envio, "chat", None), chat
+    try:
+        yield
+    finally:
+        _envio.chat = anterior
+
+
 def _post(metodo: str, dados: dict, timeout: int) -> bool:
     """`dados` pode trazer chat_id próprio (resposta a quem ainda não está no .env)."""
     _envio.falha_de_rede = False
@@ -80,7 +114,8 @@ def _post(metodo: str, dados: dict, timeout: int) -> bool:
         return False
     try:
         r = http.post(f"{API}/bot{TOKEN}/{metodo}",
-                      json={"chat_id": CHAT_ID, "parse_mode": "HTML", **dados},
+                      json={"chat_id": getattr(_envio, "chat", None) or CHAT_ID,
+                            "parse_mode": "HTML", **dados},
                       timeout=timeout)
         if not r.ok:
             _envio.falha_de_rede = r.status_code == 429 or r.status_code >= 500
@@ -191,7 +226,8 @@ def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
         if itens:
             linhas += ["", titulo] + [f"  • {esc(i)}" for i in itens[:n]]
     linhas += ["", f"🔗 <a href=\"{esc(anuncio.get('url'))}\">Ver anúncio</a>"]
-    return _enviar_com_foto("\n".join(linhas), anuncio.get("imagem"), anuncio.get("anuncio_id"))
+    with _para(chat_de(anuncio.get("tipo"))):
+        return _enviar_com_foto("\n".join(linhas), anuncio.get("imagem"), anuncio.get("anuncio_id"))
 
 
 def enviar_queda(busca: dict, anuncio: dict, preco_antigo: float, anuncio_id=None) -> bool:
@@ -207,7 +243,8 @@ def enviar_queda(busca: dict, anuncio: dict, preco_antigo: float, anuncio_id=Non
              f"💰 <s>{_brl(preco_antigo)}</s> → <b>{_brl(novo)}</b>\n"
              f"📍 {esc(anuncio.get('local') or 'N/A')}\n\n"
              f"🔗 <a href=\"{esc(anuncio.get('url'))}\">Ver anúncio</a>")
-    return _enviar_com_foto(texto, anuncio.get("imagem"), anuncio_id)
+    with _para(chat_de(busca.get("tipo"))):
+        return _enviar_com_foto(texto, anuncio.get("imagem"), anuncio_id)
 
 
 def enviar_resumo(busca_id: int, r: dict) -> bool:
@@ -221,7 +258,8 @@ def enviar_resumo(busca_id: int, r: dict) -> bool:
         texto += (f"🗂 Vieram de {len(cats)} categorias: "
                   + ", ".join(f"{esc(c)} ({n})" for c, n in cats[:4])
                   + f"\nPara ficar só com as que interessam: /categorias {busca_id}\n")
-    return _enviar(texto + f"Detalhes: /top {busca_id}")
+    with _para(chat_de("imovel" if r.get("imovel") else None)):
+        return _enviar(texto + f"Detalhes: /top {busca_id}")
 
 
 _ultimo_alerta: dict[str, float] = {}       # só a thread do monitor chama alertar()
@@ -310,6 +348,17 @@ _HELP = (
     "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n\n"
     "Chegam sozinhos: 🟢 COMPRAR, 🟡 VALE NEGOCIAR (o preço compensa uma ressalva) e "
     "💸 queda de preço. Os botões 👍/👎 dos alertas ensinam o bot."
+)
+
+_HELP_IMOVEIS = (
+    "🏠 <b>Imóveis para alugar — comandos</b>\n\n"
+    "/buscas — as buscas de imóvel\n"
+    "/top [id] — melhores achados ativos\n"
+    "/addaluguel estado=uf cidade=nome [opções] — nova busca (envie vazio p/ ver as opções)\n"
+    "/metricas &lt;id&gt; — preço, oferta e duração dos anúncios ao longo dos dias\n"
+    "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n\n"
+    "Chegam sozinhos: 🏠 imóvel novo no filtro, 🟢 boa opção e 💸 queda de preço. "
+    "Os botões 👍/👎 dos alertas ensinam o bot."
 )
 
 _MODALIDADES = (("produto", "🛒 Produtos"), ("carro", "🚗 Carros"), ("imovel", "🏠 Imóveis"))
@@ -492,25 +541,34 @@ def texto_metricas(busca: dict, serie: list[dict], enc: dict) -> str:
     return "\n".join(linhas)
 
 
-def tratar_comando(texto: str) -> str:
-    """Interpreta um comando e retorna a resposta (testável offline)."""
+def tratar_comando(texto: str, tipos: tuple = ("produto", "carro", "imovel")) -> str:
+    """Interpreta um comando e retorna a resposta (testável offline). `tipos`: as
+    modalidades do chat que mandou; busca de outra modalidade não existe para ele."""
     partes = texto.strip().split()
     cmd = partes[0].lstrip("/").split("@")[0].lower() if partes else ""
 
+    def listar():
+        return [b for b in db.listar_buscas() if b["tipo"] in tipos]
+
+    def obter(bid):
+        busca = db.obter_busca(bid)
+        return busca if busca and busca["tipo"] in tipos else None
+
     if cmd in ("start", "help", "ajuda"):
-        return _HELP
+        return _HELP_IMOVEIS if tipos == ("imovel",) else _HELP
 
     if cmd == "status":
-        buscas = db.listar_buscas()
+        buscas = listar()
         por = {s: sum(1 for b in buscas if b["status"] == s) for s in ("ativa", "pausada", "erro")}
         return (f"📊 fila de avaliação: <b>{db.tamanho_fila()}</b>\n"
                 f"buscas: {por['ativa']} ativas · {por['pausada']} pausadas · {por['erro']} com erro\n"
                 + status_classificador())
 
     if cmd in ("buscas", "list", "lista", "listar"):
-        buscas = db.listar_buscas()
+        buscas = listar()
         if not buscas:
-            return "Nenhuma busca criada. Use /add &lt;termo&gt;."
+            return ("Nenhuma busca criada. Use /addaluguel." if tipos == ("imovel",)
+                    else "Nenhuma busca criada. Use /add &lt;termo&gt;.")
         # por modalidade: produto, carro e imóvel não se misturam
         linhas = []
         for tipo, titulo in _MODALIDADES:
@@ -527,6 +585,9 @@ def tratar_comando(texto: str) -> str:
 
     if cmd in ("add", "addcarro", "addaluguel", "addimovel"):
         tipo = {"add": "produto", "addcarro": "carro"}.get(cmd, "imovel")
+        if tipo not in tipos:
+            return ("Este chat cuida só dos imóveis: use /addaluguel." if tipos == ("imovel",)
+                    else "Os imóveis ficam no outro chat; aqui use /add ou /addcarro.")
         if len(partes) == 1:                       # sem argumentos: mostra as opções
             return {"carro": _AJUDA_ADDCARRO, "imovel": _AJUDA_ADDALUGUEL}.get(tipo, _AJUDA_ADD)
         dados, erro = _parse_add(list(partes[1:]), tipo=tipo)
@@ -593,7 +654,9 @@ def tratar_comando(texto: str) -> str:
                 bid = _id(partes[1])
             except ValueError:
                 return "Uso: /top [id da busca]"
-        tops = db.top_analises(bid, 8 if bid else 5)
+        if bid and not obter(bid):
+            return f"Busca #{bid} não existe."
+        tops = [t for t in db.top_analises(bid, 8 if bid else 5) if t["tipo"] in tipos]
         if not tops:
             return "Nenhum achado ativo (anúncios vistos nos últimos 2 dias)."
         linhas, tipo = [], None
@@ -619,7 +682,7 @@ def tratar_comando(texto: str) -> str:
             bid = _id(partes[1])
         except (IndexError, ValueError):
             return "Uso: /metricas &lt;id da busca&gt;"
-        busca = db.obter_busca(bid)
+        busca = obter(bid)
         if not busca:
             return f"Busca #{bid} não existe."
         return texto_metricas(busca, db.metricas_da_busca(bid, 40), db.resumo_encerrados(bid))
@@ -629,7 +692,7 @@ def tratar_comando(texto: str) -> str:
             bid = _id(partes[1])
         except (IndexError, ValueError):
             return "Uso: /categorias &lt;id&gt; [números|todas]"
-        busca = db.obter_busca(bid)
+        busca = obter(bid)
         if not busca:
             return f"Busca #{bid} não existe."
         cats = db.categorias_da_busca(bid)
@@ -660,7 +723,7 @@ def tratar_comando(texto: str) -> str:
             bid = _id(partes[1])
         except (IndexError, ValueError):
             return f"Uso: /{cmd} &lt;id&gt;  (veja os ids com /buscas)"
-        busca = db.obter_busca(bid)
+        busca = obter(bid)
         if not busca:
             return f"Busca #{bid} não existe."
         nome = esc(busca["nome"])
@@ -722,6 +785,23 @@ def laco_comandos():
         ]}, timeout=10)
     except Exception as e:
         logger.warning(f"telegram setMyCommands: {sem_token(e)}")
+    if _separado():
+        try:   # o chat dos imóveis vê só os comandos dele
+            http.post(f"{api}/setMyCommands", json={
+                "scope": {"type": "chat", "chat_id": int(CHAT_IMOVEIS)}, "commands": [
+                    {"command": "buscas", "description": "as buscas de imóvel"},
+                    {"command": "top", "description": "melhores achados ativos"},
+                    {"command": "addaluguel", "description": "nova busca: estado= cidade= bairro= quartos= max="},
+                    {"command": "metricas", "description": "preço e oferta ao longo dos dias: /metricas <id>"},
+                    {"command": "scan", "description": "scan imediato: /scan <id>"},
+                    {"command": "pausar", "description": "pausar busca: /pausar <id>"},
+                    {"command": "retomar", "description": "retomar busca: /retomar <id>"},
+                    {"command": "del", "description": "apagar busca: /del <id> sim"},
+                    {"command": "help", "description": "ajuda"},
+                ]}, timeout=10)
+        except Exception as e:
+            logger.warning(f"telegram setMyCommands (imóveis): {sem_token(e)}")
+        logger.info("telegram: imóveis separados num segundo chat")
     offset = 0
     logger.info("telegram: escutando comandos (long-polling)")
     while not espera.parar.is_set():
@@ -734,14 +814,15 @@ def laco_comandos():
                 offset = up["update_id"] + 1
                 cq = up.get("callback_query")
                 if cq:
-                    if str((cq.get("message") or {}).get("chat", {}).get("id")) != str(CHAT_ID):
+                    chat = (cq.get("message") or {}).get("chat", {}).get("id")
+                    if not tipos_do(chat):
                         continue
                     aviso, botoes = tratar_callback(cq.get("data", ""))
                     logger.info(f"telegram: botão {cq.get('data')!r} -> {aviso}")
                     chamadas = [("answerCallbackQuery", {"callback_query_id": cq["id"], "text": aviso})]
                     if botoes:
                         chamadas.append(("editMessageReplyMarkup", {
-                            "chat_id": CHAT_ID, "message_id": cq["message"]["message_id"],
+                            "chat_id": chat, "message_id": cq["message"]["message_id"],
                             "reply_markup": botoes}))
                     for metodo, corpo in chamadas:
                         rr = http.post(f"{api}/{metodo}", json=corpo, timeout=10)
@@ -755,17 +836,27 @@ def laco_comandos():
                         f"Seu chat id é <code>{chat}</code>. Coloque <code>TELEGRAM_CHAT_ID={chat}</code> "
                         "no .env e reinicie o bot."}, 10)
                     continue
-                if str(chat) != str(CHAT_ID):
-                    continue  # ignora estranhos
+                tipos = tipos_do(chat)
                 texto = msg.get("text", "")
+                if not tipos:
+                    # estranho: nenhum comando vale. Só o /start responde, com o id do
+                    # próprio chat, p/ o dono poder liberá-lo no .env
+                    if chat and texto.split("@")[0].strip() == "/start":
+                        logger.info(f"telegram: chat não liberado {chat} mandou /start")
+                        _post("sendMessage", {"chat_id": chat, "text":
+                            f"Este bot é particular. Seu chat id é <code>{chat}</code>: passe "
+                            "ao dono se ele for liberar você."}, 10)
+                    continue
                 if texto.startswith("/"):
-                    logger.info(f"telegram: comando {texto!r}")
+                    logger.info(f"telegram: comando {texto!r}"
+                                + (" (chat dos imóveis)" if tipos == ("imovel",) else ""))
                     try:
-                        resposta = tratar_comando(texto)
+                        resposta = tratar_comando(texto, tipos)
                     except Exception as e:
                         logger.exception("telegram: falha no comando")
                         resposta = f"❌ erro interno: {esc(e)}"
-                    _enviar(resposta)
+                    with _para(chat if tipos == ("imovel",) else None):
+                        _enviar(resposta)
         except (erros.Timeout, erros.ConnectionError):
             # long-poll expirado ou conexão resetada — rotina de rede, sem alarde
             pausa = 2

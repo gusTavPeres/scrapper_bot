@@ -6108,6 +6108,142 @@ def test_p22_pilha_http_de_verdade_no_loopback():
         local.fechar()
 
 
+# ── P23: imóveis num segundo chat ─────────────────────────
+
+def _dois_chats(posts):
+    """Liga os dois chats e grava em `posts` o (método, corpo) de cada envio real."""
+    class Resp:
+        ok, status_code, text = True, 200, ""
+        def json(self): return {}
+    def post(url, json=None, timeout=None):
+        posts.append((url.rsplit("/", 1)[1], json))
+        return Resp()
+    orig = (tg.http.post, tg.TOKEN, tg.CHAT_ID, tg.CHAT_IMOVEIS)
+    tg.http.post, tg.TOKEN, tg.CHAT_ID, tg.CHAT_IMOVEIS = post, "T", "42", "77"
+    return orig
+
+
+def test_p23_alertas_de_imovel_vao_so_para_o_segundo_chat():
+    """Com TELEGRAM_CHAT_ID_IMOVEIS, alerta, queda e resumo de imóvel vão para lá e o
+    resto segue no chat principal; sem a variável (ou igual à principal), tudo como antes."""
+    posts = []
+    orig = _dois_chats(posts)
+    av = {"recomendacao": "COMPRAR", "score": 8, "alerta": "novo"}
+    try:
+        assert tg.enviar_resultado({"tipo": "imovel", "titulo": "Apto 2q", "preco": 1500, "url": "https://x/1",
+                                    "imagem": "https://i/1.jpg", "anuncio_id": 1}, av)
+        assert tg.enviar_resultado({"tipo": "produto", "titulo": "RTX", "preco": 900, "url": "https://x/2",
+                                    "anuncio_id": 2}, {**av, "alerta": "comprar"})
+        assert tg.enviar_queda({"tipo": "imovel", "nome": "aluguel"}, {"titulo": "Apto", "preco": 1400, "url": "u"}, 1500, 1)
+        assert tg.enviar_queda({"tipo": "produto", "nome": "rtx"}, {"titulo": "RTX", "preco": 800, "url": "u"}, 900, 2)
+        assert tg.enviar_resumo(5, {"nome": "aluguel", "n": 3, "comprar": 1, "ver": 1, "imovel": True})
+        assert tg.enviar_resumo(6, {"nome": "rtx", "n": 3, "comprar": 1, "ver": 1})
+        tg._ultimo_alerta.clear()
+        assert tg.alertar("olx", "⚠️ OLX indisponível", 0)          # operação: sempre o principal
+        destinos = [(m, str(c["chat_id"])) for m, c in posts]
+        assert destinos == [("sendPhoto", "77"), ("sendMessage", "42"), ("sendMessage", "77"),
+                            ("sendMessage", "42"), ("sendMessage", "77"), ("sendMessage", "42"),
+                            ("sendMessage", "42")], destinos
+        # o destino não "vaza" para o envio seguinte da mesma thread
+        assert getattr(tg._envio, "chat", None) is None
+        # sem separação: variável vazia ou igual à principal
+        for valor in ("", "42"):
+            tg.CHAT_IMOVEIS = valor
+            posts.clear()
+            assert tg.enviar_resumo(5, {"nome": "aluguel", "n": 1, "comprar": 0, "ver": 0, "imovel": True})
+            assert [str(c["chat_id"]) for _, c in posts] == ["42"] and tg.chat_de("imovel") is None
+            assert tg.tipos_do(42) == ("produto", "carro", "imovel") and tg.tipos_do(666) is None
+        tg.CHAT_IMOVEIS = "77"
+        assert (tg.tipos_do(42), tg.tipos_do("77"), tg.tipos_do(666)) == (("produto", "carro"), ("imovel",), None)
+        tg.CHAT_ID = ""                                   # instalação sem chat principal: ninguém é dono
+        assert tg.tipos_do(77) is None and tg.tipos_do("") is None
+    finally:
+        tg.http.post, tg.TOKEN, tg.CHAT_ID, tg.CHAT_IMOVEIS = orig
+
+
+def test_p23_cada_chat_so_ve_e_comanda_a_sua_modalidade():
+    novo_banco()
+    placa = criar()
+    ap = db.criar_busca(validacao.busca_nova({"nome": "aluguel alfa", **_BUSCA_AP}))
+    dono, dela = ("produto", "carro"), ("imovel",)
+    c = tg.tratar_comando
+    assert f"#{placa} " in c("/buscas", dono) and f"#{ap} " not in c("/buscas", dono)
+    assert f"#{ap} " in c("/buscas", dela) and f"#{placa} " not in c("/buscas", dela)
+    assert f"#{placa} " in c("/buscas") and f"#{ap} " in c("/buscas")           # um chat só: vê tudo
+    for cmd in ("pausar", "retomar", "scan", "metricas", "categorias", "top", "del"):
+        sufixo = " sim" if cmd == "del" else ""
+        assert c(f"/{cmd} {placa}{sufixo}", dela) == f"Busca #{placa} não existe.", cmd
+        assert c(f"/{cmd} {ap}{sufixo}", dono) == f"Busca #{ap} não existe.", cmd
+    assert db.obter_busca(placa)["status"] == "ativa" and db.obter_busca(ap)       # nada foi tocado
+    assert "pausada" in c(f"/pausar {ap}", dela) and db.obter_busca(ap)["status"] == "pausada"
+    assert "retomada" in c(f"/retomar {ap}", dela)
+    assert "só dos imóveis" in c("/add rtx 4090 max=5000", dela) and "outro chat" in c("/addaluguel estado=go cidade=Alfa", dono)
+    assert len(db.listar_buscas()) == 2
+    assert "criada" in c("/addaluguel estado=go cidade=Alfa max=2000", dela) and len(db.listar_buscas()) == 3
+    assert "Imóveis para alugar" in c("/help", dela) and "/addcarro" not in c("/help", dela)
+    assert "/addcarro" in c("/help", dono)
+    assert "buscas: 2 ativas" in c("/status", dela) and "buscas: 1 ativas" in c("/status", dono)
+    # /top sem id: cada chat só com os achados da sua modalidade
+    for bid, url in ((placa, "https://x/a-9400001"), (ap, "https://x/a-9400002")):
+        aid, _, _ = db.upsert_anuncio(bid, {"url": url, "titulo": f"achado {bid}", "preco": 1000})
+        db.salvar_analise(aid, {"decisao": "APROVADO", "resumo": "", "pros": [], "contras": [], "observacoes": [],
+                                "score": 8, "preco_vs_mercado_pct": None, "avaliacao_preco": "bom",
+                                "recomendacao": "COMPRAR", "motivo": "", "alerta": ""})
+    assert f"achado {placa}" in c("/top", dono) and f"achado {ap}" not in c("/top", dono)
+    assert f"achado {ap}" in c("/top", dela) and f"achado {placa}" not in c("/top", dela)
+    assert c("/top", ("carro",)) == "Nenhum achado ativo (anúncios vistos nos últimos 2 dias)."
+
+
+def test_p23_laco_atende_os_dois_chats_e_ensina_o_id_ao_estranho():
+    novo_banco()
+    placa = criar()
+    ap = db.criar_busca(validacao.busca_nova({"nome": "aluguel alfa", **_BUSCA_AP}))
+    aid, _, _ = db.upsert_anuncio(ap, {"url": "https://x/a-9500001", "titulo": "Apto", "preco": 1})
+    posts = []
+    lote = [
+        {"update_id": 1, "message": {"chat": {"id": 77}, "text": "/buscas"}},                 # ela
+        {"update_id": 2, "message": {"chat": {"id": 42}, "text": "/buscas"}},                 # dono
+        {"update_id": 3, "message": {"chat": {"id": 77}, "text": f"/del {placa} sim"}},       # ela, busca dele
+        {"update_id": 4, "callback_query": {"id": "cb", "data": f"fb:{aid}:1",
+                                            "message": {"message_id": 9, "chat": {"id": 77}}}},
+        {"update_id": 5, "message": {"chat": {"id": 666}, "text": "/start"}},                 # estranho
+        {"update_id": 6, "message": {"chat": {"id": 666}, "text": f"/del {placa} sim"}},
+        {"update_id": 7, "callback_query": {"id": "cb2", "data": f"fb:{aid}:0",
+                                            "message": {"message_id": 9, "chat": {"id": 666}}}},
+    ]
+    class Resp:
+        def __init__(self, j): self.j, self.ok, self.status_code, self.text = j, True, 200, ""
+        def json(self): return self.j
+    polls = []
+    def get(url, params=None, timeout=None):
+        polls.append(params["offset"])
+        if len(polls) == 1:
+            return Resp({"result": lote})
+        raise espera.Encerrar
+    orig, orig_get = _dois_chats(posts), tg.http.get
+    tg.http.get = get
+    try:
+        try:
+            tg.laco_comandos()
+        except espera.Encerrar:
+            pass
+    finally:
+        tg.http.get = orig_get
+        tg.http.post, tg.TOKEN, tg.CHAT_ID, tg.CHAT_IMOVEIS = orig
+    menus = [c for m, c in posts if m == "setMyCommands"]
+    assert len(menus) == 2 and menus[1]["scope"] == {"type": "chat", "chat_id": 77}
+    assert [x["command"] for x in menus[1]["commands"]][:3] == ["buscas", "top", "addaluguel"]
+    msgs = [(str(c["chat_id"]), c["text"]) for m, c in posts if m == "sendMessage"]
+    assert [d for d, _ in msgs] == ["77", "42", "77", "666"], msgs
+    assert "aluguel alfa" in msgs[0][1] and "#%d " % placa not in msgs[0][1]
+    assert "#%d " % placa in msgs[1][1] and "aluguel alfa" not in msgs[1][1]
+    assert msgs[2][1] == f"Busca #{placa} não existe." and db.obter_busca(placa)      # ela não apaga a dele
+    assert "particular" in msgs[3][1] and "<code>666</code>" in msgs[3][1]            # só o id; mais nada
+    edicoes = [c for m, c in posts if m == "editMessageReplyMarkup"]
+    assert len(edicoes) == 1 and edicoes[0]["chat_id"] == 77                           # o botão dela vale
+    assert [r[0] for r in sql("SELECT gostou FROM feedback WHERE anuncio_id=?", aid)] == [1]   # o do estranho, não
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
@@ -6121,7 +6257,7 @@ if __name__ == "__main__":
                       "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_olx_bloqueios", "_canario_proximo")),
             (olx, ("_sessao",)),
             (geo, ("_baixar_ibge", "_consultar_mapa", "_consultar_cep")),
-            (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID"))) for k in ks]
+            (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID", "CHAT_IMOVEIS"))) for k in ks]
         try:
             _erros_de_log.clear()
             assert db.DB_PATH.resolve() != _BANCO_REAL, "teste apontando p/ o banco REAL"
