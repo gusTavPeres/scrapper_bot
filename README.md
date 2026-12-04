@@ -129,6 +129,15 @@ em 7 dias). Funciona no celular e segue o tema claro ou escuro do sistema.
 Produtos, carros e imóveis ficam separados: abas no painel, blocos no `/buscas`
 e no `/top`, e o alerta de imóvel começa com "🏠 ALUGUEL".
 
+**Memória RAM** (termo com DDR ou SODIMM, ex.: `memoria ddr5 notebook 32gb`): a
+capacidade vale pelo TOTAL do anúncio, com kits entendidos ("32GB (2x16GB)",
+"2x16gb", "16 GB x 2", "8+8", "2 pentes de 8gb"); a OLX é consultada sem a
+capacidade, porque kit que só escreve "2x16gb" sumia da busca por "32gb". Título
+com várias capacidades, memória de desktop (pelo texto ou pelo campo
+"Compatibilidade" da OLX) e DDR de outra geração (também pela velocidade:
+5600 MHz é DDR5) ficam fora. Com `filtros_extra` `{"pente_min": 16}` (API/painel),
+kit de pentes menores que 16 GB sai, inclusive quando só a descrição diz.
+
 ## O que fica guardado
 
 Além dos anúncios e das avaliações, o banco (SQLite, `data/bot.db`) guarda:
@@ -193,6 +202,6 @@ para aceitar só conexões da própria máquina). Segredos ficam só no `.env`
 ## Testes
 
 ```bash
-./venv/bin/python test_offline.py      # 161 testes de regressão (não usam rede nem o banco real)
+./venv/bin/python test_offline.py      # 166 testes de regressão (não usam rede nem o banco real)
 ./venv/bin/python test_live_olx.py     # canário contra a OLX real (layout, RSC, ordem, aluguel)
 ```

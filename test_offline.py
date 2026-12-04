@@ -6244,6 +6244,132 @@ def test_p23_laco_atende_os_dois_chats_e_ensina_o_id_ao_estranho():
     assert [r[0] for r in sql("SELECT gostou FROM feedback WHERE anuncio_id=?", aid)] == [1]   # o do estranho, não
 
 
+# ── P24: memória RAM (kits, capacidade pelo total, pente mínimo) ──
+
+def test_p24_kits_e_capacidade_pelo_total():
+    casos = {   # título -> (pentes, capacidades)
+        "Kit 32GB (2x16GB) Memória RAM Notebook DDR5": ([(2, 16)], {32}),
+        "Memória ram ddr5 2x 16gb 4800mhz sodimm": ([(2, 16)], {32}),
+        "Memória RAM DDR5 4800 MHz Notebook 16 GB x 2": ([(2, 16)], {32}),
+        "16GB (8GBX2) RAM DDR5 4800MHz Notebook": ([(2, 8)], {16}),
+        "16GB 8+8 RAM SODIMM DDR5 4800": ([(2, 8)], {16}),
+        "Kit com 2 pentes de memória RAM de 8GB cada (totalizando 16GB)": ([(2, 8)], {16}),
+        "Kit Memória ram DDR5 32gb 4800 (2 de 16GB)": ([(2, 16)], {32}),
+        "Memória 16gb X 2 = 32Gb Ddr5 5600mhz": ([(2, 16)], {32}),
+        "Kit memória RAM DDR4 8 GB (2 × 4 GB) 2400 MHz": ([(2, 4)], {8}),
+        "Memória RAM DDR5 64GB (2x32GB) 5600 MHz": ([(2, 32)], {64}),
+        "Memórias DDR5 8GB 16GB 4800MHz 1Rx16 PC5-38400 SODIMM": ([], {8, 16}),   # 1Rx16 é organização
+        "Memoria ddr5 5200mhz 8g": ([], {8}),
+        "Memória 8 Gigas DDR5 notebook": ([], {8}),
+        "Kit upgrade (2 Memórias 8GB RAM DDR5 + SSD NVMe 512GB)": ([(2, 8)], {16}),   # 512 é o SSD
+        "Monitor 1920x1080 27 polegadas": ([], set()),
+        "Memória DDR5 2x8, 5600": ([(2, 8)], {16}),                              # vírgula depois do kit
+        "Memória 8gb x 2, perfeitas": ([(2, 8)], {16}),
+        "SSD 2.5 x 1": ([], set()),
+    }
+    for titulo, (kits, caps) in casos.items():
+        assert (avaliador.pentes(titulo), avaliador.capacidades(titulo)) == (kits, caps), titulo
+    assert avaliador.variante("Memória ram ddr5 2x 16gb sodimm") == "32gb"          # kit vale pelo total
+    assert avaliador.variante("RTX 3060 12GB Asus") == "12gb"
+    # "Ventus 2X" é a placa de duas ventoinhas, não um kit
+    assert avaliador.variante("Placa de Vídeo MSI GeForce RTX 3070 Ventus 2X 8GB") == "8gb"
+    assert avaliador.variante("Placa de vídeo Nvidia RTX 4060Ti Msi 3x 8Gb GDDR6") == "8gb"
+    assert avaliador.variante("Memoria Ram 16gb ddr4 2x8 notebook") == "16gb"
+
+
+def test_p24_busca_de_memoria_na_olx_sem_a_capacidade():
+    """'2x16gb' não escreve o total: a OLX buscada por '32gb' perdia o kit. A capacidade
+    sai do termo enviado (quem confere é a identidade); fora de memória, nada muda."""
+    assert avaliador.termo_de_busca("memoria ddr5 notebook 32gb") == "memoria ddr5 notebook"
+    assert avaliador.termo_de_busca("ddr5 sodimm 16 gb") == "ddr5 sodimm 16 gb"     # "16 gb" separado fica
+    assert avaliador.termo_de_busca("rtx 5060 ti 16gb") == "rtx 5060 ti 16gb"       # placa: gddr não é memória
+    assert not avaliador.e_memoria("rtx 4060 gddr6 8gb") and avaliador.e_memoria("Memória DDR5 notebook")
+
+
+def _ram(cap, titulo, atributos="", descricao="", minimo=16):
+    busca = {"termo": f"memoria ddr5 notebook {cap}gb", "tipo": "produto",
+             "filtros_extra": {"pente_min": minimo} if minimo else {}}
+    return avaliador.triagem(busca, {"titulo": titulo, "atributos": atributos, "descricao": descricao})
+
+
+def test_p24_identidade_de_memoria():
+    entra = [
+        (16, "Memória RAM Notebook 16GB DDR5 5600MHz SODIMM"),
+        (16, "Memoria Ram Corsair Vengeance DDR5 1x 16GB"),
+        (32, "Kit 32GB (2x16GB) Memória RAM Notebook DDR5 4800MHz"),            # "kit" é o produto
+        (32, "Memória DDR5 para notebook 2x16 4800Mhz"),                        # kit sem o total
+        (32, "Memória 16gb X 2 = 32Gb Ddr5 5600mhz"),                           # "=" não é comparação
+        (32, "Memoria Notebook Corsair Vengeance 32GB 5600mhz"),                # DDR5 pela velocidade
+        (32, "Memória ram 32gb DDR5 Note Adata"),                               # "Note" não é o notebook inteiro
+        (32, "Memória ram ddr5 2x 16gb sodimm + adaptadores para desktop"),     # SODIMM decide
+        (24, "Memória Ram para Notebook DDR5 24GB 5600MHZ"),
+        (48, "Memória RAM Notebook DDR5 48GB (2x24GB) 5200MHz"),
+        (64, "Memória RAM Fury Impact 5600MT/s CL40 2x32GB"),
+        (16, "16GB RAM SODIMM DDR5 4800"),                                      # sem "memória" nem "notebook"
+    ]
+    for cap, titulo in entra:
+        assert _ram(cap, titulo) == (True, ""), (cap, titulo, _ram(cap, titulo))
+    sai = [
+        (16, "Memória RAM Notebook 16GB (2x8GB) DDR5 5600MHz", "pentes de 8gb (2x8gb)"),
+        (16, "16GB 8+8 RAM SODIMM DDR5 4800", "pentes de 8gb"),
+        (24, "Memória Ram DDR5 para laptop (sodimm) 2x12gb", "pentes de 12gb"),
+        (16, "Memória RAM DDR5 32GB (2x16GB) Notebook", "anúncio é de 32gb, não 16gb"),
+        (32, "Memória RAM Notebook DDR5 64 GB (2x32GB)", "anúncio é de 64gb, não 32gb"),
+        (16, "Memórias DDR5 8GB 16GB 4800MHz SODIMM", "várias capacidades"),
+        (16, "Memória RAM 16GB DDR4 3200MHz Notebook", "não menciona '5'"),
+        (16, "Memória RAM 16GB 3200MHz Notebook", "não menciona '5'"),          # velocidade de DDR4
+        (32, "Memória ram ddr5 32gb 5600mhz nova lacrada", "desktop"),         # pelo campo da OLX
+        (16, "Memória ram DDR5 16GB 5200mhz - PC/notebook", "desktop"),        # ambíguo: vale o campo
+        (16, "Memória DDR5 16GB Desktop UDIMM", "desktop"),
+        (16, "Adaptador SODIMM DDR5 16gb para desktop", "acessório"),
+        (32, "Memória RAM DDR5 (Novo)", "não diz a capacidade"),
+    ]
+    for cap, titulo, motivo in sai:
+        ok, m = _ram(cap, titulo, "Compatibilidade: Desktop · Tipo: DDR5" if "desktop" in motivo else "")
+        assert not ok and motivo in m, (cap, titulo, m)
+    # o campo da OLX só vale quando o título não diz: Tamanho e Tipo
+    assert _ram(32, "Memoria RAM Notebook DDR5 Corsair Vengeance", "Tamanho: 32 GB · Tipo: DDR5")[0]
+    assert not _ram(32, "Memoria RAM Notebook DDR5 Corsair", "Tamanho: 64 GB ou maior")[0]
+    assert _ram(16, "Memoria ram para notebook, 16 gb Cl38", "Tamanho: 16 GB · Tipo: DDR5")[0]
+    assert not _ram(16, "Memoria ram para notebook, 16 gb Cl38", "Tipo: DDR4")[0]
+    assert _ram(16, "Memória RAM notebook 16gb 6400mhz", "Tamanho: 8 GB")[0]             # o título manda
+    assert _ram(16, "Memória RAM ADATA 16GB DDR5 5600MHz Notebook", "Compatibilidade: Desktop")[0]
+    # sem pente_min, o 2x8 é um 16 como outro qualquer
+    assert _ram(16, "Memória RAM Notebook 16GB (2x8GB) DDR5", minimo=0) == (True, "")
+
+
+def test_p24_pente_pela_descricao():
+    """Na avaliação a descrição já chegou: '16GB DDR5' que são dois pentes de 8 sai. Kit
+    citado que não soma a capacidade buscada é conversa ('veio com 2x8gb') e não conta."""
+    assert "pentes de 8gb" in _ram(16, "Memória DDR5 16GB notebook", descricao="São 2 pentes de 8gb, dual channel.")[1]
+    assert _ram(32, "Memória DDR5 32GB notebook (1x32)", descricao="Tirei porque o note veio com 2x8gb.")[0]
+    assert _ram(16, "Memória DDR5 16GB notebook", descricao="(sem descrição)")[0]
+    item = _item(termo="memoria ddr5 notebook 16gb", titulo="Memória DDR5 16GB notebook",
+                 filtros_extra={"pente_min": 16}, descricao="Vendo par de memórias, 8gb x 2, perfeitas.")
+    av = avaliador.avaliar(item, [])
+    assert av["recomendacao"] == "IGNORAR" and "pentes de 8gb" in av["motivo"], av["motivo"]
+
+
+def test_p24_pente_min_na_validacao():
+    ok = validacao.busca_nova({"nome": "ram 32", "termo": "memoria ddr5 notebook 32gb",
+                               "filtros_extra": {"pente_min": "16"}})
+    assert ok["filtros_extra"] == {"pente_min": 16}
+    for extras, erro in (({"pente_min": "x"}, "inteiro"), ({"pente_min": 0}, "fora de 1-128"),
+                         ({"pente_min": 256}, "fora de 1-128")):
+        try:
+            validacao.busca_nova({"nome": "r", "termo": "memoria ddr5 32gb", "filtros_extra": extras})
+            raise AssertionError(extras)
+        except ValueError as e:
+            assert erro in str(e), e
+    for tipo, extra in (("carro", {}), ("imovel", {"cidade": "Alfa"})):
+        try:
+            validacao.busca_nova({"nome": "r", "termo": "x carro", "tipo": tipo, "estado": "go",
+                                  "filtros_extra": {"pente_min": 16, **extra}})
+            raise AssertionError(tipo)
+        except ValueError as e:
+            assert "não valem" in str(e), e
+
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]

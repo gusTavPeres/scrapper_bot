@@ -210,6 +210,10 @@ def termo_de_busca(termo: str) -> str:
     ficam = [p for p in termo.split()
              if norm(p).strip(".,/") not in _CONECTIVOS | _DESCRITIVAS
              and not norm(p).startswith(("defeit", "quebrad"))]
+    if e_memoria(termo):
+        # memória: a capacidade fica de fora da OLX. Kit "2x16gb" não escreve o total
+        # (32) e a busca da OLX por "32gb" o perdia; quem confere é a identidade
+        ficam = [p for p in ficam if not _RE_CAPACIDADE.fullmatch(norm(p))] or ficam
     return " ".join(ficam) or termo
 
 
@@ -367,7 +371,9 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
     # ("CPU gamer") quando o título traz o resto da máquina
     cpu_e_a_peca = re.search(r"\b(?:core\s+)?i[3579]\b|\bryzen\b|\bxeon\b", t) \
         and not re.search(r"\bgamer\b|\bssd\b|\bhd\b|\b\d+\s?gb\b|\bcomplet", ti)
-    for pal in _CONJUNTOS:
+    # memória: "Kit 32GB (2x16GB)", "Memória Note DDR5" são o próprio produto (o notebook
+    # inteiro sai pela categoria da OLX e o pente de desktop por conferir_memoria)
+    for pal in () if e_memoria(t) else _CONJUNTOS:
         if re.search(rf"(?<![a-z0-9]){pal}(?![a-z0-9])", t) or (sistema and pal in _PROCESSADORES) \
                 or (pal == "cpu" and cpu_e_a_peca):
             continue
@@ -393,6 +399,152 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
     return True, ""
 
 
+# ── MEMÓRIA RAM ───────────────────────────────────────────
+# Busca de memória ("memoria ddr5 notebook 32gb"): a capacidade buscada é o TOTAL do
+# anúncio. "32GB (2x16GB)" são dois pentes de 16, e "2x16gb" sozinho é um kit de 32
+# que não escreve o total. O tamanho do pente conta à parte: com `pente_min` na
+# busca, kit de pentes menores (2x8 numa busca de 16) fica fora.
+
+_RE_MEMORIA = re.compile(r"\bddr\s?[2-6]\b|\bso[\s-]?dimm|\bsodim")
+_RE_CAPACIDADE = re.compile(r"\b\d{1,3}\s?gb\b")
+_TAMANHOS = {2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128}   # GB de um pente ou kit (o resto é SSD, MHz...)
+_NUMERAIS = {"dois": 2, "duas": 2, "tres": 3, "quatro": 4}
+_RE_KITS = (   # (quantidade, tamanho) ou, marcados com "t", (tamanho, quantidade)
+    ("", re.compile(r"(?<![\d.,])([1-8])\s*x\s*(\d{1,3})(?:\s*gb?\b|(?!\d|[.,]\d|[a-z]))")),   # 2x16gb, (2x8)
+    ("t", re.compile(r"(?<![\d.,x])(\d{1,3})\s*gb\s*x\s*([1-8])(?!\d|[.,]\d|\s*gb)")),     # 16gb x 2, 8gbx2
+    ("", re.compile(r"\b([1-8]|dois|duas|tres|quatro)\s+(?:pentes?|memorias?|modulos?)\b"
+                    r"(?:\s+[a-z0-9]+){0,4}?\s+(?:de\s+)?(\d{1,3})\s*gb")),                    # 2 pentes de 8gb
+    ("", re.compile(r"(?<![\d.,])([1-8]|dois|duas)\s+de\s+(\d{1,3})\s*gb")),                    # (2 de 16gb)
+)
+_RE_SOMA = re.compile(r"(?<![\d.,])(\d{1,2})\s*(?:gb)?\s*\+\s*\1(?:\s*gb)?\b")              # 8+8, 16gb+16gb
+
+
+def e_memoria(termo: str) -> bool:
+    return bool(_RE_MEMORIA.search(norm(termo)))
+
+
+def _texto_memoria(texto: str) -> str:
+    return norm(texto).replace("×", "x")
+
+
+def pentes(texto: str) -> list[tuple[int, int]]:
+    """Kits de memória citados: [(quantidade, tamanho em GB)]. '32GB (2x16GB)' ->
+    [(2, 16)]; '16gb x 2' -> [(2, 16)]; '8+8' -> [(2, 8)]; '2 pentes de 8gb' ->
+    [(2, 8)]. Pente avulso não é kit: [] (a capacidade dele é a do texto)."""
+    t, kits = _texto_memoria(texto), []
+    for ordem, regex in _RE_KITS:
+        for m in regex.finditer(t):
+            a, b = m.group(1), m.group(2)
+            n, tam = (b, a) if ordem else (a, b)
+            n, tam = _NUMERAIS.get(n) or int(n), int(tam)
+            if tam in _TAMANHOS and (n, tam) not in kits:
+                kits.append((n, tam))
+    for m in _RE_SOMA.finditer(t):
+        if int(m.group(1)) in _TAMANHOS and (2, int(m.group(1))) not in kits:
+            kits.append((2, int(m.group(1))))
+    return kits
+
+
+def capacidades(texto: str) -> set[int]:
+    """Capacidades TOTAIS que o texto anuncia: os números em GB fora dos kits mais o
+    total de cada kit. '32GB (2x16GB)' -> {32}; '2x16gb' -> {32}; 'Memórias 8GB 16GB'
+    -> {8, 16}. Só tamanhos de memória (512gb é SSD, 5600 é frequência)."""
+    t = _texto_memoria(texto)
+    for _, regex in _RE_KITS:
+        t = regex.sub(" ", t)
+    t = _RE_SOMA.sub(" ", t)
+    soltos = {int(n) for n in re.findall(r"(?<![\d.,x])(\d{1,3})\s?(?:gb|gigas?|g)\b", t)}
+    return {c for c in soltos if c in _TAMANHOS} | {n * tam for n, tam in pentes(texto)}
+
+
+_NOTEBOOK = r"so[\s-]?dimm|sodim|notebook|notbook|laptop|\bnote\b"
+
+
+def _geracao(ti: str) -> int | None:
+    """DDR pela velocidade quando o título não escreve: 'Vengeance 32GB 5600mhz' é DDR5
+    (4.400+ só existe em DDR5; 2.133 a 3.600 é DDR4; até 1.866, DDR3). 'PC5-44800' também."""
+    if (m := re.search(r"\bpc([345])\s?-", ti)):
+        return int(m.group(1))
+    for v in re.findall(r"(?<![\d.,])(\d{4})\s?(?:mhz|mt\s?/?\s?s|ghz|hz)\b", ti):
+        v = int(v)
+        if v >= 4400:
+            return 5
+        if 2133 <= v <= 3600:
+            return 4
+        if 800 <= v <= 1866:
+            return 3
+    return None
+
+
+def _atributo(atributos: str, nome: str) -> str:
+    """Valor de um atributo da OLX ('Tipo: DDR5 · Tamanho: 16 GB'), normalizado."""
+    m = re.search(rf"(?:^|· ){nome}: ([^·]+)", atributos or "")
+    return norm(m.group(1)).strip() if m else ""
+
+
+def _titulo_memoria(termo: str, titulo: str, atributos: str = "") -> str:
+    """O título como a identidade lê numa busca de memória: o que ele diz por outras
+    palavras vira a palavra do termo. Sem isso saíam anúncios certos: 'Vengeance 32GB
+    5600mhz' (sem 'DDR5'), '16GB 8+8 RAM SODIMM' (sem 'memória' nem 'notebook') e
+    '16gb X 2 = 32Gb Ddr5' (o '=' lia como comparação). Sem nada no título, vale o
+    campo Tipo que o vendedor preencheu na OLX."""
+    t, ti = norm(termo), _texto_memoria(titulo).replace("=", " ")
+    extra = []
+    if (g := re.search(r"\bddr\s?([2-6])\b", t)) and not re.search(r"\bddr\s?\d", ti) \
+            and (_geracao(ti) or _atributo(atributos, "Tipo").replace("ddr", "")) in (int(g.group(1)), g.group(1)):
+        extra.append(f"ddr{g.group(1)}")
+    if "memoria" in t and re.search(r"\b(?:ram|pentes?|modulos?)\b", ti):
+        extra.append("memoria")
+    for palavra in ("notebook", "sodimm", "laptop"):
+        if palavra in t and re.search(_NOTEBOOK, ti):
+            extra.append(palavra)
+    return f"{ti} {' '.join(extra)}" if extra else ti
+
+
+def conferir_memoria(termo: str, titulo: str, atributos: str = "") -> tuple[bool, str]:
+    """Capacidade (pelo total) e formato (notebook x desktop) de um anúncio de memória.
+    O título manda; os campos da OLX só valem quando ele não diz: o Tamanho que o
+    vendedor marca ora é o do kit, ora o do pente (e 48 GB nem existe na lista)."""
+    t, ti = norm(termo), _texto_memoria(titulo)
+    if (quer := _RE_CAPACIDADE.search(t)):
+        cap = int(re.match(r"\d+", quer.group()).group())
+        tem = capacidades(titulo)
+        if not tem and (m := re.fullmatch(r"(\d+) gb", _atributo(atributos, "Tamanho"))) \
+                and int(m.group(1)) in _TAMANHOS:
+            tem = {int(m.group(1))}
+        if cap not in tem:
+            return False, (f"anúncio é de {' / '.join(f'{c}gb' for c in sorted(tem))}, não {cap}gb"
+                           if tem else f"título não diz a capacidade ({cap}gb)")
+        if len(tem) > 1:
+            # "Memórias DDR5 8GB 16GB": várias opções num anúncio só, e o preço é da menor
+            return False, f"título lista várias capacidades ({' / '.join(f'{c}gb' for c in sorted(tem))})"
+    # desktop: o título diz, ou o vendedor marcou "Compatibilidade: Desktop" na OLX (e o
+    # título não fala em notebook: aí quem errou foi o campo; "PC/notebook" é ambíguo e vale o campo)
+    # ("SODIMM + adaptadores para desktop" é o pente de notebook: SODIMM no título decide)
+    so_notebook = re.search(r"so[\s-]?dimm|sodim", ti) \
+        or (re.search(_NOTEBOOK, ti) and not re.search(r"\bpc\b|\bdesktop\b", ti))
+    if re.search(_NOTEBOOK, t) and not so_notebook \
+            and (re.search(r"\bdesktop\b|\budimm\b|(?<!so)(?<!so[\s-])\bdimm\b", ti)
+                 or _atributo(atributos, "Compatibilidade") == "desktop"):
+        return False, "memória de desktop (DIMM), não de notebook"
+    return True, ""
+
+
+def pente_pequeno(busca: dict, anuncio: dict, minimo: int) -> str:
+    """Motivo p/ excluir kit de pentes menores que `minimo` GB ('' = passa). O título
+    vale sempre; a descrição (já baixada, na avaliação) só quando o kit que ela cita
+    soma a capacidade buscada: '16GB DDR5' com 'são 2 pentes de 8gb' no texto."""
+    quer = _RE_CAPACIDADE.search(norm(busca.get("termo")))
+    cap = int(re.match(r"\d+", quer.group()).group()) if quer else None
+    desc = anuncio.get("descricao") or ""
+    kits = pentes(anuncio.get("titulo") or "") + [
+        k for k in pentes(desc if desc != "(sem descrição)" else "") if cap is None or k[0] * k[1] == cap]
+    if (pequeno := min((k for k in kits if k[1] < minimo), key=lambda k: k[1], default=None)):
+        n, tam = pequeno
+        return f"pentes de {tam}gb ({n}x{tam}gb): a busca pede pentes de {minimo}gb ou mais"
+    return ""
+
+
 def identidade(termo: str, anuncio: dict) -> tuple[bool, str]:
     """produto_bate no título; se o título nem cita o produto ("Venda", "Moto
     top"), vale o campo Modelo da OLX — só em VEÍCULO (tem "Ano:"): em jogo e
@@ -401,6 +553,10 @@ def identidade(termo: str, anuncio: dict) -> tuple[bool, str]:
     em Notebooks."""
     titulo, cat = anuncio.get("titulo") or "", anuncio.get("categoria") or ""
     atrib = anuncio.get("atributos") or ""
+    if e_memoria(termo):
+        # a capacidade sai do número a número do produto_bate: "2x16gb" é 32
+        ok, motivo = produto_bate(_RE_CAPACIDADE.sub(" ", norm(termo)), _titulo_memoria(termo, titulo, atrib))
+        return conferir_memoria(termo, titulo, atrib) if ok else (ok, motivo)
     ok, motivo = produto_bate(termo, titulo)
     if not ok and "não menciona" in motivo:
         m = re.search(r"(?:^|· )Modelo: ([^·]+)", atrib)
@@ -422,6 +578,8 @@ def triagem(busca: dict, anuncio: dict) -> tuple[bool, str]:
         ok, motivo = identidade(busca.get("termo") or "", anuncio)
         if not ok:
             return False, f"Checagem de modelo: {motivo}"
+        if (minimo := _extras(busca).get("pente_min")) and (motivo := pente_pequeno(busca, anuncio, minimo)):
+            return False, motivo
     cats, cat = _lista(busca.get("categorias")), anuncio.get("categoria") or ""
     if cats and cat and cat not in cats:
         return False, f"Categoria '{cat}' fora do filtro da busca"
@@ -714,6 +872,12 @@ def variante(titulo: str, atributos: str = "") -> str:
     """Memória/armazenamento ('16gb', '256gb') do título ou, se ele não diz, dos
     atributos da OLX ("VRAM: 8 GB"): a mesma placa com 8 e com 16 GB tem
     mercados diferentes."""
+    # memória: "2x16gb" é um kit de 32, não 16. Só em título de memória: "RTX 3070
+    # Ventus 2X 8GB" é a placa de duas ventoinhas com 8 GB
+    t = norm(titulo)
+    if (_RE_MEMORIA.search(t) or re.search(r"\b(?:memorias?|ram)\b", t)) \
+            and not re.search(r"\b(?:rtx|gtx|rx|arc|placa|video|gddr\d?)\b", t) and (kits := pentes(titulo)):
+        return f"{kits[0][0] * kits[0][1]}gb"
     for texto in (titulo, atributos):
         if m := re.search(r"(?<![\d.,])(\d{1,4})\s?(gb|tb)\b", norm(texto or "")):
             return m.group(1) + m.group(2)

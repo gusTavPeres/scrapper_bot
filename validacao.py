@@ -120,6 +120,7 @@ def _lista(nome: str, v, maximo: int) -> list:
 
 
 _EXTRAS_CARRO = {"ano_min", "ano_max", "km_max", "motor"}
+_EXTRAS_PRODUTO = {"pente_min"}      # memória: tamanho mínimo do pente, em GB (kit de pentes menores sai)
 _EXTRAS_IMOVEL = {"negocio", "imovel", "cidade", "bairros", "quartos_min", "quartos_max", "vagas_min",
                   "area_min", "centro", "raio_km"}
 
@@ -133,8 +134,9 @@ def _extras(nome: str, v) -> dict:
             v = json.loads(v or "{}")
         except RecursionError:                   # "[[[[..." aos milhares
             raise ValueError(f"valor inválido para {nome}") from None
-    if not isinstance(v, dict) or set(v) - _EXTRAS_CARRO - _EXTRAS_IMOVEL:
-        raise ValueError("filtros_extra aceita só " + ", ".join(sorted(_EXTRAS_CARRO | _EXTRAS_IMOVEL)))
+    if not isinstance(v, dict) or set(v) - _EXTRAS_CARRO - _EXTRAS_IMOVEL - _EXTRAS_PRODUTO:
+        raise ValueError("filtros_extra aceita só "
+                         + ", ".join(sorted(_EXTRAS_CARRO | _EXTRAS_IMOVEL | _EXTRAS_PRODUTO)))
     v = dict(v)
     for k, opcoes in (("negocio", ("aluguel", "venda")),
                       ("imovel", ("apartamento", "casa", "quarto", "qualquer"))):
@@ -172,7 +174,7 @@ def _extras(nome: str, v) -> dict:
             raise ValueError("centro deve ser 'latitude,longitude' (ex.: -23.55,-46.63)") from None
         v["centro"] = c
     for k, maximo in (("quartos_min", 5), ("quartos_max", 5), ("vagas_min", 5), ("area_min", 10_000),
-                      ("raio_km", 200)):
+                      ("raio_km", 200), ("pente_min", 128)):
         if k in v:
             try:
                 v[k] = int(v[k])
@@ -269,7 +271,8 @@ def incoerencia(b: dict) -> str | None:
     extras, tipo = b.get("filtros_extra") or {}, b.get("tipo")
     if b.get("preco_min") and b.get("preco_max") and b["preco_min"] > b["preco_max"]:
         return "preço mínimo maior que o preço máximo"
-    if set(extras) & (_EXTRAS_IMOVEL if tipo != "imovel" else _EXTRAS_CARRO):
+    if set(extras) & (_EXTRAS_IMOVEL if tipo != "imovel" else _EXTRAS_CARRO) \
+            or (set(extras) & _EXTRAS_PRODUTO and tipo != "produto"):
         return f"esses filtros não valem para busca de {tipo}"
     if tipo == "imovel":
         # cidade só existe dentro de um estado; o Brasil inteiro são centenas de
