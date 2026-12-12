@@ -3,9 +3,16 @@ xianyu.py — buscas no Xianyu (闲鱼, goofish.com): só o preço, alerta no me
 
 Separado da OLX de propósito: as regras do avaliador são em português e o caminho
 da OLX (descrição, 410, mercado por variante) não serve aqui. Cada busca é
-específica (o termo já diz o produto): lê os anúncios MAIS RECENTES, descarta por
-palavra (defeito, "compro", aluguel + as da busca), e avisa o que custa até o teto
-em ¥. Referência: a mediana dos anúncios da própria busca vistos em 30 dias.
+específica (o termo já diz o produto) e lê os anúncios MAIS RECENTES. Duas etapas:
+  título  (de graça, vem na lista): só descarta o que é CERTO (defeito, DDR4 numa
+          busca de DDR5, kit errado escrito); faltou informação = "não sei".
+  anúncio (1 requisição): só p/ o anúncio novo que cabe no teto e não caiu no
+          título. Título + descrição + ficha do vendedor (capacidade, DDR, estado);
+          aqui o que falta reprova. Passou = alerta.
+O limite é o número de requisições (a conta é a do usuário e o Xianyu pede captcha
+quando são muitas: aconteceu com ~70 em 35 min): no mínimo MIN_ENTRE s entre duas e
+no máximo MAX_HORA por hora; passou disso, fica p/ a próxima volta. Referência de
+preço: a mediana dos anúncios da busca em 30 dias cujo título confirma tudo.
 
 Login: sem conta a API recusa (RGV587). O bot usa a sessão de quem o roda: os
 cookies do Firefox (cookies.sqlite + os de sessão, que só existem no
@@ -24,6 +31,7 @@ import sqlite3
 import statistics
 import tempfile
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +55,9 @@ PISO_MEDIANA = 0.3                         # abaixo de 30% da mediana = isca ("�
 ABAIXO_PADRAO = 0.10                       # teto padrão: a mediana da busca menos 10%
 PECHINCHA = 0.20                           # 20%+ abaixo da mediana: o alerta diz PECHINCHA
 MAX_ALERTAS = 5                            # por volta, como na OLX
+MIN_ENTRE = 20                             # s entre duas requisições ao Xianyu (qualquer uma)
+MAX_HORA = 60                              # requisições por hora, somadas
+ANUNCIOS_POR_VOLTA = 4                     # anúncios abertos por volta do monitor
 PAUSA_BLOQUEIO = 3600                      # s; dobra a cada bloqueio seguido, até 6 h
 PAUSA_SESSAO = 1800                        # s entre releituras do Firefox com a sessão vencida
 # ponytail: lista fixa de palavras; anúncio que fala de defeito de outro jeito passa.
@@ -55,12 +66,17 @@ PAUSA_SESSAO = 1800                        # s entre releituras do Firefox com a
 RECUSA = ("故障", "坏卡", "已坏", "坏了", "坏的", "维修", "花屏", "不亮", "报废", "求购", "收购",
           "回收", "出租", "租赁", "空盒", "仅盒", "只有盒")
 NEGA = "无没不非未零"                       # 无维修无暗病 = "sem reparo": não é defeito
+# negação DEPOIS da palavra: "台式机不能用" (servidor avisando que não serve em desktop).
+# Não entra "不了": "维修不了" (não tem conserto) é defeito
+NEGA_DEPOIS = re.compile(r"[^，,。.;；！!？?、\s]{0,4}?(不能用|不能使用|不可用|用不了|不支持|不兼容|不通用|无法使用|无法用)")
+_PONTUACAO = re.compile(r"[，,。.;；！!？?、]")     # espaço não: "非 ECC"
 
 _ativo = False                             # init() liga; sem ele (testes, Docker sem Firefox) nada roda
 _pausa_ate = 0.0
 _bloqueios = 0
 _sessao_avisada = False
 _http = None
+_chamadas: list[float] = []                # relógio monotônico das requisições da última hora
 
 
 class SessaoVencida(Exception):
@@ -69,6 +85,10 @@ class SessaoVencida(Exception):
 
 class Bloqueio(Exception):
     pass
+
+
+class Adiado(Exception):
+    """A cota de requisições da hora acabou: o resto fica p/ a próxima volta."""
 
 
 # ── BANCO ─────────────────────────────────────────────────
@@ -99,10 +119,13 @@ def init():
             preco     REAL,
             dados     TEXT,                         -- o anúncio p/ o alerta (JSON)
             visto_em  REAL,
-            alerta    INTEGER DEFAULT 0,            -- 0 não, 1 a enviar, 2 enviado
+            alerta    INTEGER DEFAULT 0,            -- ver ABRIR, ENVIAR, ENVIADO, REPROVADO
+            verif     TEXT,                         -- anúncio aberto: '' passou, senão o motivo
             PRIMARY KEY (busca_id, item_id)
         );
         """)
+        if "verif" not in {r[1] for r in c.execute("PRAGMA table_info(xianyu_vistos)")}:
+            c.execute("ALTER TABLE xianyu_vistos ADD COLUMN verif TEXT")
         tem = {r[1] for r in c.execute("PRAGMA table_info(xianyu_buscas)")}
         for col, tipo in (("abaixo", "REAL DEFAULT 0"), ("com", "TEXT DEFAULT '[]'"), ("pentes", "TEXT DEFAULT '[]'")):
             if col not in tem:                  # tabela criada por versão anterior
@@ -235,6 +258,18 @@ def _carregar(do_firefox=False) -> bool:
     return True
 
 
+def _vez():
+    """Espera a vez da próxima requisição (MIN_ENTRE) ou levanta Adiado (MAX_HORA)."""
+    agora = time.monotonic()
+    _chamadas[:] = [t for t in _chamadas if agora - t < 3600]
+    if len(_chamadas) >= MAX_HORA:
+        raise Adiado(f"{MAX_HORA} requisições na última hora")
+    if _chamadas:
+        espera.dormir(max(0.0, _chamadas[-1] + MIN_ENTRE - agora))
+    espera.conferir()
+    _chamadas.append(time.monotonic())
+
+
 def _mtop(api: str, dados: dict) -> dict:
     """Chamada assinada à API do site. Token vencido vem com o novo no Set-Cookie:
     refaz uma vez."""
@@ -242,7 +277,7 @@ def _mtop(api: str, dados: dict) -> dict:
         raise SessaoVencida("nenhum login do goofish.com no Firefox")
     corpo = json.dumps(dados, separators=(",", ":"), ensure_ascii=False)
     for _ in range(2):
-        espera.conferir()
+        _vez()
         # o jar pode ter o token em .goofish.com e no host da API: o mais novo é o último
         tk = ([c.value for c in _http.cookies.jar if c.name == "_m_h5_tk"] or [""])[-1].split("_")[0]
         t = str(int(time.time() * 1000))
@@ -298,53 +333,115 @@ def ler_pagina(termo: str, pagina: int) -> list[dict]:
     return itens
 
 
+# Etapas do anúncio em xianyu_vistos.alerta
+NADA, ABRIR, ENVIADO, ENVIAR, REPROVADO = 0, 1, 2, 3, 4
+
+
+def _norm(t: str) -> str:
+    """Minúsculas e largura normal (ＤＤＲ５ ６４Ｇ, ×): o vendedor chinês usa as duas."""
+    return unicodedata.normalize("NFKC", t or "").lower()
+
+
+def _negada(t: str, ini: int, fim: int) -> bool:
+    """Negação até 6 caracteres antes, sem passar de pontuação (无维修, 不是服务器,
+    不支持普通台式; "无暗病，维修过" não nega), ou logo depois (台式机平台不兼容)."""
+    antes = _PONTUACAO.split(t[max(0, ini - 6):ini])[-1]
+    return any(ch in NEGA for ch in antes) or NEGA_DEPOIS.match(t, fim) is not None
+
+
 def _cita(t: str, w: str) -> bool:
     """Palavra latina: inteira (sem=ti não pega "multi", pega "3090ti"). Chinesa: em
-    qualquer ponto, menos logo depois de uma negação (无维修, 没有花屏)."""
-    w = w.lower()
+    qualquer ponto, menos quando negada (ver _negada)."""
+    w = _norm(w)
     if w.isascii():
-        return re.search(rf"(?<![a-z]){re.escape(w)}(?![a-z])", t) is not None
-    return any(not (t[m.start() - 1:m.start()] in tuple(NEGA) or t[max(0, m.start() - 2):m.start()] == "没有")
-               for m in re.finditer(re.escape(w), t))
+        return any(not _negada(t, m.start(), m.end())
+                   for m in re.finditer(rf"(?<![a-z]){re.escape(w)}(?![a-z])", t))
+    return any(not _negada(t, m.start(), m.end()) for m in re.finditer(re.escape(w), t))
 
 
 _CAPACIDADES = {8, 16, 24, 32, 48, 64, 96, 128, 256}
 _KIT = (re.compile(r"(?<!\d)(\d{1,3})\s*g(?:b)?\s*[x×*✖]\s*(\d)(?!\d)"),     # 48G*2, 64gx2
         re.compile(r"(?<![\d.])(\d)\s*[x×*✖]\s*(\d{1,3})\s*g"),              # 2x48G, 2*64g
         re.compile(r"(?<!\d)(\d{2,3})\s*[x×*✖]\s*(\d)(?!\d)"))                # 32×2 (sem o g)
-_CAP = re.compile(r"(?<!\d)(\d{1,3})\s*g(?:b)?(?![a-z])")
+_CAP = re.compile(r"(?<![a-z0-9])(\d{1,3})\s*g(?:b)?(?![a-z0-9])")   # MTA72ASS8G72 é código, não 8G
 
 
-def pentes_do_titulo(t: str) -> str:
-    """Configuração de memória do título: "48x2" (2 pentes de 48) ou "64" (1 pente).
-    Kit só quando escrito (48G*2, 2x48G); capacidade sozinha = 1 pente. "" = não diz.
-    ponytail: "64G 两根" fica como 1 pente: "有两根" (tenho duas p/ vender, preço de uma)
-    é mais comum do que kit escrito por extenso"""
-    t = t.lower()
+def _kit(t: str) -> str:
     for i, rx in enumerate(_KIT):
         for m in rx.finditer(t):
             cap, qtd = (int(m[2]), int(m[1])) if i == 1 else (int(m[1]), int(m[2]))
             if cap in _CAPACIDADES and qtd >= 1:
                 return str(cap) if qtd == 1 else f"{cap}x{qtd}"
+    return ""
+
+
+def _capacidade(t: str) -> str:
     caps = [int(c) for c in _CAP.findall(t) if int(c) in _CAPACIDADES]
     return str(caps[0]) if caps else ""
 
 
-def recusa(b: dict, titulo: str) -> str:
-    """O motivo que descarta o anúncio ("" = passa). Número do termo (modelo) tem de
-    estar no título: a busca do Xianyu é solta e devolve vizinhos (3090 -> 4090). Com
-    pentes= a capacidade do termo (96g) não é exigida: o kit 48G*2 não escreve 96."""
-    t = titulo.lower()
-    for p in b["termo"].lower().split():
-        if b.get("pentes") and re.fullmatch(r"\d+g(?:b)?", p):
+def pentes_do_titulo(t: str) -> str:
+    """Configuração de memória: "48x2" (2 pentes de 48) ou "64" (1 pente); "" = não diz.
+    Kit só quando escrito (48G*2, 2x48G, 32×2); capacidade sozinha = 1 pente.
+    ponytail: "64G 两根" fica como 1 pente: "有两根" (tenho duas p/ vender, preço de uma)
+    é mais comum do que kit escrito por extenso"""
+    t = _norm(t)
+    return _kit(t) or _capacidade(t)
+
+
+def _irmao(tok: str, t: str) -> bool:
+    """O texto cita um "irmão" do token (mesmas letras, outro número): DDR4 numa busca
+    de DDR5, 12G numa de 20G, 3080ti numa de 2080ti — aí a ausência é certeza."""
+    m = re.fullmatch(r"([a-z]*)(\d+)([a-z]*)", tok)
+    if not m or not (m[1] or m[3]):
+        return False
+    pre, num, suf = m.groups()
+    return re.search(rf"(?<![a-z0-9.]){pre}(?!{num}{suf}(?![a-z]))\d+{suf}(?![a-z])", t) is not None
+
+
+def julgar(b: dict, titulo: str, desc: str = None, ficha: dict = None) -> tuple[str, str]:
+    """("sim" | "nao" | "?", motivo). Só com o título (desc None): descarta só o que é
+    certo e devolve "?" quando falta informação. Com o anúncio aberto: o que falta reprova."""
+    completo = desc is not None
+    ficha = ficha or {}
+    tt = _norm(titulo)
+    t = _norm(" ".join([titulo, desc or "", *ficha.values()])) if completo else tt
+    junto = re.sub(r"[\s+]+", "", t)                # "RTX+2080+Ti" = 2080ti
+    duvida = ""
+    if (w := next((w for w in (*RECUSA, *b["sem"]) if _cita(t, w)), "")):
+        return "nao", w
+    for tok in _norm(b["termo"]).split():
+        if not any(ch.isdigit() for ch in tok) or tok in junto:
             continue
-        if any(ch.isdigit() for ch in p) and p not in t.replace(" ", ""):
-            return f"sem “{p}” no título"
+        if b.get("pentes") and re.fullmatch(r"\d+g(?:b)?", tok):
+            continue                               # capacidade: quem decide é pentes=
+        if tok.isdigit() or _irmao(tok, t) or completo:
+            return "nao", f"sem “{tok}”"
+        duvida = duvida or f"título sem “{tok}”"
     if b.get("com") and not any(_cita(t, w) for w in b["com"]):
-        return f"sem {'/'.join(b['com'])}"
-    if b.get("pentes") and (cfg := pentes_do_titulo(t)) not in b["pentes"]:
-        return f"pentes {cfg or '?'}"
-    return next((w for w in (*RECUSA, *b["sem"]) if _cita(t, w)), "")
+        if completo:
+            return "nao", f"sem {'/'.join(b['com'])}"
+        duvida = duvida or f"título sem {'/'.join(b['com'])}"
+    if b.get("pentes"):
+        if completo:          # título manda; a ficha diz a capacidade por pente; a descrição por último
+            dd = _norm(desc)
+            cap_ficha = _capacidade(_norm(ficha.get("内存容量", "")))
+            cfg = _kit(tt) or _kit(dd) or _capacidade(tt) or cap_ficha or _capacidade(dd)
+        else:
+            cfg = pentes_do_titulo(titulo)
+        if cfg and cfg not in b["pentes"]:
+            return "nao", f"pentes {cfg}"
+        if not cfg:
+            if completo:
+                return "nao", "não diz a capacidade"
+            duvida = duvida or "título não diz a capacidade"
+    return ("?", duvida) if duvida else ("sim", "")
+
+
+def recusa(b: dict, titulo: str) -> str:
+    """Motivo que descarta pelo título ("" = não descarta: passa ou falta informação)."""
+    v, motivo = julgar(b, titulo)
+    return motivo if v == "nao" else ""
 
 
 def _chave(i: dict) -> tuple:
@@ -353,17 +450,19 @@ def _chave(i: dict) -> tuple:
 
 
 def referencia(b: dict) -> tuple[float, int]:
-    """Mediana (¥) e tamanho da amostra: anúncios da busca vistos em 30 dias que
-    passam nas palavras; abaixo de 5 anúncios não há referência."""
+    """Mediana (¥) e tamanho da amostra: anúncios da busca vistos em 30 dias que o
+    título confirma (ou que o anúncio aberto aprovou), sem os reprovados ao abrir.
+    Abaixo de 5 anúncios não há referência."""
     unicos = {_chave(v): v["preco"] for v in _linhas(
-        "SELECT titulo, preco FROM xianyu_vistos WHERE busca_id=? AND preco>0 AND visto_em>?",
-        b["id"], time.time() - 30 * 86400) if not recusa(b, v["titulo"] or "")}
+        "SELECT titulo, preco, verif FROM xianyu_vistos WHERE busca_id=? AND preco>0 AND visto_em>?",
+        b["id"], time.time() - 30 * 86400)
+        if v["verif"] == "" or (v["verif"] is None and julgar(b, v["titulo"] or "")[0] == "sim")}
     precos = list(unicos.values())
     return (statistics.median(precos), len(precos)) if len(precos) >= 5 else (0.0, len(precos))
 
 
-def _gravar(b: dict, itens: list[dict], elegivel) -> int:
-    """Grava os ainda não vistos (alerta=1 nos que valem aviso) e devolve quantos eram novos."""
+def _gravar(b: dict, itens: list[dict], candidato) -> int:
+    """Grava os ainda não vistos (ABRIR nos candidatos a alerta) e devolve quantos eram novos."""
     with db.get_conn() as c:
         ja = {r[0] for r in c.execute(
             f"SELECT item_id FROM xianyu_vistos WHERE busca_id=? AND item_id IN ({','.join('?' * len(itens))})",
@@ -375,9 +474,10 @@ def _gravar(b: dict, itens: list[dict], elegivel) -> int:
         linhas = []
         for i in novos:
             linhas.append((b["id"], i["id"], i["titulo"], i["preco"], json.dumps(i, ensure_ascii=False),
-                           time.time(), 1 if elegivel(i) and _chave(i) not in iguais else 0))
+                           time.time(), ABRIR if candidato(i) and _chave(i) not in iguais else NADA))
             iguais.add(_chave(i))
-        c.executemany("INSERT INTO xianyu_vistos VALUES (?,?,?,?,?,?,?)", linhas)
+        c.executemany("INSERT INTO xianyu_vistos (busca_id, item_id, titulo, preco, dados, visto_em, alerta) "
+                      "VALUES (?,?,?,?,?,?,?)", linhas)
     return len(novos)
 
 
@@ -408,29 +508,58 @@ def _ler_teto(v: str | None) -> tuple[float, float]:
 
 def rodar(b: dict):
     """Uma leitura: as páginas mais recentes até a primeira com algo já visto. A 1ª
-    leitura da busca é o estoque (grava sem avisar, como na OLX)."""
+    leitura da busca é o estoque (grava sem avisar, como na OLX). Candidato = novo,
+    no preço e não descartado pelo título: fica p/ abrir (abrir_pendentes)."""
     estoque = not _linhas("SELECT 1 FROM xianyu_vistos WHERE busca_id=? LIMIT 1", b["id"])
     mediana, _ = referencia(b)
     piso = max(b["preco_min"] or 0, PISO_MEDIANA * mediana)
-
     limite = teto(b, mediana)
 
-    def elegivel(i):
-        return not estoque and piso <= i["preco"] <= limite and i["preco"] > 0 \
-            and not recusa(b, i["titulo"])
+    def candidato(i):
+        return not estoque and 0 < i["preco"] and piso <= i["preco"] <= limite \
+            and julgar(b, i["titulo"])[0] != "nao"
 
     total = 0
     for pagina in range(1, PAGINAS + 1):
         itens = ler_pagina(b["termo"], pagina)
         if not itens:
             break
-        novos = _gravar(b, itens, elegivel)
+        novos = _gravar(b, itens, candidato)
         total += novos
         if novos < len(itens):                     # alcançou o que já tinha visto
             break
-        espera.dormir(3)
     _reagendar(b)
     logger.info(f"[xianyu #{b['id']} {b['termo']}] {total} novos" + (" (estoque, sem alerta)" if estoque else ""))
+
+
+def detalhe(iid: str) -> dict:
+    """O anúncio aberto: descrição, ficha do vendedor (内存容量: 64GB, 传输类型: DDR5,
+    功能状态...), preço e situação atuais e quantas unidades ele tem."""
+    d = (_mtop("mtop.taobao.idle.pc.detail", {"itemId": iid}).get("itemDO") or {})
+    return {"desc": d.get("desc") or "",
+            "ficha": {c.get("propertyName", ""): c.get("valueName", "") for c in d.get("cpvLabels") or []},
+            "no_ar": d.get("itemStatus", 0) == 0, "preco": float(d.get("soldPrice") or 0) or None,
+            "qtd": int(d.get("quantity") or 1)}
+
+
+def abrir_pendentes(limite: int = ANUNCIOS_POR_VOLTA):
+    """Abre os candidatos (os mais novos primeiro) e julga com tudo: passou = ENVIAR."""
+    for v in _linhas("SELECT * FROM xianyu_vistos WHERE alerta=? ORDER BY visto_em DESC LIMIT ?", ABRIR, limite):
+        b = next((x for x in buscas() if x["id"] == v["busca_id"]), None)
+        i = json.loads(v["dados"])
+        d = detalhe(v["item_id"])
+        veredito, motivo = julgar(b, i["titulo"], d["desc"], d["ficha"])
+        if not d["no_ar"]:
+            veredito, motivo = "nao", "saiu do ar"
+        elif d["preco"] and d["preco"] > teto(b, referencia(b)[0]):
+            veredito, motivo = "nao", f"preço subiu p/ {_cny(d['preco'])}"
+        i.update(ficha=d["ficha"], qtd=d["qtd"], preco=d["preco"] or i["preco"])
+        with db.get_conn() as c:
+            c.execute("UPDATE xianyu_vistos SET alerta=?, verif=?, dados=? WHERE busca_id=? AND item_id=?",
+                      (ENVIAR if veredito == "sim" else REPROVADO, motivo, json.dumps(i, ensure_ascii=False),
+                       v["busca_id"], v["item_id"]))
+        logger.info(f"[xianyu #{b['id']}] aberto {_cny(i['preco'])} {i['titulo'][:40]}: "
+                    + ("passou" if veredito == "sim" else f"reprovado ({motivo})"))
 
 
 def _texto(b: dict, i: dict) -> str:
@@ -442,8 +571,10 @@ def _texto(b: dict, i: dict) -> str:
     return (f"{selo}🇨🇳 <b>XIANYU</b> · {esc(b['termo'])}\n"
             f"💰 <b>{_cny(i['preco'])}</b>{ref} · teto {_teto_txt(b, mediana)}\n"
             f"{esc(i['titulo'][:200])}\n"
-            f"📍 {esc(i['local'] or '?')} · publicado {esc(i['publicado'])}"
-            + (f" · {i['querem']} querem" if i.get("querem") else "") +
+            + (f"📋 {esc(' · '.join(v for v in i['ficha'].values() if v)[:150])}\n" if i.get("ficha") else "")
+            + f"📍 {esc(i['local'] or '?')} · publicado {esc(i['publicado'])}"
+            + (f" · {i['querem']} querem" if i.get("querem") else "")
+            + (f" · vendedor tem {i['qtd']}" if (i.get("qtd") or 1) > 1 else "") +
             f"\n🔗 <a href=\"{esc(i['url'])}\">abrir no Xianyu</a>")
 
 
@@ -462,38 +593,44 @@ def _baixar_foto(url: str) -> bytes | None:
 
 
 def enviar_pendentes():
-    """Alertas marcados e ainda não entregues (Telegram fora na volta anterior)."""
+    """Os aprovados ao abrir e ainda não entregues (inclusive com o Telegram fora antes)."""
     for v in _linhas("SELECT v.*, b.termo FROM xianyu_vistos v JOIN xianyu_buscas b ON b.id=v.busca_id "
-                     "WHERE v.alerta=1 ORDER BY v.visto_em LIMIT ?", MAX_ALERTAS):
+                     "WHERE v.alerta=? ORDER BY v.visto_em LIMIT ?", ENVIAR, MAX_ALERTAS):
         b = next(x for x in buscas() if x["id"] == v["busca_id"])
         i = json.loads(v["dados"])
         if not telegram.enviar_com_foto_baixada(_texto(b, i), _baixar_foto(i.get("foto"))):
             if telegram.falha_de_rede():
                 return                             # tenta na próxima volta
         with db.get_conn() as c:                   # entregue ou recusado de vez (4xx): não repete
-            c.execute("UPDATE xianyu_vistos SET alerta=2 WHERE busca_id=? AND item_id=?",
-                      (v["busca_id"], v["item_id"]))
+            c.execute("UPDATE xianyu_vistos SET alerta=? WHERE busca_id=? AND item_id=?",
+                      (ENVIADO, v["busca_id"], v["item_id"]))
         logger.info(f"alerta xianyu: [{b['termo']}] {_cny(i['preco'])} {i['titulo'][:50]}")
 
 
 # ── O LAÇO (chamado pelo monitor a cada volta) ────────────
+
+def _volta():
+    """Uma busca vencida (se houver) e depois os candidatos a abrir, dentro da cota."""
+    if (b := _vencida()):
+        rodar(b)
+    abrir_pendentes()
+
 
 def ciclo():
     global _pausa_ate, _bloqueios, _sessao_avisada
     if not _ativo or time.monotonic() < _pausa_ate:
         return
     enviar_pendentes()
-    b = _vencida()
-    if not b:
+    if not _vencida() and not _linhas("SELECT 1 FROM xianyu_vistos WHERE alerta=? LIMIT 1", ABRIR):
         return
     try:
         try:
-            rodar(b)
+            _volta()
         except SessaoVencida:
             # a sessão em uso venceu: relê o Firefox (o usuário pode ter entrado de novo)
             if not _carregar(do_firefox=True):
                 raise
-            rodar(b)
+            _volta()
         _salvar_cookies()
         _bloqueios = 0
         if _sessao_avisada:
@@ -516,11 +653,14 @@ def ciclo():
                          f"⛔ <b>Xianyu</b> pediu verificação ({telegram.esc(str(e)[:60])}). Buscas "
                          f"pausadas por {pausa // 60} min; se repetir, abra o goofish.com no Firefox "
                          "e resolva por lá.", 12)
+    except Adiado as e:
+        logger.info(f"xianyu: {e}; o resto fica p/ a próxima volta")
     except (espera.Encerrar, espera.PrazoEstourado):
         raise
     except Exception as e:
-        logger.warning(f"[xianyu #{b['id']}] falhou: {e!r}")
-        _reagendar(b)
+        logger.warning(f"xianyu: volta falhou: {e!r}")
+        if (b := _vencida()):
+            _reagendar(b)                          # não insiste na mesma a cada volta
 
 
 # ── COMANDO /xy ───────────────────────────────────────────
@@ -529,14 +669,15 @@ AJUDA = (
     "🇨🇳 <b>Xianyu</b> — buscas específicas, só pelo preço (¥)\n\n"
     "<code>/xy add &lt;termo&gt; [max=-10%|5000] [min=1000] [sem=矿,ti] [intervalo=60]</code>\n"
     "   max: sem nada = mediana −10% (acompanha o mercado); -15% = outro desconto; 5000 = fixo em ¥\n"
-    "   termo em chinês ou modelo (o número do modelo tem de estar no título)\n"
+    "   termo em chinês ou modelo; o número do modelo tem de estar no anúncio (título, descrição ou ficha)\n"
     "   seja específico: a mediana é dos anúncios da busca (ex.: sem=ti,整机 tira Ti e PC completo)\n"
     "   sem= palavras que descartam (além de defeito/compro/aluguel)\n"
-    "   com= ao menos uma tem de estar no título (ex.: com=服务器,ecc,rdimm)\n"
+    "   com= ao menos uma tem de estar no anúncio (ex.: com=服务器,ecc,rdimm)\n"
     "   pentes= memória: 64 = 1 pente de 64 GB; 96,48x2 = 1×96 ou 2×48\n"
     "<code>/xy</code> — lista · <code>/xy teto &lt;id&gt; &lt;-10%|¥&gt;</code> · <code>/xy pausar|retomar &lt;id&gt;</code> · "
     "<code>/xy del &lt;id&gt; sim</code>\n\n"
-    "Alerta: anúncio novo até o teto, com a diferença p/ a mediana da busca; "
+    "Alerta: anúncio novo até o teto, conferido por dentro (descrição e ficha do vendedor), com a "
+    "diferença p/ a mediana da busca; "
     "🔥 PECHINCHA quando está 20%+ abaixo dela. Sem 5 anúncios de referência, a busca relativa não avisa."
 )
 

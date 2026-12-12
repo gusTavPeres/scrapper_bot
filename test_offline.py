@@ -6401,8 +6401,15 @@ def _xy_ambiente():
     xianyu.init()
     enviados, avisos, paginas = [], [], {}
     salvo = (xianyu.ler_pagina, tg.enviar_com_foto_baixada, tg.alertar, xianyu._salvar_cookies,
-             xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir)
+             xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir, xianyu.detalhe)
     xianyu.ler_pagina = lambda termo, pg: paginas.get(pg, [])
+    paginas["abertos"] = []
+    paginas["anuncio"] = {}                # id -> o que o anúncio aberto mostra
+
+    def detalhe(iid):
+        paginas["abertos"].append(iid)
+        return {"desc": "", "ficha": {}, "no_ar": True, "preco": None, "qtd": 1, **paginas["anuncio"].get(iid, {})}
+    xianyu.detalhe = detalhe
     tg.enviar_com_foto_baixada = lambda texto, foto: enviados.append(texto) or True
     tg.alertar = lambda chave, texto, horas=12: avisos.append(chave) or True
     xianyu._salvar_cookies = lambda: None
@@ -6410,7 +6417,7 @@ def _xy_ambiente():
 
     def restaura():
         (xianyu.ler_pagina, tg.enviar_com_foto_baixada, tg.alertar, xianyu._salvar_cookies,
-         xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir) = salvo
+         xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir, xianyu.detalhe) = salvo
         xianyu._ativo = False
     return enviados, avisos, paginas, restaura
 
@@ -6513,15 +6520,18 @@ def test_p25_assinatura_e_token_renovado():
                 self.cookies.jar.append(types.SimpleNamespace(name="_m_h5_tk", value="tok2_999",
                                                               domain=".goofish.com"))
             return types.SimpleNamespace(status_code=200, text="{}", json=lambda: {"ret": ret, "data": {"ok": 1}})
-    salvo = xianyu._http
+    salvo = xianyu._http, xianyu.MIN_ENTRE
     try:
+        xianyu.MIN_ENTRE = 0
+        xianyu._chamadas.clear()
         xianyu._http = Http()
         assert xianyu._mtop("api.x", {"a": 1}) == {"ok": 1}
         import hashlib
         p = chamadas[1]
         assert p["sign"] == hashlib.md5(f'tok2&{p["t"]}&{xianyu.APP_KEY}&{{"a":1}}'.encode()).hexdigest()
     finally:
-        xianyu._http = salvo
+        xianyu._http, xianyu.MIN_ENTRE = salvo
+        xianyu._chamadas.clear()
 
 
 def test_p25_comando_so_no_chat_de_produtos():
@@ -6601,7 +6611,7 @@ def test_p25_palavras_com_negacao_e_palavra_inteira():
     assert r("RTX 3090 故障卡") == "故障"
     assert r("RTX 3090 花屏 便宜出") == "花屏"
     assert r("RTX 3090 PCIe multi 散热") == "" and r("RTX 3090Ti 水猛禽") == "ti" and r("3090 TI") == "ti"
-    assert r("3090 整套主机") == "主机" and r("RTX 4090") == "sem “3090” no título"
+    assert r("3090 整套主机") == "主机" and r("RTX 4090") == "sem “3090”"
 
 
 def test_p25_memoria_de_servidor_por_pente():
@@ -6615,10 +6625,98 @@ def test_p25_memoria_de_servidor_por_pente():
     assert r("DDR5 48G*2 服务器内存 ECC") == ""                 # kit sem "96" no título
     assert r("DDR5 96G RDIMM 5600") == ""
     assert r("DDR5 32G*3 服务器") == "pentes 32x3"
-    assert r("DDR5 96G 台式机内存 套条") == "sem 服务器/ecc/rdimm/reg"
-    assert r("DDR5 96G 非服务器 台式") == "sem 服务器/ecc/rdimm/reg"   # negação
-    assert r("DDR4 96G 服务器") == "sem “ddr5” no título"
+    # pelo título, faltar "servidor" é dúvida (abre o anúncio), não descarte
+    assert xianyu.julgar(b, "DDR5 96G 台式机内存 套条") == ("?", "título sem 服务器/ecc/rdimm/reg")
+    assert xianyu.julgar(b, "DDR5 96G 不是服务器 台式")[0] == "?"           # negação: não conta
+    assert r("DDR4 96G 服务器") == "sem “ddr5”"                             # DDR4 escrito: certeza
     assert "pentes=" in tg.tratar_comando("/xy add ddr5 64g pentes=abc", ("produto",))
+
+
+def test_p25_titulo_incompleto_abre_o_anuncio_e_decide_por_dentro():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        tg.tratar_comando("/xy add ddr5 96g pentes=96,48x2 com=服务器,ecc,rdimm,reg sem=台式", ("produto",))
+        paginas[1] = [_xy_item(i, 15000, f"DDR5 96G 服务器 RDIMM 卡{i}") for i in range(10)]   # teto ¥13.500
+        xianyu.ciclo()
+        _xy_vencer()
+        paginas["anuncio"] = {
+            "a": {"desc": "服务器内存 ECC RDIMM 拆机", "ficha": {"内存容量": "96GB", "传输类型": "DDR5"}},
+            "b": {"desc": "台式机马甲条，游戏用"},
+            "c": {"desc": "服务器 ECC", "ficha": {"内存容量": "32GB"}},
+            "e": {"no_ar": False, "desc": "服务器 RDIMM"},
+            "f": {"desc": "服务器 RDIMM", "preco": 14500}}
+        paginas[1] = [
+            _xy_item("a", 12000, "三星 DDR5 内存条 拆机"),          # título não diz servidor nem capacidade
+            _xy_item("b", 11000, "DDR5 48G×2 套条"),                 # kit ok, mas é de desktop (descrição)
+            _xy_item("c", 12500, "DDR5 内存 服务器"),                # ficha: 32 GB por pente
+            _xy_item("d", 9000, "DDR4 96G 服务器"),                  # DDR4 no título: nem abre
+            _xy_item("e", 12000, "DDR5 96G 服务器 卡e"),             # vendido entre a lista e a abertura
+            _xy_item("f", 12000, "DDR5 96G 服务器 卡f"),             # preço subiu acima do teto
+            *paginas[1]]
+        for _ in range(3):
+            xianyu.ciclo()
+        assert sorted(paginas["abertos"]) == ["a", "b", "c", "e", "f"], paginas["abertos"]
+        assert len(enviados) == 1 and "¥ 12.000" in enviados[0] and "96GB · DDR5" in enviados[0], enviados
+        motivos = dict(sql("SELECT item_id, verif FROM xianyu_vistos WHERE verif IS NOT NULL"))
+        assert motivos == {"a": "", "b": "台式", "c": "pentes 32", "e": "saiu do ar",
+                           "f": "preço subiu p/ ¥ 14.500"}, motivos
+    finally:
+        restaura()
+
+
+def test_p25_irmaos_e_duvidas_pelo_titulo():
+    j = lambda termo, titulo, **kw: xianyu.julgar({"termo": termo, "sem": kw.get("sem", []), **kw}, titulo)
+    assert j("3080 20g", "RTX 3080 12G 显卡") == ("nao", "sem “20g”")            # outra memória: certeza
+    assert j("3080 20g", "RTX 3080 魔改显卡")[0] == "?"                          # não diz: abre
+    assert j("2080ti 22g", "RTX 3080Ti 22G") == ("nao", "sem “2080ti”")
+    assert j("2080ti 22g", "2080 Ti 22G 魔改")[0] == "sim"                       # espaço não importa
+    assert j("2080ti 22g", "2080 super 8g")[0] == "nao"
+    assert j("3090", "RTX 4090 24G") == ("nao", "sem “3090”")                   # modelo puro: o título sempre diz
+    # aberto, a ausência reprova; e a ficha conta
+    b = {"termo": "3080 20g", "sem": []}
+    assert xianyu.julgar(b, "RTX 3080 魔改显卡", "", {}) == ("nao", "sem “20g”")
+    assert xianyu.julgar(b, "RTX 3080 魔改显卡", "显存已改20G", {})[0] == "sim"
+    assert xianyu.julgar(b, "RTX 3080 魔改", "", {"显存容量": "20GB"})[0] == "sim"
+    assert xianyu.julgar({"termo": "3090", "sem": []}, "RTX 3090", "功能完好无维修，无花屏", {})[0] == "sim"
+    assert xianyu.julgar({"termo": "3090", "sem": []}, "RTX 3090", "偶尔花屏", {}) == ("nao", "花屏")
+
+
+def test_p25_negacao_na_descricao():
+    c = lambda texto, w: xianyu._cita(xianyu._norm(texto), w)
+    assert not c("服务器专用，不支持台式机", "台式") and not c("台式机不能用，服务器内存", "台式")
+    assert not c("不适用于笔记本", "笔记本") and not c("功能完好无维修", "维修")
+    assert c("无暗病，维修过一次", "维修"), "a vírgula separa: o 无 é de outra frase"
+    assert c("维修不了，当配件卖", "维修") and c("台式机内存 马甲条", "台式")
+    assert not c("非 ECC 内存", "ecc") and c("ECC REG 服务器", "ecc")
+    for texto in ("注意不支持普通台式机", "注意：台式机平台不兼容", "普通台式机无法使用", "普通家用台式机不兼容"):
+        assert not c(texto, "台式"), texto                     # servidor avisando, não desktop
+    assert c("不是矿条、不是服务器条，台式机DDR4", "台式")
+    assert xianyu.pentes_do_titulo("镁光MTA72ASS8G72LZ-2G6B 64G 4DRX DDR4") == "64"
+    assert xianyu.julgar({"termo": "2080ti 22g", "sem": []}, "影驰RTX+2080+Ti+魔改22G显卡")[0] == "sim"
+
+def test_p25_cota_de_requisicoes():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    salvo = xianyu.MAX_HORA, xianyu.MIN_ENTRE
+    try:
+        xianyu.MAX_HORA, xianyu.MIN_ENTRE = 2, 0
+        xianyu._chamadas.clear()
+        xianyu._vez(); xianyu._vez()
+        try:
+            xianyu._vez()
+            raise AssertionError("passou da cota")
+        except xianyu.Adiado:
+            pass
+        tg.tratar_comando("/xy add 3090", ("produto",))
+        xianyu.ler_pagina = lambda termo, pg: xianyu._vez() or []
+        xianyu.ciclo()                                     # adiada: sem erro, sem aviso, continua vencida
+        assert not avisos and xianyu._vencida()
+        xianyu._chamadas.clear()
+        xianyu.ciclo()
+        assert not xianyu._vencida()
+    finally:
+        xianyu.MAX_HORA, xianyu.MIN_ENTRE = salvo
+        xianyu._chamadas.clear()
+        restaura()
 
 
 def test_p25_anuncio_repetido_conta_uma_vez():
