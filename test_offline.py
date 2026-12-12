@@ -6603,6 +6603,23 @@ def test_p25_palavras_com_negacao_e_palavra_inteira():
     assert r("3090 整套主机") == "主机" and r("RTX 4090") == "sem “3090” no título"
 
 
+def test_p25_memoria_de_servidor_por_pente():
+    assert [xianyu.pentes_do_titulo(t) for t in (
+        "三星 DDR5 4800 64G RDIMM 服务器内存", "DDR5 96G(48G*2) 服务器 ECC", "2x64g DDR5 RDIMM",
+        "海力士 64G×2条 DDR5", "DDR5 5600 2Rx4 32G", "金士顿 DDR4 32G*2 套条", "DDR4 服务器内存",
+        "镁光 DDR5 4800 128GB 服务器", "三星ddr4 2133内存 32×2双条价格 一共64g", "SK DDR5 1R*4 48G")] == [
+        "64", "48x2", "64x2", "64x2", "32", "32x2", "", "128", "32x2", "48"]
+    b = {"termo": "ddr5 96g", "sem": [], "com": ["服务器", "ecc", "rdimm", "reg"], "pentes": ["96", "48x2"]}
+    r = lambda t: xianyu.recusa(b, t)
+    assert r("DDR5 48G*2 服务器内存 ECC") == ""                 # kit sem "96" no título
+    assert r("DDR5 96G RDIMM 5600") == ""
+    assert r("DDR5 32G*3 服务器") == "pentes 32x3"
+    assert r("DDR5 96G 台式机内存 套条") == "sem 服务器/ecc/rdimm/reg"
+    assert r("DDR5 96G 非服务器 台式") == "sem 服务器/ecc/rdimm/reg"   # negação
+    assert r("DDR4 96G 服务器") == "sem “ddr5” no título"
+    assert "pentes=" in tg.tratar_comando("/xy add ddr5 64g pentes=abc", ("produto",))
+
+
 def test_p25_anuncio_repetido_conta_uma_vez():
     enviados, avisos, paginas, restaura = _xy_ambiente()
     try:

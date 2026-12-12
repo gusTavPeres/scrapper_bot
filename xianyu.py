@@ -84,6 +84,8 @@ def init():
             abaixo        REAL DEFAULT 0,           -- teto = mediana × (1 − abaixo)
             preco_min     REAL DEFAULT 0,
             sem           TEXT DEFAULT '[]',        -- palavras que descartam (JSON)
+            com           TEXT DEFAULT '[]',        -- ao menos uma tem de estar no título (JSON)
+            pentes        TEXT DEFAULT '[]',        -- configurações aceitas: "64", "48x2" (JSON)
             intervalo_min INTEGER DEFAULT 60,
             ativa         INTEGER DEFAULT 1,
             proximo       REAL,                     -- time.time() da próxima leitura
@@ -101,8 +103,10 @@ def init():
             PRIMARY KEY (busca_id, item_id)
         );
         """)
-        if "abaixo" not in {r[1] for r in c.execute("PRAGMA table_info(xianyu_buscas)")}:
-            c.execute("ALTER TABLE xianyu_buscas ADD COLUMN abaixo REAL DEFAULT 0")
+        tem = {r[1] for r in c.execute("PRAGMA table_info(xianyu_buscas)")}
+        for col, tipo in (("abaixo", "REAL DEFAULT 0"), ("com", "TEXT DEFAULT '[]'"), ("pentes", "TEXT DEFAULT '[]'")):
+            if col not in tem:                  # tabela criada por versão anterior
+                c.execute(f"ALTER TABLE xianyu_buscas ADD COLUMN {col} {tipo}")
     _ativo = True
 
 
@@ -112,7 +116,8 @@ def _linhas(q, *a):
 
 
 def buscas() -> list[dict]:
-    return [{**b, "sem": json.loads(b["sem"] or "[]")} for b in _linhas("SELECT * FROM xianyu_buscas ORDER BY id")]
+    return [{**b, **{k: json.loads(b[k] or "[]") for k in ("sem", "com", "pentes")}}
+            for b in _linhas("SELECT * FROM xianyu_buscas ORDER BY id")]
 
 
 def _vencida() -> dict | None:
@@ -303,13 +308,42 @@ def _cita(t: str, w: str) -> bool:
                for m in re.finditer(re.escape(w), t))
 
 
+_CAPACIDADES = {8, 16, 24, 32, 48, 64, 96, 128, 256}
+_KIT = (re.compile(r"(?<!\d)(\d{1,3})\s*g(?:b)?\s*[x×*✖]\s*(\d)(?!\d)"),     # 48G*2, 64gx2
+        re.compile(r"(?<![\d.])(\d)\s*[x×*✖]\s*(\d{1,3})\s*g"),              # 2x48G, 2*64g
+        re.compile(r"(?<!\d)(\d{2,3})\s*[x×*✖]\s*(\d)(?!\d)"))                # 32×2 (sem o g)
+_CAP = re.compile(r"(?<!\d)(\d{1,3})\s*g(?:b)?(?![a-z])")
+
+
+def pentes_do_titulo(t: str) -> str:
+    """Configuração de memória do título: "48x2" (2 pentes de 48) ou "64" (1 pente).
+    Kit só quando escrito (48G*2, 2x48G); capacidade sozinha = 1 pente. "" = não diz.
+    ponytail: "64G 两根" fica como 1 pente: "有两根" (tenho duas p/ vender, preço de uma)
+    é mais comum do que kit escrito por extenso"""
+    t = t.lower()
+    for i, rx in enumerate(_KIT):
+        for m in rx.finditer(t):
+            cap, qtd = (int(m[2]), int(m[1])) if i == 1 else (int(m[1]), int(m[2]))
+            if cap in _CAPACIDADES and qtd >= 1:
+                return str(cap) if qtd == 1 else f"{cap}x{qtd}"
+    caps = [int(c) for c in _CAP.findall(t) if int(c) in _CAPACIDADES]
+    return str(caps[0]) if caps else ""
+
+
 def recusa(b: dict, titulo: str) -> str:
-    """A palavra que descarta o anúncio ("" = passa). Número do termo (modelo) tem de
-    estar no título: a busca do Xianyu é solta e devolve vizinhos (3090 -> 4090)."""
+    """O motivo que descarta o anúncio ("" = passa). Número do termo (modelo) tem de
+    estar no título: a busca do Xianyu é solta e devolve vizinhos (3090 -> 4090). Com
+    pentes= a capacidade do termo (96g) não é exigida: o kit 48G*2 não escreve 96."""
     t = titulo.lower()
     for p in b["termo"].lower().split():
+        if b.get("pentes") and re.fullmatch(r"\d+g(?:b)?", p):
+            continue
         if any(ch.isdigit() for ch in p) and p not in t.replace(" ", ""):
             return f"sem “{p}” no título"
+    if b.get("com") and not any(_cita(t, w) for w in b["com"]):
+        return f"sem {'/'.join(b['com'])}"
+    if b.get("pentes") and (cfg := pentes_do_titulo(t)) not in b["pentes"]:
+        return f"pentes {cfg or '?'}"
     return next((w for w in (*RECUSA, *b["sem"]) if _cita(t, w)), "")
 
 
@@ -498,6 +532,8 @@ AJUDA = (
     "   termo em chinês ou modelo (o número do modelo tem de estar no título)\n"
     "   seja específico: a mediana é dos anúncios da busca (ex.: sem=ti,整机 tira Ti e PC completo)\n"
     "   sem= palavras que descartam (além de defeito/compro/aluguel)\n"
+    "   com= ao menos uma tem de estar no título (ex.: com=服务器,ecc,rdimm)\n"
+    "   pentes= memória: 64 = 1 pente de 64 GB; 96,48x2 = 1×96 ou 2×48\n"
     "<code>/xy</code> — lista · <code>/xy teto &lt;id&gt; &lt;-10%|¥&gt;</code> · <code>/xy pausar|retomar &lt;id&gt;</code> · "
     "<code>/xy del &lt;id&gt; sim</code>\n\n"
     "Alerta: anúncio novo até o teto, com a diferença p/ a mediana da busca; "
@@ -523,7 +559,7 @@ def comando(args: list[str]) -> str:
         termo, op = [], {}
         for a in args[1:]:
             k, sep, v = a.partition("=")
-            if sep and k.lower() in ("max", "min", "sem", "intervalo"):
+            if sep and k.lower() in ("max", "min", "sem", "com", "pentes", "intervalo"):
                 op[k.lower()] = v
             else:
                 termo.append(a)
@@ -535,14 +571,21 @@ def comando(args: list[str]) -> str:
             return "Teto inválido: <code>max=-10%</code> ou <code>max=5000</code>\n\n" + AJUDA
         if not termo:
             return AJUDA
-        sem = [s for s in op.get("sem", "").split(",") if s]
+        sem, com = ([s for s in op.get(k, "").split(",") if s] for k in ("sem", "com"))
+        pentes = [p.lower().replace("*", "x").replace("×", "x").rstrip("g") for p in op.get("pentes", "").split(",") if p]
+        if not all(re.fullmatch(r"\d+(x\d)?", p) for p in pentes):
+            return "pentes= aceita capacidade por pente: <code>pentes=64</code> ou <code>pentes=96,48x2</code>"
+        js = lambda v: json.dumps(v, ensure_ascii=False)
         with db.get_conn() as c:
-            bid = c.execute("INSERT INTO xianyu_buscas (termo, preco_max, abaixo, preco_min, sem, intervalo_min) "
-                            "VALUES (?,?,?,?,?,?)", (" ".join(termo), preco_max, abaixo, preco_min,
-                                                     json.dumps(sem, ensure_ascii=False), intervalo)).lastrowid
+            bid = c.execute("INSERT INTO xianyu_buscas (termo, preco_max, abaixo, preco_min, sem, com, pentes, "
+                            "intervalo_min) VALUES (?,?,?,?,?,?,?,?)",
+                            (" ".join(termo), preco_max, abaixo, preco_min, js(sem), js(com), js(pentes),
+                             intervalo)).lastrowid
         b = {"preco_max": preco_max, "abaixo": abaixo}
         return (f"✅ Xianyu <b>#{bid}</b>: “{esc(' '.join(termo))}” até {_teto_txt(b)}"
                 + (f", mín. {_cny(preco_min)}" if preco_min else "")
+                + (f", só com {esc('/'.join(com))}" if com else "")
+                + (f", pentes {esc(' ou '.join(pentes))}" if pentes else "")
                 + (f", sem {esc(', '.join(sem))}" if sem else "")
                 + f" · a cada {intervalo} min\nA 1ª leitura só guarda o estoque; avisa os novos depois.")
     if sub in ("pausar", "retomar", "del", "teto"):
