@@ -77,6 +77,7 @@ _bloqueios = 0
 _sessao_avisada = False
 _http = None
 _chamadas: list[float] = []                # relógio monotônico das requisições da última hora
+_reler_firefox = False                     # depois de um captcha: o usuário pode tê-lo resolvido lá
 
 
 class SessaoVencida(Exception):
@@ -618,8 +619,15 @@ def _volta():
 
 def ciclo():
     global _pausa_ate, _bloqueios, _sessao_avisada
+    global _reler_firefox
     if not _ativo or time.monotonic() < _pausa_ate:
         return
+    if _reler_firefox:
+        # o captcha resolvido no Firefox deixa a liberação (x5sec) nos cookies DE LÁ;
+        # a cópia do bot não a tem. Sem login no Firefox, segue com a cópia
+        _reler_firefox = False
+        if _carregar(do_firefox=True):
+            logger.info("xianyu: cookies relidos do Firefox depois do bloqueio")
     enviar_pendentes()
     if not _vencida() and not _linhas("SELECT 1 FROM xianyu_vistos WHERE alerta=? LIMIT 1", ABRIR):
         return
@@ -648,11 +656,12 @@ def ciclo():
         pausa = min(PAUSA_BLOQUEIO * 2 ** _bloqueios, 6 * 3600)
         _bloqueios += 1
         _pausa_ate = time.monotonic() + pausa
+        _reler_firefox = True
         logger.warning(f"xianyu: bloqueio/captcha ({e}); pausado por {pausa // 60} min")
         telegram.alertar("xianyu_bloqueio",
                          f"⛔ <b>Xianyu</b> pediu verificação ({telegram.esc(str(e)[:60])}). Buscas "
-                         f"pausadas por {pausa // 60} min; se repetir, abra o goofish.com no Firefox "
-                         "e resolva por lá.", 12)
+                         f"pausadas por {pausa // 60} min. Abra o goofish.com no Firefox, faça uma busca e "
+                         "resolva o captcha se aparecer: o bot relê os cookies de lá na próxima tentativa.", 12)
     except Adiado as e:
         logger.info(f"xianyu: {e}; o resto fica p/ a próxima volta")
     except (espera.Encerrar, espera.PrazoEstourado):

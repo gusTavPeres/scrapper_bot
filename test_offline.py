@@ -6719,6 +6719,31 @@ def test_p25_cota_de_requisicoes():
         restaura()
 
 
+def test_p25_depois_do_captcha_rele_o_firefox():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    salvo = xianyu._carregar
+    lidos = []
+    try:
+        xianyu._carregar = lambda do_firefox=False: lidos.append(do_firefox) or True
+        tg.tratar_comando("/xy add 3090", ("produto",))
+
+        def bloqueio(termo, pg):
+            raise xianyu.Bloqueio("FAIL_SYS_USER_VALIDATE")
+        xianyu.ler_pagina = bloqueio
+        xianyu.ciclo()
+        assert avisos == ["xianyu_bloqueio"] and lidos == []
+        xianyu._pausa_ate = 0
+        xianyu.ler_pagina = lambda termo, pg: []
+        xianyu.ciclo()
+        assert lidos == [True], "a próxima tentativa usa os cookies do Firefox (captcha resolvido lá)"
+        _xy_vencer()
+        xianyu.ciclo()
+        assert lidos == [True], "só uma vez por bloqueio"
+    finally:
+        xianyu._carregar = salvo
+        xianyu._reler_firefox = False
+        restaura()
+
 def test_p25_anuncio_repetido_conta_uma_vez():
     enviados, avisos, paginas, restaura = _xy_ambiente()
     try:
