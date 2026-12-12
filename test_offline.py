@@ -6646,43 +6646,131 @@ def _vg(titulo, local="Remote", sal=None, data="", fonte="remoteok", texto="", l
 def test_p26_vagas_perfil_local_salario():
     hoje = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()[:19]
     a = lambda v: vagas.avaliar(v)[2]
+    bom = vagas._sal(70, 90, "hora")
     assert a(_vg("Senior Embedded Firmware Engineer", "Worldwide", data=hoje)) == ""
     assert vagas.avaliar(_vg("Robotics Engineer (ROS2)", "LATAM"))[0] == ["robotica"]
-    assert a(_vg("Frontend Developer")) == "fora do perfil"
-    assert a(_vg("C++ Developer", texto="we use Zephyr on nRF5340")) == "", "termo forte na descrição"
+    assert a(_vg("Frontend Developer")) == "cargo"
+    assert a(_vg("Marketing Analyst")) == "cargo"
+    assert a(_vg("C++ Developer", "Worldwide", texto="we use Zephyr on nRF5340")) == "", "termo forte na descrição"
     assert a(_vg("Engineering Manager, Firmware")) == "cargo"
+    assert a(_vg("Lead Linux Kernel Engineer", "Worldwide")) == "cargo"
+    assert a(_vg("DevOps Engineer - Voice", "Worldwide", sal=bom)) == "", "voice só como dublagem"
     assert a(_vg("Business Development - Nordics", "Denmark")) == "cargo"
-    assert a(_vg("Python Developer", "US Only")) == "local"
-    assert a(_vg("Python Developer", "Chicago, IL / Remote")) == "local", "lugar que não é o Brasil"
-    assert a(_vg("Python Developer", "Time zone: CET (+/- 3 hours)")) == "local"
-    assert a(_vg("Python Developer", "REMOTE (all remote)")) == "", "só 'remote' = não diz, passa"
-    assert a(_vg("Python Developer", "Europe, Latin America & the Caribbean")) == ""
-    assert a(_vg("Python Developer", "Brazil, Canada, USA")) == ""
+    assert a(_vg("Firmware Engineer", "US Only")) == "local"
+    assert a(_vg("Firmware Engineer", "Chicago, IL / Remote")) == "local", "lugar que não é o Brasil"
+    assert a(_vg("Firmware Engineer", "Time zone: CET (+/- 3 hours)")) == "local"
+    assert a(_vg("Firmware Engineer", "Europe, Latin America & the Caribbean")) == ""
+    assert a(_vg("Firmware Engineer", "Brazil, Canada, USA")) == ""
     assert a(_vg("Linux SRE", "Anywhere", local_ok=False)) == "local", "fonte estruturada manda"
+    # nota: só o que é bom de verdade
+    assert a(_vg("Firmware Engineer", "REMOTE (all remote)")) == "nota baixa", "só 'remote', sem salário"
+    assert a(_vg("Firmware Engineer", "REMOTE (all remote)", sal=bom)) == ""
+    assert a(_vg("Junior Linux Kernel Engineer", "Home based - Worldwide")) == ""
+    assert a(_vg("Python Developer", "Worldwide")) == "nota baixa"
     assert a(_vg("Python Developer", sal=vagas._sal(15000, 25000))) == "salário"
-    assert a(_vg("Python Developer", sal=vagas._sal(10, 15, "hora"))) == "salário"
-    assert a(_vg("Python Developer", sal=vagas._sal(10000, 20000, moeda="INR"))) == "", "moeda estranha: não julga"
-    assert a(_vg("Python Developer", data="2020-01-01T00:00:00")) == "antiga"
-    assert a(_vg("Software Engineering Expert", fonte="mercor", data="2020-01-01T00:00:00")) == "", \
+    assert a(_vg("Python Developer", sal=vagas._sal(20, 25, "hora"))) == "salário", "piso de $30/h"
+    assert a(_vg("Python Developer", "Worldwide", sal=vagas._sal(25, 45, "hora"))) == ""
+    assert a(_vg("Firmware Engineer", "Worldwide", sal=vagas._sal(10000, 20000, moeda="INR"))) == "", \
+        "moeda estranha: não julga"
+    assert a(_vg("Firmware Engineer", "Worldwide", data="2020-01-01T00:00:00")) == "antiga"
+    assert a(_vg("Firmware Engineer", "Worldwide", data="2020-01-01T00:00:00", fonte="empresa")) == "", \
+        "na página da empresa, listada = aberta"
+    assert a(_vg("Software Engineering Expert", fonte="mercor", sal=bom, data="2020-01-01T00:00:00")) == "", \
         "Mercor: listagem ativa vale; técnica = trilha ia"
     assert a(_vg("Voice Actor: CX Agent Voice Cloning", fonte="mercor")) == "cargo"
+    assert a(_vg("Machine Learning Expert", fonte="mercor", sal=bom)) == "cargo", "especialista fora da área dele"
+    assert a(_vg("Electrical Test Automation Engineer", fonte="mercor", sal=bom)) == ""
+    # português do Brasil + técnica: prioridade
+    tr, nota, mot = vagas.avaliar(_vg("Coding Specialist (Fluent in Portuguese - Brazil) - AI Trainer", "Brazil",
+                                      sal=vagas._sal(8, 65, "hora")))
+    assert tr[0] == "ptbr" and not mot and nota >= 9, (tr, nota, mot)
+    assert a(_vg("Online Portuguese Tutor", "Brazil", sal=bom)) == "cargo"
+    # o que ele não tem
+    req = lambda texto, titulo="Firmware Engineer": a(_vg(titulo, "Worldwide", sal=bom, texto=texto))
+    assert req("You must be authorized to work in the United States.") == "pede morar/autorização no exterior"
+    assert req("Requires active security clearance") == "pede morar/autorização no exterior"
+    assert req("Must own a MacBook with M1 or newer") == "pede MacBook"
+    assert req("", "Application Users - PyCharm on macOS - Code") == "pede MacBook"
+    assert req("PhD required in EE") == "pede doutorado"
+    assert req("We need 8+ years of firmware experience") == "pede 4+ anos de experiência"
+    assert req("3+ years of C experience") == "", "3 anos: ele tem perto disso"
+    assert req("- A degree in electrical engineering, with professional design") == "pede diploma"
+    assert req("A bachelor's, master's, or PhD is ideal") == "", "diploma desejável não barra"
+    assert req("Must capture screenshots with more than 2.5 megapixels") == "pede equipamento"
+    assert req("Native speaker of German") == "pede idioma nativo"
+    assert req("Native Portuguese speaker") == ""
     assert vagas._sal_texto("Acme | Remote | $120k - $150k") == vagas._sal(120000, 150000)
+    assert vagas._sal_texto("$120K – $200K • Offers Equity") == vagas._sal(120000, 200000)
     assert vagas._sal_texto("$70/hr") == vagas._sal(70, 70, "hora")
+    assert vagas._sal_texto("$70 per hour") == vagas._sal(70, 70, "hora")
     assert vagas._sal_txt(vagas._sal(120000, 150000)) == "💵 $120k–150k/ano"
+    assert vagas._tipo("", vagas._sal(70, 90, "hora")) == "por hora"
+    assert vagas._tipo("", None, "PartTime") == "meio período" and vagas._tipo("Freelance role", None) == "contrato"
+
+
+def test_p26_vagas_paginas_de_empresas():
+    """Greenhouse (descrição só de quem passa no título e no local), Lever e Ashby."""
+    gh_lista = {"jobs": [
+        {"id": 1, "title": "Junior Linux Kernel Engineer", "location": {"name": "Home based - Worldwide"},
+         "absolute_url": "https://gh/1", "first_published": "2024-01-01T00:00:00-05:00", "company_name": "Canonical"},
+        {"id": 2, "title": "Firmware Engineer", "location": {"name": "San Mateo, CA"}, "absolute_url": "https://gh/2"},
+        {"id": 3, "title": "Account Executive", "location": {"name": "Remote"}, "absolute_url": "https://gh/3"}]}
+    lever = [{"id": "a", "text": "Embedded Linux Consultant (Remote/Anywhere)", "hostedUrl": "https://lv/a",
+              "categories": {"location": "Remote", "commitment": "Full-time"}, "workplaceType": "remote",
+              "descriptionPlain": "We use Yocto.", "lists": [{"text": "Requirements", "content": "<li>8+ years</li>"}],
+              "createdAt": 1700000000000},
+             {"id": "b", "text": "Embedded Engineer", "hostedUrl": "https://lv/b", "workplaceType": "onsite",
+              "categories": {"location": "Zurich"}, "salaryRange": {"min": 90000, "max": 120000, "currency": "CHF",
+                                                                   "interval": "per-year-salary"}}]
+    ashby = {"jobs": [{"id": "x", "title": "Robotics Software Engineer", "jobUrl": "https://ab/x", "isRemote": True,
+                       "location": "Remote - Americas", "employmentType": "Contract", "descriptionPlain": "ROS 2",
+                       "compensation": {"compensationTierSummary": "$60 – $80 per hour"}, "isListed": True}]}
+    pedidos = []
+
+    def falso(url, **k):
+        pedidos.append(url)
+        if url.endswith("/jobs/1"):
+            return types.SimpleNamespace(json=lambda: {"content": "&lt;p&gt;Linux kernel. Pay $90k - $130k&lt;/p&gt;"})
+        dados = gh_lista if "greenhouse" in url else lever if "lever" in url else ashby
+        return types.SimpleNamespace(json=lambda: dados)
+    salvo = (vagas._get, vagas.EMPRESAS, vagas.POR_VEZ, vagas._fila_empresas[:])
+    vagas._get, vagas.EMPRESAS, vagas.POR_VEZ = falso, {"canonical": "gh", "collabora": "lever", "viam": "ashby"}, 2
+    vagas._fila_empresas.clear()
+    try:
+        lote1 = vagas.empresas()
+        assert [p for p in pedidos if "/jobs/" in p.split("boards/")[-1]] == \
+            ["https://boards-api.greenhouse.io/v1/boards/canonical/jobs/1"], "só a vaga que passa busca a descrição"
+        lote2 = vagas.empresas()                           # rodízio: a 3ª empresa na volta seguinte
+        assert len(pedidos) == 4 and "ashbyhq" in pedidos[-1]
+    finally:
+        vagas._get, vagas.EMPRESAS, vagas.POR_VEZ, _ = salvo
+        vagas._fila_empresas[:] = salvo[3]
+    r = {v["titulo"]: (vagas.avaliar(v)[2], v) for v in lote1 + lote2}
+    assert r["Junior Linux Kernel Engineer"][0] == "" and r["Junior Linux Kernel Engineer"][1]["sal"] == \
+        vagas._sal(90000, 130000)
+    assert r["Firmware Engineer"][0] == "local" and r["Account Executive"][0] == "cargo"
+    assert r["Embedded Linux Consultant (Remote/Anywhere)"][0] == "pede 4+ anos de experiência", "lists do Lever"
+    assert r["Embedded Engineer"][0] == "local", "presencial em Zurique"
+    rob = r["Robotics Software Engineer"]
+    assert rob[0] == "" and rob[1]["sal"] == vagas._sal(60, 80, "hora") and rob[1]["tipo"] == "por hora"
+    assert rob[1]["chave"] == "empresa:ashby:viam:x"
 
 
 def test_p26_vagas_mercor_elegibilidade():
     lista = [{"listingId": f"l{i}", "title": "Software Engineering Expert", "status": "active",
               "rateMin": 70, "rateMax": 150, "payRateFrequency": "hourly", **extra}
              for i, extra in enumerate(({}, {"eligibleLocation": ["USA"]}, {"eligibleLocation": ["USA", "BRA"]},
-                                        {"ineligibleLocation": ["BRA"]}, {"disableApplications": True}))]
+                                        {"ineligibleLocation": ["BRA"]}, {"disableApplications": True},
+                                        {"location": "US, Canada and Europe"}))]
     salvo = vagas._get
     vagas._get = lambda url, **k: types.SimpleNamespace(text='x{"listings":' + json.dumps(lista) + '}y')
     try:
         vs = vagas.mercor()
     finally:
         vagas._get = salvo
-    assert [v["local_ok"] for v in vs] == [True, False, True, False], vs
+    # sem restrição no campo: None, o texto do local decide
+    assert [v["local_ok"] for v in vs] == [None, False, True, False, None], vs
+    assert [vagas.avaliar(v)[2] for v in vs] == ["", "local", "", "local", "local"]
     assert vs[0]["sal"] == vagas._sal(70, 150, "hora") and vs[0]["url"].endswith("/jobs/l0")
 
 
@@ -6693,7 +6781,8 @@ def test_p26_vagas_resumo_sem_repetir_e_telegram_fora():
     finally:
         os.environ["VAGAS_DESLIGADO"] = "1"
     assert vagas._ativo
-    lidas = {"remoteok": [_vg(f"Embedded Engineer {i}", "Worldwide", id_=f"e{i}") for i in range(12)]
+    lidas = {"remoteok": [_vg(f"Embedded Engineer {i}", "Worldwide", id_=f"e{i}", sal=vagas._sal(40, 60, "hora"))
+                          for i in range(12)]
              + [_vg("Frontend Dev", id_="f1")]}
     enviados = []
     salvo = (vagas.FONTES, vagas._proxima.copy(), vagas._ultimo_resumo, tg._enviar, vagas.TOKEN)
