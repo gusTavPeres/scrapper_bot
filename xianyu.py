@@ -44,6 +44,8 @@ COOKIES = Path(__file__).parent / "data" / "xianyu_cookies.json"
 INTERVALO_MIN = 30                         # min; a conta é a do usuário: nada de rajada
 PAGINAS = 3                                # 90 anúncios por volta (mais recentes primeiro)
 PISO_MEDIANA = 0.3                         # abaixo de 30% da mediana = isca ("¥1, pergunte")
+ABAIXO_PADRAO = 0.10                       # teto padrão: a mediana da busca menos 10%
+PECHINCHA = 0.20                           # 20%+ abaixo da mediana: o alerta diz PECHINCHA
 MAX_ALERTAS = 5                            # por volta, como na OLX
 PAUSA_BLOQUEIO = 3600                      # s; dobra a cada bloqueio seguido, até 6 h
 PAUSA_SESSAO = 1800                        # s entre releituras do Firefox com a sessão vencida
@@ -78,7 +80,8 @@ def init():
         CREATE TABLE IF NOT EXISTS xianyu_buscas (
             id            INTEGER PRIMARY KEY AUTOINCREMENT,
             termo         TEXT NOT NULL,
-            preco_max     REAL NOT NULL,
+            preco_max     REAL NOT NULL,            -- teto fixo em ¥ (0 = relativo, ver abaixo)
+            abaixo        REAL DEFAULT 0,           -- teto = mediana × (1 − abaixo)
             preco_min     REAL DEFAULT 0,
             sem           TEXT DEFAULT '[]',        -- palavras que descartam (JSON)
             intervalo_min INTEGER DEFAULT 60,
@@ -98,6 +101,8 @@ def init():
             PRIMARY KEY (busca_id, item_id)
         );
         """)
+        if "abaixo" not in {r[1] for r in c.execute("PRAGMA table_info(xianyu_buscas)")}:
+            c.execute("ALTER TABLE xianyu_buscas ADD COLUMN abaixo REAL DEFAULT 0")
     _ativo = True
 
 
@@ -342,6 +347,31 @@ def _gravar(b: dict, itens: list[dict], elegivel) -> int:
     return len(novos)
 
 
+def teto(b: dict, mediana: float) -> float:
+    """Teto em ¥: o fixo, ou a mediana menos o desconto (0 = sem referência ainda: não avisa)."""
+    return mediana * (1 - b["abaixo"]) if b.get("abaixo") else b["preco_max"]
+
+
+def _teto_txt(b: dict, mediana: float = 0) -> str:
+    if not b.get("abaixo"):
+        return _cny(b["preco_max"])
+    return f"mediana −{b['abaixo'] * 100:.0f}%" + (f" ({_cny(teto(b, mediana))})" if mediana else "")
+
+
+def _ler_teto(v: str | None) -> tuple[float, float]:
+    """max= da busca -> (fixo, abaixo). Vazio = padrão; "-10%"/"10%" = relativo; número = fixo."""
+    if not v:
+        return 0.0, ABAIXO_PADRAO
+    if v.endswith("%"):
+        pct = abs(float(v.rstrip("%")))
+        if not 0 < pct < 100:
+            raise ValueError(v)
+        return 0.0, pct / 100
+    if float(v) <= 0:
+        raise ValueError(v)
+    return float(v), 0.0
+
+
 def rodar(b: dict):
     """Uma leitura: as páginas mais recentes até a primeira com algo já visto. A 1ª
     leitura da busca é o estoque (grava sem avisar, como na OLX)."""
@@ -349,8 +379,10 @@ def rodar(b: dict):
     mediana, _ = referencia(b)
     piso = max(b["preco_min"] or 0, PISO_MEDIANA * mediana)
 
+    limite = teto(b, mediana)
+
     def elegivel(i):
-        return not estoque and piso <= i["preco"] <= b["preco_max"] and i["preco"] > 0 \
+        return not estoque and piso <= i["preco"] <= limite and i["preco"] > 0 \
             and not recusa(b, i["titulo"])
 
     total = 0
@@ -372,8 +404,9 @@ def _texto(b: dict, i: dict) -> str:
     ref = (f" ({(i['preco'] / mediana - 1) * 100:+.0f}% vs mediana {_cny(mediana)} de {n})"
            if mediana else " (sem referência ainda)")
     esc = telegram.esc
-    return (f"🇨🇳 <b>XIANYU</b> · {esc(b['termo'])}\n"
-            f"💰 <b>{_cny(i['preco'])}</b>{ref} · teto {_cny(b['preco_max'])}\n"
+    selo = "🔥 <b>PECHINCHA</b> · " if mediana and i["preco"] <= mediana * (1 - PECHINCHA) else ""
+    return (f"{selo}🇨🇳 <b>XIANYU</b> · {esc(b['termo'])}\n"
+            f"💰 <b>{_cny(i['preco'])}</b>{ref} · teto {_teto_txt(b, mediana)}\n"
             f"{esc(i['titulo'][:200])}\n"
             f"📍 {esc(i['local'] or '?')} · publicado {esc(i['publicado'])}"
             + (f" · {i['querem']} querem" if i.get("querem") else "") +
@@ -460,13 +493,15 @@ def ciclo():
 
 AJUDA = (
     "🇨🇳 <b>Xianyu</b> — buscas específicas, só pelo preço (¥)\n\n"
-    "<code>/xy add &lt;termo&gt; max=5000 [min=1000] [sem=矿,ti] [intervalo=60]</code>\n"
+    "<code>/xy add &lt;termo&gt; [max=-10%|5000] [min=1000] [sem=矿,ti] [intervalo=60]</code>\n"
+    "   max: sem nada = mediana −10% (acompanha o mercado); -15% = outro desconto; 5000 = fixo em ¥\n"
     "   termo em chinês ou modelo (o número do modelo tem de estar no título)\n"
     "   seja específico: a mediana é dos anúncios da busca (ex.: sem=ti,整机 tira Ti e PC completo)\n"
     "   sem= palavras que descartam (além de defeito/compro/aluguel)\n"
-    "<code>/xy</code> — lista · <code>/xy pausar|retomar &lt;id&gt;</code> · "
+    "<code>/xy</code> — lista · <code>/xy teto &lt;id&gt; &lt;-10%|¥&gt;</code> · <code>/xy pausar|retomar &lt;id&gt;</code> · "
     "<code>/xy del &lt;id&gt; sim</code>\n\n"
-    "Alerta: anúncio novo até o teto, com a diferença p/ a mediana da busca."
+    "Alerta: anúncio novo até o teto, com a diferença p/ a mediana da busca; "
+    "🔥 PECHINCHA quando está 20%+ abaixo dela. Sem 5 anúncios de referência, a busca relativa não avisa."
 )
 
 
@@ -479,7 +514,7 @@ def comando(args: list[str]) -> str:
         linhas = ["🇨🇳 <b>Buscas no Xianyu</b>"]
         for b in bs:
             mediana, n = referencia(b)
-            linhas.append(f"#{b['id']} <b>{esc(b['termo'])}</b> até {_cny(b['preco_max'])}"
+            linhas.append(f"#{b['id']} <b>{esc(b['termo'])}</b> até {_teto_txt(b, mediana)}"
                           + ("" if b["ativa"] else " · pausada")
                           + (f" · mediana {_cny(mediana)} ({n})" if mediana else f" · {n} vistos"))
         return "\n".join(linhas) + "\n\n/xy add … p/ nova busca"
@@ -493,30 +528,40 @@ def comando(args: list[str]) -> str:
             else:
                 termo.append(a)
         try:
-            preco_max = float(op["max"])
+            preco_max, abaixo = _ler_teto(op.get("max"))
             preco_min = float(op.get("min") or 0)
             intervalo = max(INTERVALO_MIN, int(op.get("intervalo") or 60))
-        except (KeyError, ValueError):
-            return "Falta o teto em ¥: <code>max=5000</code>\n\n" + AJUDA
-        if not termo or preco_max <= 0:
+        except ValueError:
+            return "Teto inválido: <code>max=-10%</code> ou <code>max=5000</code>\n\n" + AJUDA
+        if not termo:
             return AJUDA
         sem = [s for s in op.get("sem", "").split(",") if s]
         with db.get_conn() as c:
-            bid = c.execute("INSERT INTO xianyu_buscas (termo, preco_max, preco_min, sem, intervalo_min) "
-                            "VALUES (?,?,?,?,?)", (" ".join(termo), preco_max, preco_min,
-                                                   json.dumps(sem, ensure_ascii=False), intervalo)).lastrowid
-        return (f"✅ Xianyu <b>#{bid}</b>: “{esc(' '.join(termo))}” até {_cny(preco_max)}"
+            bid = c.execute("INSERT INTO xianyu_buscas (termo, preco_max, abaixo, preco_min, sem, intervalo_min) "
+                            "VALUES (?,?,?,?,?,?)", (" ".join(termo), preco_max, abaixo, preco_min,
+                                                     json.dumps(sem, ensure_ascii=False), intervalo)).lastrowid
+        b = {"preco_max": preco_max, "abaixo": abaixo}
+        return (f"✅ Xianyu <b>#{bid}</b>: “{esc(' '.join(termo))}” até {_teto_txt(b)}"
                 + (f", mín. {_cny(preco_min)}" if preco_min else "")
                 + (f", sem {esc(', '.join(sem))}" if sem else "")
                 + f" · a cada {intervalo} min\nA 1ª leitura só guarda o estoque; avisa os novos depois.")
-    if sub in ("pausar", "retomar", "del"):
+    if sub in ("pausar", "retomar", "del", "teto"):
         try:
             bid = int(args[1].lstrip("#"))
         except (IndexError, ValueError):
-            return f"Uso: /xy {sub} &lt;id&gt;"
+            return f"Uso: /xy {sub} &lt;id&gt;" + (" &lt;-10%|¥&gt;" if sub == "teto" else "")
         if not _linhas("SELECT 1 FROM xianyu_buscas WHERE id=?", bid):
             return f"Busca Xianyu #{bid} não existe."
         with db.get_conn() as c:
+            if sub == "teto":
+                try:
+                    fixo, abaixo = _ler_teto(args[2])
+                except (IndexError, ValueError):
+                    return f"Uso: /xy teto {bid} &lt;-10%|¥&gt;"
+                # o que já foi visto não volta a alertar: o teto novo vale p/ os novos
+                c.execute("UPDATE xianyu_buscas SET preco_max=?, abaixo=? WHERE id=?", (fixo, abaixo, bid))
+                return (f"✅ Busca Xianyu #{bid}: teto agora {_teto_txt({'preco_max': fixo, 'abaixo': abaixo})} "
+                        "(vale p/ os anúncios novos).")
             if sub == "del":
                 if len(args) < 3 or args[2].lower() not in ("sim", "s"):
                     return f"Apagar a busca Xianyu #{bid}? Confirme com <code>/xy del {bid} sim</code>"

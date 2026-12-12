@@ -6527,16 +6527,53 @@ def test_p25_comando_so_no_chat_de_produtos():
     novo_banco()
     xianyu.init()
     try:
-        assert "teto em ¥" in tg.tratar_comando("/xy add rtx 3090", ("produto",))
+        assert "inválido" in tg.tratar_comando("/xy add rtx 3090 max=abc", ("produto",))
         assert "Comando desconhecido" in tg.tratar_comando("/xy add 3090 max=1", ("imovel",))
         r = tg.tratar_comando("/xy add 3090 max=5000 intervalo=5", ("produto",))
         assert "a cada 30 min" in r, "intervalo mínimo protege a conta"
         assert "#1" in tg.tratar_comando("/xy", ("produto",))
+        assert "¥ 4.200" in tg.tratar_comando("/xy teto 1 4200", ("produto",))
+        assert xianyu.buscas()[0]["preco_max"] == 4200 and not xianyu.buscas()[0]["abaixo"]
+        assert "mediana −15%" in tg.tratar_comando("/xy teto 1 -15%", ("produto",))
+        assert xianyu.buscas()[0]["abaixo"] == 0.15
+        assert "Uso" in tg.tratar_comando("/xy teto 1", ("produto",))
         assert "Confirme" in tg.tratar_comando("/xy del 1", ("produto",))
         assert "apagada" in tg.tratar_comando("/xy del 1 sim", ("produto",))
         assert not xianyu.buscas()
     finally:
         xianyu._ativo = False
+
+
+def test_p25_teto_padrao_e_mediana_menos_10_e_pechincha_a_20():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        assert "mediana −10%" in tg.tratar_comando("/xy add 3090 sem=ti", ("produto",))
+        paginas[1] = [_xy_item(i, 10000, f"3090 卡{i}") for i in range(10)]   # mediana ¥10.000
+        xianyu.ciclo()
+        _xy_vencer()
+        paginas[1] = [_xy_item(50, 9500, "3090 A"), _xy_item(51, 8900, "3090 B"),
+                      _xy_item(52, 7900, "3090 C"), *paginas[1]]
+        xianyu.ciclo()
+        assert len(enviados) == 2, enviados                          # 9.500 passa do teto (9.000)
+        b, c = sorted(enviados, key=lambda t: "3090 C" in t)
+        assert "PECHINCHA" not in b and "¥ 8.900" in b and "mediana −10% (¥ 9.000)" in b
+        assert c.startswith("🔥 <b>PECHINCHA</b>") and "¥ 7.900" in c
+    finally:
+        restaura()
+
+
+def test_p25_relativa_sem_referencia_nao_avisa():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        tg.tratar_comando("/xy add 3090", ("produto",))
+        paginas[1] = [_xy_item(1, 9000)]                             # 1 anúncio: sem mediana
+        xianyu.ciclo()
+        _xy_vencer()
+        paginas[1] = [_xy_item(2, 100, "3090 X"), _xy_item(3, 5000, "3090 Y"), *paginas[1]]
+        xianyu.ciclo()
+        assert not enviados
+    finally:
+        restaura()
 
 
 def test_p25_foto_vai_em_upload():
