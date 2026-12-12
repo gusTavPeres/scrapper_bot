@@ -37,6 +37,7 @@ import monitor  # noqa: E402
 import painel  # noqa: E402
 import telegram  # noqa: E402
 import xianyu  # noqa: E402
+import vagas  # noqa: E402
 from validacao import FUSO  # noqa: E402
 
 SEM_CICLO_MAX = 2700       # s (45 min) sem o monitor dar sinal de vida = travado; cada busca tem teto de 15 min
@@ -85,6 +86,7 @@ def iniciar(host: str, porta: int):
         raise RuntimeError("BOT_USER/BOT_PASS sem acento (só caracteres ASCII)")
     db.init_db()
     xianyu.init()
+    vagas.init()
     avaliador.set_broadcast(painel.evento)
     monitor.set_broadcast(painel.evento)
     servidor = painel.servidor(host, porta)

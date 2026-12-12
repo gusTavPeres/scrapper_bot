@@ -24,6 +24,7 @@ import espera
 import geo
 import olx
 import telegram
+import vagas
 import xianyu
 from olx import AnuncioRemovido, LocalDesconhecido, OlxIndisponivel
 
@@ -588,6 +589,12 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
         espera.com_prazo(300, xianyu.ciclo)
     except espera.PrazoEstourado:
         logger.warning("busca do Xianyu passou de 5 min; continua na próxima volta")
+    # vagas remotas: uma fonte por volta, no máx. 2 min
+    ultimo_ciclo = time.monotonic()
+    try:
+        espera.com_prazo(120, vagas.ciclo)
+    except espera.PrazoEstourado:
+        logger.warning("leitura de vagas passou de 2 min; continua na próxima volta")
     avaliador.processar_fila(telegram)
     global _metricas_tentativas
     if db.manutencao_diaria():

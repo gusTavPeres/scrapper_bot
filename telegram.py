@@ -368,7 +368,8 @@ _HELP = (
     "/status — fila e buscas\n"
     "/categorias &lt;id&gt; — categorias da OLX achadas; filtre com /categorias &lt;id&gt; 1,3\n"
     "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n"
-    "/xy — buscas no Xianyu (só preço, em ¥): /xy add &lt;termo&gt; max=…\n\n"
+    "/xy — buscas no Xianyu (só preço, em ¥): /xy add &lt;termo&gt; max=…\n"
+    "/vagas — vagas remotas no seu perfil: /vagas top · /vagas agora\n\n"
     "Chegam sozinhos: 🟢 COMPRAR, 🟡 VALE NEGOCIAR (o preço compensa uma ressalva) e "
     "💸 queda de preço. Os botões 👍/👎 dos alertas ensinam o bot."
 )
@@ -767,6 +768,10 @@ def tratar_comando(texto: str, tipos: tuple = ("produto", "carro", "imovel")) ->
         db.deletar_busca(bid)
         return f"🗑 Busca #{bid} ({nome}) apagada."
 
+    if cmd == "vagas" and "produto" in tipos:
+        import vagas           # aqui: o vagas importa este módulo
+        return vagas.comando(partes[1:])
+
     if cmd in ("xy", "xianyu") and "produto" in tipos:
         import xianyu          # aqui: o xianyu importa este módulo
         return xianyu.comando(partes[1:])
@@ -809,6 +814,7 @@ def laco_comandos():
             {"command": "retomar", "description": "retomar busca: /retomar <id>"},
             {"command": "del", "description": "apagar busca: /del <id> sim"},
             {"command": "xy", "description": "Xianyu: /xy lista · /xy add <termo> max=¥"},
+            {"command": "vagas", "description": "vagas remotas: /vagas top · /vagas agora"},
             {"command": "help", "description": "ajuda completa"},
         ]}, timeout=10)
     except Exception as e:

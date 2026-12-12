@@ -10,7 +10,8 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-os.environ.update(TELEGRAM_TOKEN="", TELEGRAM_CHAT_ID="", BOT_USER="u", BOT_PASS="p")
+os.environ.update(TELEGRAM_TOKEN="", TELEGRAM_CHAT_ID="", BOT_USER="u", BOT_PASS="p",
+                  VAGAS_DESLIGADO="1")   # o main.py dos testes não lê vagas na rede
 
 import banco as db
 import avaliador
@@ -1314,7 +1315,7 @@ def test_p6_app_sobe_por_main_py():
     tmp = tempfile.mkdtemp(dir=_tmp.name)
     import shutil
     for f in ("main.py", "banco.py", "monitor.py", "olx.py", "geo.py", "espera.py", "avaliador.py", "telegram.py",
-              "painel.py", "validacao.py", "xianyu.py"):
+              "painel.py", "validacao.py", "xianyu.py", "vagas.py"):
         shutil.copy(Path(__file__).parent / f, tmp)
     shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
     (Path(tmp) / ".env").write_text(f"# comentário\nBOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=\n")
@@ -5585,8 +5586,8 @@ def test_p21_sem_framework():
     # conferência é no código do projeto, não no sys.modules)
     modulos = sorted(a.name for a in pasta.glob("*.py"))
     assert modulos == ["avaliador.py", "banco.py", "espera.py", "geo.py", "main.py", "monitor.py", "olx.py",
-                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "validacao.py",
-                       "xianyu.py"], modulos
+                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "vagas.py",
+                       "validacao.py", "xianyu.py"], modulos
     for arq in modulos:
         assert not importa(arq) & {"asyncio", "requests", "urllib3", "aiohttp"}, (arq, importa(arq))
     for arq in modulos:
@@ -6634,9 +6635,99 @@ def test_p25_anuncio_repetido_conta_uma_vez():
     finally:
         restaura()
 
+import vagas
+
+
+def _vg(titulo, local="Remote", sal=None, data="", fonte="remoteok", texto="", local_ok=None, id_=None):
+    return vagas._vaga(fonte, id_ or titulo, titulo, "Acme", f"https://x/{id_ or titulo}", local, sal,
+                       data, texto, local_ok)
+
+
+def test_p26_vagas_perfil_local_salario():
+    hoje = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()[:19]
+    a = lambda v: vagas.avaliar(v)[2]
+    assert a(_vg("Senior Embedded Firmware Engineer", "Worldwide", data=hoje)) == ""
+    assert vagas.avaliar(_vg("Robotics Engineer (ROS2)", "LATAM"))[0] == ["robotica"]
+    assert a(_vg("Frontend Developer")) == "fora do perfil"
+    assert a(_vg("C++ Developer", texto="we use Zephyr on nRF5340")) == "", "termo forte na descrição"
+    assert a(_vg("Engineering Manager, Firmware")) == "cargo"
+    assert a(_vg("Business Development - Nordics", "Denmark")) == "cargo"
+    assert a(_vg("Python Developer", "US Only")) == "local"
+    assert a(_vg("Python Developer", "Chicago, IL / Remote")) == "local", "lugar que não é o Brasil"
+    assert a(_vg("Python Developer", "Time zone: CET (+/- 3 hours)")) == "local"
+    assert a(_vg("Python Developer", "REMOTE (all remote)")) == "", "só 'remote' = não diz, passa"
+    assert a(_vg("Python Developer", "Europe, Latin America & the Caribbean")) == ""
+    assert a(_vg("Python Developer", "Brazil, Canada, USA")) == ""
+    assert a(_vg("Linux SRE", "Anywhere", local_ok=False)) == "local", "fonte estruturada manda"
+    assert a(_vg("Python Developer", sal=vagas._sal(15000, 25000))) == "salário"
+    assert a(_vg("Python Developer", sal=vagas._sal(10, 15, "hora"))) == "salário"
+    assert a(_vg("Python Developer", sal=vagas._sal(10000, 20000, moeda="INR"))) == "", "moeda estranha: não julga"
+    assert a(_vg("Python Developer", data="2020-01-01T00:00:00")) == "antiga"
+    assert a(_vg("Software Engineering Expert", fonte="mercor", data="2020-01-01T00:00:00")) == "", \
+        "Mercor: listagem ativa vale; técnica = trilha ia"
+    assert a(_vg("Voice Actor: CX Agent Voice Cloning", fonte="mercor")) == "cargo"
+    assert vagas._sal_texto("Acme | Remote | $120k - $150k") == vagas._sal(120000, 150000)
+    assert vagas._sal_texto("$70/hr") == vagas._sal(70, 70, "hora")
+    assert vagas._sal_txt(vagas._sal(120000, 150000)) == "💵 $120k–150k/ano"
+
+
+def test_p26_vagas_mercor_elegibilidade():
+    lista = [{"listingId": f"l{i}", "title": "Software Engineering Expert", "status": "active",
+              "rateMin": 70, "rateMax": 150, "payRateFrequency": "hourly", **extra}
+             for i, extra in enumerate(({}, {"eligibleLocation": ["USA"]}, {"eligibleLocation": ["USA", "BRA"]},
+                                        {"ineligibleLocation": ["BRA"]}, {"disableApplications": True}))]
+    salvo = vagas._get
+    vagas._get = lambda url, **k: types.SimpleNamespace(text='x{"listings":' + json.dumps(lista) + '}y')
+    try:
+        vs = vagas.mercor()
+    finally:
+        vagas._get = salvo
+    assert [v["local_ok"] for v in vs] == [True, False, True, False], vs
+    assert vs[0]["sal"] == vagas._sal(70, 150, "hora") and vs[0]["url"].endswith("/jobs/l0")
+
+
+def test_p26_vagas_resumo_sem_repetir_e_telegram_fora():
+    os.environ.pop("VAGAS_DESLIGADO")
+    try:
+        vagas.init()
+    finally:
+        os.environ["VAGAS_DESLIGADO"] = "1"
+    assert vagas._ativo
+    lidas = {"remoteok": [_vg(f"Embedded Engineer {i}", "Worldwide", id_=f"e{i}") for i in range(12)]
+             + [_vg("Frontend Dev", id_="f1")]}
+    enviados = []
+    salvo = (vagas.FONTES, vagas._proxima.copy(), vagas._ultimo_resumo, tg._enviar, vagas.TOKEN)
+    vagas.FONTES = {"remoteok": lambda: lidas["remoteok"]}
+    vagas._proxima.clear()
+    vagas._ultimo_resumo = -1e9
+    vagas.TOKEN = ""
+    tg._envio.falha_de_rede = True
+    tg._enviar = lambda texto, botoes=None: False           # Telegram fora
+    try:
+        vagas.ciclo()
+        assert vagas.comando([]).count("Na fila: 12"), vagas.comando([])
+        tg._envio.falha_de_rede = False
+        tg._enviar = lambda texto, botoes=None: enviados.append(texto) or True
+        vagas.ciclo()                                       # fonte não venceu; o resumo sai
+        assert len(enviados) == 1 and enviados[0].count("Embedded Engineer") == 10 and "+2 na fila" in enviados[0]
+        assert "Frontend" not in enviados[0] and 'href="https://x/e0"' in enviados[0]
+        vagas.ciclo()
+        assert len(enviados) == 1, "resumo só a cada RESUMO_MIN"
+        assert vagas.comando(["agora"]) == "" and len(enviados) == 2 and enviados[1].count("Embedded") == 2
+        vagas._proxima.clear()
+        vagas._ultimo_resumo = -1e9
+        vagas.ciclo()                                       # mesma leitura: nada de novo
+        assert len(enviados) == 2
+        assert "Embedded Engineer" in vagas.comando(["top"])
+    finally:
+        vagas.FONTES, p, vagas._ultimo_resumo, tg._enviar, vagas.TOKEN = salvo
+        vagas._proxima.clear(); vagas._proxima.update(p)
+        vagas._ativo = False
+
+
 if __name__ == "__main__":
     import sys
-    testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
+    testes =[(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
     so = sys.argv[1] if len(sys.argv) > 1 else ""        # ex.: test_offline.py p3
     falhas = 0
     for nome, f in testes:
