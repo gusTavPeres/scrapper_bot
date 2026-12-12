@@ -15,6 +15,7 @@ import threading
 from contextlib import contextmanager
 import time
 
+from curl_cffi import CurlMime
 from curl_cffi.requests import Session, exceptions as erros
 
 import avaliador
@@ -106,17 +107,26 @@ def _para(chat):
         _envio.chat = anterior
 
 
-def _post(metodo: str, dados: dict, timeout: int) -> bool:
-    """`dados` pode trazer chat_id próprio (resposta a quem ainda não está no .env)."""
+def _post(metodo: str, dados: dict, timeout: int, arquivo: tuple | None = None) -> bool:
+    """`dados` pode trazer chat_id próprio (resposta a quem ainda não está no .env).
+    `arquivo` = (campo, nome, bytes): vai em multipart, com os dados como campos."""
     _envio.falha_de_rede = False
     if not TOKEN or not (CHAT_ID or dados.get("chat_id")):
         logger.warning("Telegram não configurado.")
         return False
+    corpo = {"chat_id": getattr(_envio, "chat", None) or CHAT_ID, "parse_mode": "HTML", **dados}
     try:
-        r = http.post(f"{API}/bot{TOKEN}/{metodo}",
-                      json={"chat_id": getattr(_envio, "chat", None) or CHAT_ID,
-                            "parse_mode": "HTML", **dados},
-                      timeout=timeout)
+        if arquivo:
+            mp = CurlMime()
+            try:
+                mp.addpart(name=arquivo[0], filename=arquivo[1], data=arquivo[2])
+                for k, v in corpo.items():
+                    mp.addpart(name=k, data=str(v).encode())
+                r = http.post(f"{API}/bot{TOKEN}/{metodo}", multipart=mp, timeout=timeout)
+            finally:
+                mp.close()
+        else:
+            r = http.post(f"{API}/bot{TOKEN}/{metodo}", json=corpo, timeout=timeout)
         if not r.ok:
             _envio.falha_de_rede = r.status_code == 429 or r.status_code >= 500
             logger.error(f"Telegram {metodo} recusou ({r.status_code}): {r.text[:200]}")
@@ -187,6 +197,18 @@ def _enviar_com_foto(texto: str, foto_url: str, anuncio_id=None) -> bool:
         # além da cópia do reenvio. O chamador reenvia na próxima volta
         return False
     return _enviar(texto, botoes)
+
+
+def enviar_com_foto_baixada(texto: str, foto: bytes | None) -> bool:
+    """Como _enviar_com_foto, com a imagem em upload: o alicdn (Xianyu) só serve WebP,
+    e o Telegram não aceita WebP por URL (aceita enviado como arquivo)."""
+    _envio.falha_de_rede = False
+    if foto and len(texto) <= 1024:
+        if _post("sendPhoto", {"caption": texto}, 20, arquivo=("photo", "foto.webp", foto)):
+            return True
+        if falha_de_rede():
+            return False
+    return _enviar(texto)
 
 
 def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
@@ -345,7 +367,8 @@ _HELP = (
     "/metricas &lt;id&gt; — preço, oferta e duração dos anúncios da busca ao longo dos dias\n"
     "/status — fila e buscas\n"
     "/categorias &lt;id&gt; — categorias da OLX achadas; filtre com /categorias &lt;id&gt; 1,3\n"
-    "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n\n"
+    "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n"
+    "/xy — buscas no Xianyu (só preço, em ¥): /xy add &lt;termo&gt; max=…\n\n"
     "Chegam sozinhos: 🟢 COMPRAR, 🟡 VALE NEGOCIAR (o preço compensa uma ressalva) e "
     "💸 queda de preço. Os botões 👍/👎 dos alertas ensinam o bot."
 )
@@ -744,6 +767,10 @@ def tratar_comando(texto: str, tipos: tuple = ("produto", "carro", "imovel")) ->
         db.deletar_busca(bid)
         return f"🗑 Busca #{bid} ({nome}) apagada."
 
+    if cmd in ("xy", "xianyu") and "produto" in tipos:
+        import xianyu          # aqui: o xianyu importa este módulo
+        return xianyu.comando(partes[1:])
+
     return "Comando desconhecido — /help"
 
 
@@ -781,6 +808,7 @@ def laco_comandos():
             {"command": "pausar", "description": "pausar busca: /pausar <id>"},
             {"command": "retomar", "description": "retomar busca: /retomar <id>"},
             {"command": "del", "description": "apagar busca: /del <id> sim"},
+            {"command": "xy", "description": "Xianyu: /xy lista · /xy add <termo> max=¥"},
             {"command": "help", "description": "ajuda completa"},
         ]}, timeout=10)
     except Exception as e:

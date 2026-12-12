@@ -34,8 +34,13 @@ _HTTP_TG_REAL, _HTTP_GEO_REAL, _SESSAO_GEO_REAL = tg.http, geo.http, geo._sessao
 tg.http = types.SimpleNamespace(get=_sem_rede_real, post=_sem_rede_real)
 geo.http = types.SimpleNamespace(get=_sem_rede_real)
 from avaliador import produto_bate, avaliar, regras_do_texto, afirmado, norm
+import xianyu
+# Xianyu: nunca o Firefox nem a cópia de cookies de verdade
+xianyu.cookies_do_firefox = lambda: {}
+xianyu._baixar_foto = lambda url: None
 
 _tmp = tempfile.TemporaryDirectory()
+xianyu.COOKIES = Path(_tmp.name) / "xianyu_cookies.json"
 # NUNCA o banco real: antes, rodar só um grupo de testes ("p6") usava data/bot.db
 # e o fuzz criou dezenas de buscas-lixo no banco de verdade (o bot as raspou e alertou)
 _BANCO_REAL = db.DB_PATH.resolve()
@@ -1309,7 +1314,7 @@ def test_p6_app_sobe_por_main_py():
     tmp = tempfile.mkdtemp(dir=_tmp.name)
     import shutil
     for f in ("main.py", "banco.py", "monitor.py", "olx.py", "geo.py", "espera.py", "avaliador.py", "telegram.py",
-              "painel.py", "validacao.py"):
+              "painel.py", "validacao.py", "xianyu.py"):
         shutil.copy(Path(__file__).parent / f, tmp)
     shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
     (Path(tmp) / ".env").write_text(f"# comentário\nBOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=\n")
@@ -5580,7 +5585,8 @@ def test_p21_sem_framework():
     # conferência é no código do projeto, não no sys.modules)
     modulos = sorted(a.name for a in pasta.glob("*.py"))
     assert modulos == ["avaliador.py", "banco.py", "espera.py", "geo.py", "main.py", "monitor.py", "olx.py",
-                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "validacao.py"], modulos
+                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "validacao.py",
+                       "xianyu.py"], modulos
     for arq in modulos:
         assert not importa(arq) & {"asyncio", "requests", "urllib3", "aiohttp"}, (arq, importa(arq))
     for arq in modulos:
@@ -6370,6 +6376,210 @@ def test_p24_pente_min_na_validacao():
             assert "não valem" in str(e), e
 
 
+
+# ── p25: Xianyu ───────────────────────────────────────────
+
+_MOZLZ4 = bytes.fromhex(
+    "6d6f7a4c7a343000d2020000f31f7b22636f6f6b696573223a205b7b22686f7374223a20222e676f6f666973682e636f"
+    "6d222c20226e616d65223a202d009132222c202276616c7514003f61626303002647227d2c207600a86f6c782e636f6d2e"
+    "6272750019786f00ff0079227d5d2c2022706164223a2022610100d03f78797a0300ff145078797a227d")
+
+
+def test_p25_lz4_do_sessionstore():
+    d = json.loads(xianyu._lz4(_MOZLZ4[12:]))
+    assert d["cookies"][0]["value"] == "abc" * 20 and d["pad"].endswith("xyz" * 100)
+
+
+def _xy_item(iid, preco, titulo="RTX 3090 24G 显卡"):
+    return {"id": str(iid), "titulo": titulo, "preco": preco, "local": "广东", "querem": 3,
+            "publicado": "11/12 20:00", "foto": "", "url": f"https://www.goofish.com/item?id={iid}"}
+
+
+def _xy_ambiente():
+    novo_banco()
+    xianyu.init()
+    enviados, avisos, paginas = [], [], {}
+    salvo = (xianyu.ler_pagina, tg.enviar_com_foto_baixada, tg.alertar, xianyu._salvar_cookies,
+             xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir)
+    xianyu.ler_pagina = lambda termo, pg: paginas.get(pg, [])
+    tg.enviar_com_foto_baixada = lambda texto, foto: enviados.append(texto) or True
+    tg.alertar = lambda chave, texto, horas=12: avisos.append(chave) or True
+    xianyu._salvar_cookies = lambda: None
+    espera.dormir = lambda s: None
+
+    def restaura():
+        (xianyu.ler_pagina, tg.enviar_com_foto_baixada, tg.alertar, xianyu._salvar_cookies,
+         xianyu._pausa_ate, xianyu._bloqueios, xianyu._sessao_avisada, espera.dormir) = salvo
+        xianyu._ativo = False
+    return enviados, avisos, paginas, restaura
+
+
+def _xy_vencer():
+    with db.get_conn() as c:
+        c.execute("UPDATE xianyu_buscas SET proximo=NULL")
+
+
+def test_p25_estoque_sem_alerta_depois_so_o_que_vale():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        assert "#1" in tg.tratar_comando("/xy add rtx 3090 max=5000 sem=矿", ("produto", "carro"))
+        paginas[1] = [_xy_item(i, 6000 + i * 10) for i in range(30)]       # estoque: mediana ~6150
+        xianyu.ciclo()
+        assert not enviados, "1ª leitura é estoque"
+        _xy_vencer()
+        paginas[1] = [
+            _xy_item(100, 4500),                              # vale
+            _xy_item(101, 4000, "RTX 3090 故障卡 维修料"),     # defeito
+            _xy_item(102, 1, "RTX 3090 咨询"),                 # isca (abaixo de 30% da mediana)
+            _xy_item(103, 4000, "RTX 4090 显卡"),              # outro modelo
+            _xy_item(104, 5200),                              # acima do teto
+            _xy_item(105, 4800, "3090 矿卡"),                  # sem= da busca
+            *[_xy_item(i, 6000 + i * 10) for i in range(24)]]  # já vistos: para aqui
+        xianyu.ciclo()
+        assert len(enviados) == 1 and "¥ 4.500" in enviados[0] and "-27% vs mediana" in enviados[0], enviados
+        assert "goofish.com/item?id=100" in enviados[0]
+        _xy_vencer()
+        xianyu.ciclo()
+        assert len(enviados) == 1, "nada novo: nada de alerta repetido"
+    finally:
+        restaura()
+
+
+def test_p25_telegram_fora_o_alerta_espera():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        tg.tratar_comando("/xy add 3090 max=5000", ("produto",))
+        paginas[1] = [_xy_item(i, 6000) for i in range(10)]
+        xianyu.ciclo()
+        _xy_vencer()
+        paginas[1] = [_xy_item(50, 4000), *paginas[1]]
+        tg.enviar_com_foto_baixada = lambda *a: False
+        tg._envio.falha_de_rede = True
+        xianyu.ciclo()
+        tg._envio.falha_de_rede = False
+        tg.enviar_com_foto_baixada = lambda texto, foto: enviados.append(texto) or True
+        xianyu.ciclo()                                     # nada vencido, mas o pendente sai
+        assert len(enviados) == 1 and "¥ 4.000" in enviados[0]
+    finally:
+        restaura()
+
+
+def test_p25_sessao_vencida_e_bloqueio_pausam_e_avisam():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    salvo_carregar = xianyu._carregar
+    try:
+        tg.tratar_comando("/xy add 3090 max=5000", ("produto",))
+
+        def vencida(termo, pg):
+            raise xianyu.SessaoVencida("FAIL_SYS_SESSION_EXPIRED")
+        xianyu.ler_pagina, xianyu._carregar = vencida, lambda do_firefox=False: False
+        xianyu.ciclo()
+        assert avisos == ["xianyu_sessao"] and xianyu._pausa_ate > time.monotonic()
+        xianyu.ciclo()                                     # pausado: nem tenta
+        assert avisos == ["xianyu_sessao"]
+
+        xianyu._pausa_ate = 0
+        xianyu.ler_pagina = lambda termo, pg: [_xy_item(1, 6000)]
+        xianyu.ciclo()
+        assert avisos[-1] == "xianyu_ok", "login de volta avisa"
+
+        def bloqueio(termo, pg):
+            raise xianyu.Bloqueio("RGV587_ERROR")
+        xianyu.ler_pagina = bloqueio
+        pausas = []
+        for _ in range(3):
+            xianyu._pausa_ate = 0
+            _xy_vencer()
+            xianyu.ciclo()
+            pausas.append(round(xianyu._pausa_ate - time.monotonic()))
+        assert pausas[0] < pausas[1] < pausas[2], pausas   # dobra a cada bloqueio seguido
+    finally:
+        xianyu._carregar = salvo_carregar
+        restaura()
+
+
+def test_p25_assinatura_e_token_renovado():
+    chamadas = []
+
+    class Http:
+        cookies = types.SimpleNamespace(jar=[types.SimpleNamespace(name="_m_h5_tk", value="tok1_999",
+                                                                   domain=".goofish.com")])
+
+        def post(self, url, data, params, **k):
+            chamadas.append(params)
+            ret = ["FAIL_SYS_TOKEN_EXOIRED::令牌过期"] if len(chamadas) == 1 else ["SUCCESS::调用成功"]
+            if len(chamadas) == 1:      # o servidor manda o token novo
+                self.cookies.jar.append(types.SimpleNamespace(name="_m_h5_tk", value="tok2_999",
+                                                              domain=".goofish.com"))
+            return types.SimpleNamespace(status_code=200, text="{}", json=lambda: {"ret": ret, "data": {"ok": 1}})
+    salvo = xianyu._http
+    try:
+        xianyu._http = Http()
+        assert xianyu._mtop("api.x", {"a": 1}) == {"ok": 1}
+        import hashlib
+        p = chamadas[1]
+        assert p["sign"] == hashlib.md5(f'tok2&{p["t"]}&{xianyu.APP_KEY}&{{"a":1}}'.encode()).hexdigest()
+    finally:
+        xianyu._http = salvo
+
+
+def test_p25_comando_so_no_chat_de_produtos():
+    novo_banco()
+    xianyu.init()
+    try:
+        assert "teto em ¥" in tg.tratar_comando("/xy add rtx 3090", ("produto",))
+        assert "Comando desconhecido" in tg.tratar_comando("/xy add 3090 max=1", ("imovel",))
+        r = tg.tratar_comando("/xy add 3090 max=5000 intervalo=5", ("produto",))
+        assert "a cada 30 min" in r, "intervalo mínimo protege a conta"
+        assert "#1" in tg.tratar_comando("/xy", ("produto",))
+        assert "Confirme" in tg.tratar_comando("/xy del 1", ("produto",))
+        assert "apagada" in tg.tratar_comando("/xy del 1 sim", ("produto",))
+        assert not xianyu.buscas()
+    finally:
+        xianyu._ativo = False
+
+
+def test_p25_foto_vai_em_upload():
+    """O alicdn só serve WebP: por URL o Telegram recusa (400); o arquivo ele aceita."""
+    pedidos = []
+    tg.TOKEN, tg.CHAT_ID = "T", "1"
+    tg.http = types.SimpleNamespace(post=lambda url, **k: pedidos.append((url, k))
+                                    or types.SimpleNamespace(ok=True, status_code=200, text=""))
+    try:
+        assert tg.enviar_com_foto_baixada("<b>oi</b>", b"RIFFwebp")
+        url, k = pedidos[0]
+        assert url.endswith("/sendPhoto") and "multipart" in k and "json" not in k
+        assert tg.enviar_com_foto_baixada("sem foto", None) and pedidos[1][0].endswith("/sendMessage")
+    finally:
+        tg.http = types.SimpleNamespace(get=_sem_rede_real, post=_sem_rede_real)
+
+
+def test_p25_palavras_com_negacao_e_palavra_inteira():
+    b = {"termo": "rtx 3090", "sem": ["ti", "主机"]}
+    r = lambda titulo: xianyu.recusa(b, titulo)
+    assert r("华硕3090猛禽24g显卡 功能一切正常，无维修无暗病") == ""
+    assert r("RTX 3090 原装盒子配件全 带包装盒") == ""
+    assert r("RTX 3090 没有花屏") == ""
+    assert r("RTX 3090 故障卡") == "故障"
+    assert r("RTX 3090 花屏 便宜出") == "花屏"
+    assert r("RTX 3090 PCIe multi 散热") == "" and r("RTX 3090Ti 水猛禽") == "ti" and r("3090 TI") == "ti"
+    assert r("3090 整套主机") == "主机" and r("RTX 4090") == "sem “3090” no título"
+
+
+def test_p25_anuncio_repetido_conta_uma_vez():
+    enviados, avisos, paginas, restaura = _xy_ambiente()
+    try:
+        tg.tratar_comando("/xy add 3090 max=5000", ("produto",))
+        paginas[1] = [_xy_item(i, 6000 + i * 10) for i in range(10)]
+        xianyu.ciclo()
+        _xy_vencer()
+        paginas[1] = [_xy_item(90 + k, 4000, "技嘉 3090 超级雕") for k in range(4)] + paginas[1]
+        xianyu.ciclo()
+        assert len(enviados) == 1, enviados
+        assert xianyu.referencia(xianyu.buscas()[0])[1] == 11, "4 cópias valem 1 na mediana"
+    finally:
+        restaura()
+
 if __name__ == "__main__":
     import sys
     testes = [(n, f) for n, f in list(globals().items()) if n.startswith("test_")]
@@ -6382,6 +6592,7 @@ if __name__ == "__main__":
             (monitor, ("raspar_busca", "_preencher_descricoes", "processar_busca",
                       "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_olx_bloqueios", "_canario_proximo")),
             (olx, ("_sessao",)),
+            (xianyu, ("_ativo",)),
             (geo, ("_baixar_ibge", "_consultar_mapa", "_consultar_cep")),
             (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID", "CHAT_IMOVEIS"))) for k in ks]
         try:

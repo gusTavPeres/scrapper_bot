@@ -24,6 +24,7 @@ import espera
 import geo
 import olx
 import telegram
+import xianyu
 from olx import AnuncioRemovido, LocalDesconhecido, OlxIndisponivel
 
 logger = logging.getLogger(__name__)
@@ -581,6 +582,12 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
             logger.warning("conferência dos anúncios no ar passou de 5 min; continua na próxima volta")
     if time.monotonic() >= max(_canario_proximo, _olx_pausa_ate):
         _canario()
+    # Xianyu: independente da pausa da OLX (outro site); uma busca por volta, no máx. 5 min
+    ultimo_ciclo = time.monotonic()
+    try:
+        espera.com_prazo(300, xianyu.ciclo)
+    except espera.PrazoEstourado:
+        logger.warning("busca do Xianyu passou de 5 min; continua na próxima volta")
     avaliador.processar_fila(telegram)
     global _metricas_tentativas
     if db.manutencao_diaria():

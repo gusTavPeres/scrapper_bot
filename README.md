@@ -184,6 +184,7 @@ framework. Um processo, código síncrono, uma thread para cada trabalho:
 | `validacao.py` | Validação das buscas, a mesma para o painel e para o Telegram |
 | `banco.py` | Camada de dados (SQLite) |
 | `espera.py` | A espera única do programa, o pedido de saída e o prazo por busca |
+| `xianyu.py` | Buscas no Xianyu (goofish.com): só preço em ¥, com a sessão do Firefox de quem roda o bot; comando `/xy` |
 
 As threads: a do monitor, a do Telegram, uma por conexão do painel e a principal,
 que fica de cão de guarda (45 min sem o monitor dar sinal de vida = o processo se
