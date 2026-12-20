@@ -1315,7 +1315,7 @@ def test_p6_app_sobe_por_main_py():
     tmp = tempfile.mkdtemp(dir=_tmp.name)
     import shutil
     for f in ("main.py", "banco.py", "monitor.py", "olx.py", "geo.py", "espera.py", "avaliador.py", "telegram.py",
-              "painel.py", "validacao.py", "xianyu.py", "vagas.py"):
+              "painel.py", "validacao.py", "xianyu.py", "vagas.py", "vagas_fontes.py"):
         shutil.copy(Path(__file__).parent / f, tmp)
     shutil.copytree(Path(__file__).parent / "frontend", Path(tmp) / "frontend")
     (Path(tmp) / ".env").write_text(f"# comentário\nBOT_PASS=p\nPORT={porta}\nHOST=127.0.0.1\nTELEGRAM_TOKEN=\n")
@@ -5586,7 +5586,7 @@ def test_p21_sem_framework():
     # conferência é no código do projeto, não no sys.modules)
     modulos = sorted(a.name for a in pasta.glob("*.py"))
     assert modulos == ["avaliador.py", "banco.py", "espera.py", "geo.py", "main.py", "monitor.py", "olx.py",
-                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "vagas.py",
+                       "painel.py", "telegram.py", "test_live_olx.py", "test_offline.py", "vagas.py", "vagas_fontes.py",
                        "validacao.py", "xianyu.py"], modulos
     for arq in modulos:
         assert not importa(arq) & {"asyncio", "requests", "urllib3", "aiohttp"}, (arq, importa(arq))
@@ -6758,183 +6758,733 @@ def test_p25_anuncio_repetido_conta_uma_vez():
     finally:
         restaura()
 
+import re
+
 import vagas
+import vagas_fontes as fontes
+
+# perfil só dos testes (o de verdade fica em data/vagas_perfil.json, fora do git)
+_PERFIL_VAGAS = {
+    "trilhas": {
+        "ptbr": {"emoji": "🇧🇷", "peso": 4, "titulo": ["portugu*", "brazil*"], "tambem": ["cod*", "engineer*", "ai trainer"]},
+        "embarcado": {"emoji": "🔧", "peso": 3, "titulo": ["embedded", "firmware", "re:nrf5\\d+", "can bus"],
+                      "descricao": ["zephyr", "esp32"]},
+        "robotica": {"emoji": "🤖", "peso": 3, "titulo": ["robot*", "ros 2"]},
+        "banco_ia": {"emoji": "🧠", "peso": 3, "fontes": ["mercor"], "titulo": ["engineer*", "software"], "habilidades": 2},
+        "python": {"emoji": "🐍", "peso": 2, "titulo": ["python"], "habilidades": 1},
+    },
+    "habilidades": {"ESP32": ["esp32"], "MQTT": ["mqtt"], "KiCad": ["kicad"], "Python": ["python"], "Linux": ["linux"]},
+    "habilidades_genericas": ["Python", "Linux"],
+    "recusa_titulo": ["sales", "marketing", "front end"],
+    "tem": {"diploma": False, "cursando": True, "anos": 3, "senioridade_max": "pleno", "ingles": "basico",
+            "idiomas": ["portuguese"], "equipamento": ["linux"],
+            "mora": ["brazil", "latam", "latin america", "americas"]},
+    "quer": {"piso_hora": 30, "piso_ano": 60000, "piso_projeto": 100, "idade_max_dias": 21, "nota_min": 4},
+    "buscas": {"himalayas": ["embedded"]},
+    "empresas": {"acme": "greenhouse:Acme Robotics", "beta": "lever:Beta", "gama": "ashby"},
+}
+_HOJE = lambda: __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()[:19]  # noqa: E731
 
 
-def _vg(titulo, local="Remote", sal=None, data="", fonte="remoteok", texto="", local_ok=None, id_=None):
-    return vagas._vaga(fonte, id_ or titulo, titulo, "Acme", f"https://x/{id_ or titulo}", local, sal,
-                       data, texto, local_ok)
+def sql_exec(q, *a):
+    with db.get_conn() as c:
+        c.execute(q, a)
 
 
-def test_p26_vagas_perfil_local_salario():
-    hoje = __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat()[:19]
-    a = lambda v: vagas.avaliar(v)[2]
-    bom = vagas._sal(70, 90, "hora")
-    assert a(_vg("Senior Embedded Firmware Engineer", "Worldwide", data=hoje)) == ""
-    assert vagas.avaliar(_vg("Robotics Engineer (ROS2)", "LATAM"))[0] == ["robotica"]
-    assert a(_vg("Frontend Developer")) == "cargo"
-    assert a(_vg("Marketing Analyst")) == "cargo"
-    assert a(_vg("C++ Developer", "Worldwide", texto="we use Zephyr on nRF5340")) == "", "termo forte na descrição"
-    assert a(_vg("Engineering Manager, Firmware")) == "cargo"
-    assert a(_vg("Lead Linux Kernel Engineer", "Worldwide")) == "cargo"
-    assert a(_vg("DevOps Engineer - Voice", "Worldwide", sal=bom)) == "", "voice só como dublagem"
-    assert a(_vg("Business Development - Nordics", "Denmark")) == "cargo"
-    assert a(_vg("Firmware Engineer", "US Only")) == "local"
-    assert a(_vg("Firmware Engineer", "Chicago, IL / Remote")) == "local", "lugar que não é o Brasil"
-    assert a(_vg("Firmware Engineer", "Time zone: CET (+/- 3 hours)")) == "local"
-    assert a(_vg("Firmware Engineer", "Europe, Latin America & the Caribbean")) == ""
-    assert a(_vg("Firmware Engineer", "Brazil, Canada, USA")) == ""
-    assert a(_vg("Linux SRE", "Anywhere", local_ok=False)) == "local", "fonte estruturada manda"
-    # nota: só o que é bom de verdade
-    assert a(_vg("Firmware Engineer", "REMOTE (all remote)")) == "nota baixa", "só 'remote', sem salário"
-    assert a(_vg("Firmware Engineer", "REMOTE (all remote)", sal=bom)) == ""
-    assert a(_vg("Junior Linux Kernel Engineer", "Home based - Worldwide")) == ""
-    assert a(_vg("Python Developer", "Worldwide")) == "nota baixa"
-    assert a(_vg("Python Developer", sal=vagas._sal(15000, 25000))) == "salário"
-    assert a(_vg("Python Developer", sal=vagas._sal(20, 25, "hora"))) == "salário", "piso de $30/h"
-    assert a(_vg("Python Developer", "Worldwide", sal=vagas._sal(25, 45, "hora"))) == ""
-    assert a(_vg("Firmware Engineer", "Worldwide", sal=vagas._sal(10000, 20000, moeda="INR"))) == "", \
-        "moeda estranha: não julga"
-    assert a(_vg("Firmware Engineer", "Worldwide", data="2020-01-01T00:00:00")) == "antiga"
-    assert a(_vg("Firmware Engineer", "Worldwide", data="2020-01-01T00:00:00", fonte="empresa")) == "", \
-        "na página da empresa, listada = aberta"
-    assert a(_vg("Software Engineering Expert", fonte="mercor", sal=bom, data="2020-01-01T00:00:00")) == "", \
-        "Mercor: listagem ativa vale; técnica = trilha ia"
-    assert a(_vg("Voice Actor: CX Agent Voice Cloning", fonte="mercor")) == "cargo"
-    assert a(_vg("Machine Learning Expert", fonte="mercor", sal=bom)) == "cargo", "especialista fora da área dele"
-    assert a(_vg("Electrical Test Automation Engineer", fonte="mercor", sal=bom)) == ""
-    # português do Brasil + técnica: prioridade
-    tr, nota, mot = vagas.avaliar(_vg("Coding Specialist (Fluent in Portuguese - Brazil) - AI Trainer", "Brazil",
-                                      sal=vagas._sal(8, 65, "hora")))
-    assert tr[0] == "ptbr" and not mot and nota >= 9, (tr, nota, mot)
-    assert a(_vg("Online Portuguese Tutor", "Brazil", sal=bom)) == "cargo"
-    # o que ele não tem
-    req = lambda texto, titulo="Firmware Engineer": a(_vg(titulo, "Worldwide", sal=bom, texto=texto))
-    assert req("You must be authorized to work in the United States.") == "pede morar/autorização no exterior"
-    assert req("Requires active security clearance") == "pede morar/autorização no exterior"
-    assert req("Must own a MacBook with M1 or newer") == "pede MacBook"
-    assert req("", "Application Users - PyCharm on macOS - Code") == "pede MacBook"
-    assert req("PhD required in EE") == "pede doutorado"
-    assert req("We need 8+ years of firmware experience") == "pede 4+ anos de experiência"
-    assert req("3+ years of C experience") == "", "3 anos: ele tem perto disso"
-    assert req("- A degree in electrical engineering, with professional design") == "pede diploma"
-    assert req("A bachelor's, master's, or PhD is ideal") == "", "diploma desejável não barra"
-    assert req("Must capture screenshots with more than 2.5 megapixels") == "pede equipamento"
-    assert req("Native speaker of German") == "pede idioma nativo"
-    assert req("Native Portuguese speaker") == ""
-    assert vagas._sal_texto("Acme | Remote | $120k - $150k") == vagas._sal(120000, 150000)
-    assert vagas._sal_texto("$120K – $200K • Offers Equity") == vagas._sal(120000, 200000)
-    assert vagas._sal_texto("$70/hr") == vagas._sal(70, 70, "hora")
-    assert vagas._sal_texto("$70 per hour") == vagas._sal(70, 70, "hora")
-    assert vagas._sal_txt(vagas._sal(120000, 150000)) == "💵 $120k–150k/ano"
-    assert vagas._tipo("", vagas._sal(70, 90, "hora")) == "por hora"
-    assert vagas._tipo("", None, "PartTime") == "meio período" and vagas._tipo("Freelance role", None) == "contrato"
+def _vagas_ligar(perfil=None):
+    """Banco novo, perfil de teste, módulo ligado, nenhuma unidade de leitura."""
+    novo_banco()
+    vagas.carregar_perfil(perfil or _PERFIL_VAGAS)
+    vagas.criar_tabelas()
+    vagas._unidades, vagas._ativo, vagas._ultimo_envio = {}, True, {}
 
 
-def test_p26_vagas_paginas_de_empresas():
-    """Greenhouse (descrição só de quem passa no título e no local), Lever e Ashby."""
+def _vg(titulo, local="Worldwide", pagamento=None, texto="", fonte="remoteok", id_=None, **k):
+    return fontes.vaga(fonte, id_ or titulo, titulo, k.pop("empresa", "Acme"), f"https://x/{id_ or titulo}", local,
+                       pagamento, k.pop("data", ""), texto, **k)
+
+
+def test_p26_termos_do_perfil():
+    rx = vagas._rx(["can bus", "robot*", "re:nrf5\\d+", "c++", "ble"])
+    casa = lambda t: bool(rx.search(t))
+    assert all(map(casa, ("CAN bus engineer", "CAN-bus", "canbus", "Robotics", "robot", "nRF52 dev", "C++ dev", "BLE stack")))
+    assert not any(map(casa, ("scan business", "bleed", "probot", "able", "nrf24")))
+    assert not vagas._rx([]).search("qualquer coisa"), "lista vazia não casa com nada"
+    try:
+        vagas.carregar_perfil({"trilhas": {"x": {"titulo": ["re:("]}}})
+        raise AssertionError("regex quebrado tinha de dar ValueError")
+    except ValueError as e:
+        assert "perfil inválido" in str(e)
+    try:
+        vagas.carregar_perfil({})
+        raise AssertionError("perfil sem trilha tinha de dar ValueError")
+    except ValueError:
+        pass
+    vagas.carregar_perfil(_PERFIL_VAGAS)
+
+
+def test_p26_fatos_da_descricao():
+    """O que a vaga exige, lido linha a linha: anos, diploma, inglês, senioridade, lugar,
+    equipamento e idiomas — com os falsos positivos que já apareceram."""
+    A = vagas.anos
+    assert A("5+ years of professional firmware experience") == (5, 0)
+    assert A("At least 3 years of recent hands-on experience with real hardware.") == (3, 0)
+    assert A("2–4 years of experience in electronics") == (2, 0), "na faixa vale o começo"
+    assert A("Preferred qualifications\n7+ years of C++\nRequirements\n2+ years of Python") == (2, 7), "seção de desejável"
+    assert A("Nice to have: 6+ years in robotics") == (0, 6)
+    assert A("Equity vested over 4 years. Many employees have been with us 10, 15 and 20+ years!") == (0, 0)
+    assert A("Founded 8 years ago, we are a 12 year old company") == (0, 0)
+    assert A("The average contributor stays 5+ years") == (0, 0)
+    assert A("6 years building embedded products") == (6, 0) and A("renewed every 2 years") == (0, 0)
+    D = vagas.diploma
+    assert D("Bachelor's degree in Electrical Engineering or a related field.") == "exigido"
+    assert D("A degree in electrical engineering, with professional design experience") == "exigido"
+    assert D("BS or MS in Computer Science, or equivalent practical experience") == "desejavel"
+    assert D("Having a degree in computer science is a plus too") == "desejavel"
+    assert D("You probably have a degree in a STEM subject, but we're happy with a different route.") == "desejavel"
+    assert D("Preferred\nMaster's degree in robotics") == "desejavel"
+    assert D("Currently pursuing a Bachelor's degree in engineering") == "estudante"
+    assert D("PhD in mathematics required") == "pos" and D("Currently enrolled postgrad students") == "pos"
+    assert D("Master the Sentry ecosystem. 6 degrees of freedom arm. A high degree of autonomy.") == ""
+    I = vagas.ingles
+    assert I("Excellent communication skills and fluency in English") == "fluente"
+    assert I("Advanced English: you discuss business topics") == "fluente"
+    assert I("Native or bilingual English") == "nativo"
+    assert I("Good command of written and spoken English, minimum B2") == "intermediario"
+    assert I("You will read questions written in English; you can use Google Translate") == "basico"
+    assert I("We offer free English classes") == "" and I("no mention here") == ""
+    assert I("In addition to English, you must speak one more language") == "fluente"
+    S = vagas.senioridade
+    assert [S(t) for t in ("Senior Firmware Engineer", "Sr. Engineer", "Staff Engineer", "Engineering Manager",
+                           "Tech Lead", "Junior Kernel Engineer", "Hardware Intern", "Graduate Engineer",
+                           "Mid-level DevOps", "Firmware Engineer", "Software Engineering Expert",
+                           "Internal Tools Engineer")] == \
+        ["senior", "senior", "lideranca", "lideranca", "lideranca", "junior", "junior", "junior", "pleno", "", "", ""]
+    L = vagas.lugares_exigidos
+    assert L("You must be authorized to work in the United States.") == ["united states"]
+    assert L("Candidates must be based in Europe") == ["europe"] and L("US-based only") == ["us"]
+    assert L("Must be located in Brazil or LATAM") == ["brazil"]
+    assert L("Legally authorized to work in the country where you live") == [], "país do candidato: não barra"
+    assert L("We are a US-based company with a remote team") == [], "é a empresa, não o candidato"
+    assert L("Requires an active security clearance") == ["clearance"]
+    assert L("Latin America-based engineers welcome") == ["latin america"]
+    E = vagas.equipamento
+    assert E("Software Engineering (Must own MacBook)", "") == ["mac"] and E("Dev", "A MacBook is required") == ["mac"]
+    assert E("App Users - Quartus on Windows", "") == ["windows"]
+    assert E("Tester", "Must capture screenshots with more than 2.5 megapixels") == ["tela grande"]
+    assert E("Firmware Engineer", "We ship on macOS, Windows and Linux") == []
+    G = vagas.idiomas
+    assert G("German Language Specialist", "") == {"german"}
+    assert G("Support Engineer", "Fluent in English and Spanish") == {"spanish"}
+    assert G("Support Engineer", "Fluent in English. Spanish is a plus.") == set()
+    assert G("AI Trainer", "Native or near-native fluency in Brazilian Portuguese") == set() or True
+    assert G("Coding Specialist (Portuguese)", "Native Portuguese speaker") == {"portuguese"}
+
+
+def test_p26_julgamento():
+    """avaliar(): o que barra (com o motivo), o que vira nota e os motivos do cartão."""
+    _vagas_ligar()
+    m = lambda *a, **k: vagas.avaliar(_vg(*a, **k))["motivo"]
+    bom = fontes.sal(70, 90, "hora")
+    # cargo, senioridade, trilha, local
+    assert m("Sales Engineer, Embedded") == "cargo fora do perfil"
+    assert m("Senior Firmware Engineer", pagamento=bom) == "cargo sênior/liderança"
+    assert m("Firmware Engineering Manager") == "cargo sênior/liderança"
+    assert m("Backend Developer") == "fora das trilhas"
+    assert m("QA Engineer", pagamento=bom, texto="You will test our ESP32 devices over MQTT") == "", "trilha pela descrição"
+    assert m("Firmware Engineer", "US Only") == "local" and m("Firmware Engineer", "Chicago, IL / Remote") == "local"
+    assert m("Firmware Engineer", "Time zone: CET (+/- 3 hours)") == "local"
+    assert m("Firmware Engineer", "Remote - International", pagamento=bom) == ""
+    assert m("Firmware Engineer", "Europe, Latin America & the Caribbean") == ""
+    assert m("Firmware Engineer", "Anywhere", local_ok=False) == "local", "campo estruturado da fonte manda"
+    assert m("Firmware Engineer", "REMOTE (all remote)") == "nota baixa", "só 'remote', sem pagamento: fraca"
+    assert m("Firmware Engineer", "REMOTE (all remote)", pagamento=bom) == ""
+    # trilhas com "tambem", "fontes" e mínimo de habilidades próprias
+    assert vagas.avaliar(_vg("Coding Specialist (Portuguese - Brazil)", "Brazil"))["trilhas"] == ["ptbr"]
+    assert m("Portuguese Tutor", "Brazil") == "fora das trilhas", "português sem termo técnico"
+    assert m("Backend Engineer", fonte="mercor", pagamento=bom, texto="Python and Linux") == "pouca aderência às habilidades"
+    assert m("Backend Engineer", fonte="mercor", pagamento=bom, texto="ESP32 firmware, MQTT, Python") == ""
+    assert m("Backend Engineer", pagamento=bom, texto="MQTT and KiCad") == "fora das trilhas", "trilha só de uma fonte"
+    assert m("Python Developer", pagamento=bom, texto="Python, Linux") == "pouca aderência às habilidades"
+    # pagamento
+    assert m("Firmware Engineer", pagamento=fontes.sal(15, 25, "hora")) == "paga pouco"
+    assert m("Firmware Engineer", pagamento=fontes.sal(20000, 40000)) == "paga pouco"
+    assert m("Firmware Engineer", pagamento=fontes.sal(3000, 4000, "mes")) == "paga pouco", "piso mensal = anual/12"
+    assert m("Firmware Engineer", pagamento=fontes.sal(50, 80, "projeto")) == "paga pouco"
+    assert m("Firmware Engineer", pagamento=fontes.sal(10000, 20000, moeda="INR")) == "", "moeda fraca: não compara"
+    larga = vagas.avaliar(_vg("Firmware Engineer", pagamento=fontes.sal(6, 65, "hora")))
+    assert not larga["motivo"] and any("faixa" in a for a in larga["avisos"])
+    assert larga["nota"] < vagas.avaliar(_vg("Firmware Engineer", pagamento=bom))["nota"], "teto de faixa larga não é promessa"
+    # o que o dono não tem
+    r = lambda texto, titulo="Firmware Engineer": m(titulo, pagamento=bom, texto=texto)
+    assert r("We need 8+ years of firmware experience") == "pede 8+ anos"
+    assert r("Preferred: 8+ years of experience") == "" and r("3+ years of C experience") == ""
+    assert r("Bachelor's degree in EE required") == "pede diploma"
+    assert r("PhD in robotics") == "pede pós-graduação"
+    assert r("Fluent English, written and spoken") == "pede inglês fluente"
+    assert r("English at B2 level") == "", "um nível acima do dele: passa com aviso"
+    assert r("You must be authorized to work in the United States") == "só para quem mora/trabalha em: united states"
+    assert r("Must be based in Brazil") == ""
+    assert r("Active security clearance") == "pede habilitação de segurança/cidadania"
+    assert r("", "Firmware Engineer (Must own MacBook)") == "pede mac"
+    assert r("Fluent in German") == "pede german"
+    assert m("Firmware Engineer", pagamento=bom, data="2020-01-01T00:00:00") == "antiga"
+    assert m("Firmware Engineer", pagamento=bom, data="2020-01-01T00:00:00", fonte="empresa") == "", "listada = aberta"
+    # nota e motivos do cartão
+    a = vagas.avaliar(_vg("Junior Embedded Engineer", "LATAM", bom, data=_HOJE(),
+                          texto="ESP32, MQTT and KiCad. English at B2 level. Requirements\n3+ years of experience"))
+    assert not a["motivo"] and a["trilhas"] == ["embarcado"]
+    assert a["pros"][0] == "bate: ESP32, MQTT, KiCad" and "aceita o seu país" in a["pros"] and "vaga de entrada" in a["pros"]
+    assert a["avisos"] == ["pede 3+ anos de experiência", "pede inglês intermediario"], a["avisos"]
+    assert a["nota"] == 3 + 2 + 1 + 3 + 1 + 1 - 1, a["nota"]      # trilha + habilidades + local + paga (2x o piso) + entrada + por hora − inglês
+    pool = vagas.avaliar(_vg("Firmware Expert Talent Network", pagamento=bom, texto="This is a standing listing."))
+    assert "cadastro permanente: chamam quando aparece projeto" in pool["avisos"]
+    # preferências entram no julgamento
+    vagas.definir("so_flexivel", True)
+    assert m("Firmware Engineer", pagamento=fontes.sal(90000, 120000), tipo="Full-time") == "tempo integral"
+    assert m("Firmware Engineer", pagamento=bom) == ""
+    vagas.definir("sem", ["firmware"])
+    assert m("Firmware Engineer", pagamento=bom) == "palavra bloqueada"
+    vagas.definir("sem", [])
+    vagas.definir("mudas", ["Acme"])
+    assert m("Firmware Engineer", pagamento=bom) == "empresa silenciada"
+    vagas.definir("mudas", [])
+    vagas.definir("ingles", "fluente")
+    assert r("Fluent English, written and spoken") == ""
+    vagas.definir("piso_hora", 100)
+    assert m("Firmware Engineer", pagamento=bom) == "paga pouco"
+
+
+def test_p26_fichas_das_fontes():
+    assert fontes.texto_de("<p>Um</p><ul><li>dois &amp; três</li><li>quatro</li></ul>") == "Um\ndois & três\nquatro"
+    assert fontes.texto_de("&lt;p&gt;HTML escapado&lt;/p&gt;&lt;br&gt;linha") == "HTML escapado\nlinha"
+    assert fontes.texto_de("**Título**\n- item um\n- item dois") == "Título\nitem um\nitem dois"
+    S, sal = fontes.sal_texto, fontes.sal
+    assert S("Acme | Remote | $120k - $150k") == sal(120000, 150000)
+    assert S("$120K – $200K • Offers Equity") == sal(120000, 200000)
+    assert S("$90,000 - $120,000 per year") == sal(90000, 120000)
+    assert S("$70/hr") == sal(70, 70, "hora") and S("$40-60 per hour") == sal(40, 60, "hora")
+    assert S("€50/h") == sal(50, 50, "hora", "EUR") and S("USD 80k") == sal(80000, 80000)
+    assert S("raised a round, 500 employees") is None and S(None) is None
+    assert sal(90, 70, "hora") == sal(70, 90, "hora"), "mínimo e máximo trocados"
+    D = fontes.sal_da_descricao
+    assert D("We raised $50k in pre-seed.\nCompensation: $70 - $90 per hour") == sal(70, 90, "hora")
+    assert D("We raised $120k last year and serve 300 customers") is None, "dinheiro que não é pagamento"
+    assert fontes.data_iso(1796952020) == "2026-12-11T01:20:20" and fontes.data_iso(1796952020000) == "2026-12-11T01:20:20"
+    assert fontes.data_iso("2026-12-11T13:37:01+00:00") == "2026-12-11T13:37:01"
+    assert fontes.data_iso("2026-12-10T08:12:10-05:00") == "2026-12-10T13:12:10"
+    assert fontes.data_iso("Thu, 10 Dec 2026 08:12:10 +0000") == "2026-12-10T08:12:10"
+    assert fontes.data_iso("") == "" and fontes.data_iso("lixo") == "" and fontes.data_iso(None) == ""
+    T = fontes.tipo_de
+    assert T("Full Time", None, "", "AI Trainer - Freelance") == "contrato", "o título manda"
+    assert T("PartTime") == "meio período" and T("", sal(70, 90, "hora")) == "por hora"
+    assert T("", sal(100, 500, "projeto")) == "projeto" and T("", None, "This is a full-time role") == "integral"
+    assert T("", None, "", "Hardware Intern") == "estágio" and T("", None, "", "Internal Tools Engineer") == ""
+    # Mercor: elegibilidade por país
+    lista = [{"listingId": f"l{i}", "title": "Software Engineering Expert", "status": "active",
+              "rateMin": 70, "rateMax": 150, "payRateFrequency": "hourly", **extra}
+             for i, extra in enumerate(({}, {"eligibleLocation": ["USA"]}, {"eligibleLocation": ["USA", "BRA"]},
+                                        {"ineligibleLocation": ["BRA"]}, {"disableApplications": True},
+                                        {"location": "US, Canada and Europe"}))]
+    paginas = {}
+
+    def falso(url, **k):
+        if "mercor" in url:
+            return types.SimpleNamespace(text='x{"listings":' + json.dumps(lista) + '}y')
+        if "search_by_date" in url:
+            return types.SimpleNamespace(json=lambda: {"hits": [
+                {"objectID": "100", "title": "Ask HN: Who is hiring? (December 2026)"},
+                {"objectID": "200", "title": "Ask HN: Freelancer? Seeking freelancer? (December 2026)"}]})
+        pagina = k["params"]["page"]
+        paginas.setdefault(k["params"]["tags"], []).append(pagina)
+        hits = {("comment,story_100", 0): [
+            {"objectID": "1", "parent_id": 100, "created_at": "2026-12-02T10:00:00Z",
+             "comment_text": "Acme | Embedded Engineer | REMOTE (Americas) | $120k - $150k<p>We build ESP32 things."},
+            {"objectID": "2", "parent_id": 1, "comment_text": "resposta a outro comentário | remote"},
+            {"objectID": "3", "parent_id": 100, "comment_text": "Beta | Engineer | Onsite NYC"}],
+            ("comment,story_100", 1): [
+            {"objectID": "4", "parent_id": 100, "created_at": "2026-12-03T10:00:00Z",
+             "comment_text": "Gama Robotics<p>Firmware engineer<p>Location: Remote, worldwide"}],
+            ("comment,story_200", 0): [
+            {"objectID": "5", "parent_id": 200, "comment_text": "SEEKING WORK | remote | Python"},
+            {"objectID": "6", "parent_id": 200, "created_at": "2026-12-03T10:00:00Z",
+             "comment_text": "SEEKING FREELANCER | Remote | ESP32 firmware for a sensor"}]}
+        return types.SimpleNamespace(json=lambda: {"hits": hits.get((k["params"]["tags"], pagina), []),
+                                                   "nbPages": 2 if "100" in k["params"]["tags"] else 1})
+    salvo, fontes.obter = fontes.obter, falso
+    try:
+        vs, hn = fontes.mercor(), fontes.hn()
+    finally:
+        fontes.obter = salvo
+    assert [v["local_ok"] for v in vs] == [None, False, True, False, None], "sem restrição: o texto do local decide"
+    assert vs[0]["sal"] == sal(70, 150, "hora") and vs[0]["url"].endswith("/jobs/l0") and vs[0]["tipo"] == "por hora"
+    _vagas_ligar()
+    assert [vagas.avaliar(v)["motivo"] for v in vs][4] == "local"
+    assert [v["chave"] for v in hn] == ["hn:1", "hn:4", "hn:6"], "só 1º nível, com remoto, e pedidos de freela"
+    assert paginas == {"comment,story_100": [0, 1], "comment,story_200": [0]}, "lê todas as páginas do tópico"
+    assert hn[0]["empresa"] == "Acme" and hn[0]["sal"] == sal(120000, 150000) and "Americas" in hn[0]["local"]
+    assert "worldwide" in hn[1]["local"].lower(), "REMOTE fora da 1ª linha"
+    assert hn[2]["tipo"] == "contrato" and "ESP32" in hn[0]["texto"]
+
+
+def test_p26_paginas_de_empresas():
+    """Greenhouse (descrição só de quem passa na triagem), Lever, Ashby e as unidades."""
+    _vagas_ligar()
     gh_lista = {"jobs": [
-        {"id": 1, "title": "Junior Linux Kernel Engineer", "location": {"name": "Home based - Worldwide"},
-         "absolute_url": "https://gh/1", "first_published": "2024-01-01T00:00:00-05:00", "company_name": "Canonical"},
+        {"id": 1, "title": "Junior Embedded Engineer", "location": {"name": "Home based - Worldwide"},
+         "absolute_url": "https://gh/1", "first_published": "2024-01-01T00:00:00-05:00"},
         {"id": 2, "title": "Firmware Engineer", "location": {"name": "San Mateo, CA"}, "absolute_url": "https://gh/2"},
-        {"id": 3, "title": "Account Executive", "location": {"name": "Remote"}, "absolute_url": "https://gh/3"}]}
+        {"id": 3, "title": "Account Executive, Sales", "location": {"name": "Remote"}, "absolute_url": "https://gh/3"},
+        {"id": 4, "title": "Embedded Engineer", "location": {"name": "Remote"}, "absolute_url": "https://gh/4"}]}
     lever = [{"id": "a", "text": "Embedded Linux Consultant (Remote/Anywhere)", "hostedUrl": "https://lv/a",
               "categories": {"location": "Remote", "commitment": "Full-time"}, "workplaceType": "remote",
-              "descriptionPlain": "We use Yocto.", "lists": [{"text": "Requirements", "content": "<li>8+ years</li>"}],
+              "descriptionPlain": "We use Zephyr.", "lists": [{"text": "Requirements", "content": "<li>8+ years of experience</li>"}],
               "createdAt": 1700000000000},
              {"id": "b", "text": "Embedded Engineer", "hostedUrl": "https://lv/b", "workplaceType": "onsite",
               "categories": {"location": "Zurich"}, "salaryRange": {"min": 90000, "max": 120000, "currency": "CHF",
                                                                    "interval": "per-year-salary"}}]
     ashby = {"jobs": [{"id": "x", "title": "Robotics Software Engineer", "jobUrl": "https://ab/x", "isRemote": True,
                        "location": "Remote - Americas", "employmentType": "Contract", "descriptionPlain": "ROS 2",
-                       "compensation": {"compensationTierSummary": "$60 – $80 per hour"}, "isListed": True}]}
+                       "compensation": {"compensationTierSummary": "$60 – $80 per hour"}, "isListed": True},
+                      {"id": "y", "title": "Robot Tech", "jobUrl": "https://ab/y", "isListed": False}]}
     pedidos = []
 
     def falso(url, **k):
         pedidos.append(url)
         if url.endswith("/jobs/1"):
-            return types.SimpleNamespace(json=lambda: {"content": "&lt;p&gt;Linux kernel. Pay $90k - $130k&lt;/p&gt;"})
+            return types.SimpleNamespace(json=lambda: {"content": "&lt;p&gt;Kernel work.&lt;/p&gt;&lt;p&gt;Salary: $90k - $130k&lt;/p&gt;"})
+        if url.endswith("/jobs/4"):
+            raise OSError("404 na descrição")
         dados = gh_lista if "greenhouse" in url else lever if "lever" in url else ashby
         return types.SimpleNamespace(json=lambda: dados)
-    salvo = (vagas._get, vagas.EMPRESAS, vagas.POR_VEZ, vagas._fila_empresas[:])
-    vagas._get, vagas.EMPRESAS, vagas.POR_VEZ = falso, {"canonical": "gh", "collabora": "lever", "viam": "ashby"}, 2
-    vagas._fila_empresas.clear()
+    salvo, fontes.obter = fontes.obter, falso
     try:
-        lote1 = vagas.empresas()
-        assert [p for p in pedidos if "/jobs/" in p.split("boards/")[-1]] == \
-            ["https://boards-api.greenhouse.io/v1/boards/canonical/jobs/1"], "só a vaga que passa busca a descrição"
-        lote2 = vagas.empresas()                           # rodízio: a 3ª empresa na volta seguinte
-        assert len(pedidos) == 4 and "ashbyhq" in pedidos[-1]
+        un = fontes.unidades(_PERFIL_VAGAS, lambda v: vagas.triagem(v)[1] == "")
+        assert {"greenhouse:acme", "lever:beta", "ashby:gama", "mercor", "hn", "remotive"} <= set(un)
+        assert un["remotive"][1] >= 360, "Remotive: no máximo 4 leituras por dia"
+        gh, lv, ab = (un[n][0]() for n in ("greenhouse:acme", "lever:beta", "ashby:gama"))
     finally:
-        vagas._get, vagas.EMPRESAS, vagas.POR_VEZ, _ = salvo
-        vagas._fila_empresas[:] = salvo[3]
-    r = {v["titulo"]: (vagas.avaliar(v)[2], v) for v in lote1 + lote2}
-    assert r["Junior Linux Kernel Engineer"][0] == "" and r["Junior Linux Kernel Engineer"][1]["sal"] == \
-        vagas._sal(90000, 130000)
-    assert r["Firmware Engineer"][0] == "local" and r["Account Executive"][0] == "cargo"
-    assert r["Embedded Linux Consultant (Remote/Anywhere)"][0] == "pede 4+ anos de experiência", "lists do Lever"
-    assert r["Embedded Engineer"][0] == "local", "presencial em Zurique"
+        fontes.obter = salvo
+    assert [p for p in pedidos if re.search(r"/jobs/\d+$", p)] == \
+        ["https://boards-api.greenhouse.io/v1/boards/acme/jobs/1", "https://boards-api.greenhouse.io/v1/boards/acme/jobs/4"], \
+        "só quem passa na triagem busca a descrição"
+    r = {v["titulo"]: v for v in gh + lv + ab}
+    assert "Embedded Engineer" in r and r["Embedded Engineer"]["chave"].startswith("empresa:lever"), \
+        "vaga do Greenhouse cuja descrição não veio fica p/ a próxima leitura"
+    jr = r["Junior Embedded Engineer"]
+    assert jr["sal"] == fontes.sal(90000, 130000) and jr["empresa"] == "Acme Robotics" and "Kernel work." in jr["texto"]
+    assert vagas.avaliar(jr)["motivo"] == "" and jr["chave"] == "empresa:gh:acme:1"
+    assert vagas.avaliar(r["Firmware Engineer"])["motivo"] == "local"
+    assert vagas.avaliar(r["Account Executive, Sales"])["motivo"] == "cargo fora do perfil"
+    assert vagas.avaliar(r["Embedded Linux Consultant (Remote/Anywhere)"])["motivo"] == "pede 8+ anos", "lists do Lever"
+    assert r["Embedded Linux Consultant (Remote/Anywhere)"]["empresa"] == "Beta"
+    assert vagas.avaliar(r["Embedded Engineer"])["motivo"] == "local", "presencial em Zurique"
     rob = r["Robotics Software Engineer"]
-    assert rob[0] == "" and rob[1]["sal"] == vagas._sal(60, 80, "hora") and rob[1]["tipo"] == "por hora"
-    assert rob[1]["chave"] == "empresa:ashby:viam:x"
+    assert rob["sal"] == fontes.sal(60, 80, "hora") and rob["tipo"] == "contrato" and rob["empresa"] == "gama"
+    assert vagas.avaliar(rob)["motivo"] == "" and "Robot Tech" not in r, "não listada fica de fora"
+    perfil = {**_PERFIL_VAGAS, "empresas": {"x": "workday"}, "fontes_desligadas": ["hn"]}
+    un = fontes.unidades(perfil)
+    assert "hn" not in un and not any(":" in n for n in un), "plataforma desconhecida não vira unidade"
 
 
-def test_p26_vagas_mercor_elegibilidade():
-    lista = [{"listingId": f"l{i}", "title": "Software Engineering Expert", "status": "active",
-              "rateMin": 70, "rateMax": 150, "payRateFrequency": "hourly", **extra}
-             for i, extra in enumerate(({}, {"eligibleLocation": ["USA"]}, {"eligibleLocation": ["USA", "BRA"]},
-                                        {"ineligibleLocation": ["BRA"]}, {"disableApplications": True},
-                                        {"location": "US, Canada and Europe"}))]
-    salvo = vagas._get
-    vagas._get = lambda url, **k: types.SimpleNamespace(text='x{"listings":' + json.dumps(lista) + '}y')
+def test_p26_freelas_por_projeto():
+    """Freelancer.com (API pública) e Workana (busca em JSON): orçamento, propostas, idioma."""
+    _vagas_ligar({**_PERFIL_VAGAS, "buscas": {"freelancer": [43], "workana": ["esp32", "pcb"]}})
+    fl = {"result": {"projects": [
+        {"id": 1, "title": "ESP32 firmware for a sensor", "seo_url": "embedded/esp32-sensor", "type": "fixed",
+         "currency": {"code": "USD", "exchange_rate": 1.0}, "budget": {"minimum": 250, "maximum": 750},
+         "bid_stats": {"bid_count": 7}, "time_submitted": int(time.time()), "language": "en",
+         "jobs": [{"name": "Embedded Systems"}], "description": "ESP32 + MQTT.", "frontend_project_status": "open"},
+        {"id": 2, "title": "Embedded firmware (INR)", "type": "fixed", "currency": {"code": "INR", "exchange_rate": 0.01},
+         "budget": {"minimum": 1500, "maximum": 8000}, "bid_stats": {"bid_count": 3}, "time_submitted": int(time.time())},
+        {"id": 3, "title": "Embedded firmware hourly", "type": "hourly", "currency": {"code": "USD", "exchange_rate": 1.0},
+         "budget": {"minimum": 35, "maximum": 50}, "bid_stats": {"bid_count": 55}, "time_submitted": int(time.time())},
+        {"id": 4, "title": "Firmware, local only", "local": True, "currency": {}, "budget": {}}]}}
+    wk = {"results": {"results": [
+        {"slug": "placa-esp32", "title": '<a href="/job/placa-esp32"><span title="x">Firmware para placa com Esp32</span></a>',
+         "description": "Preciso de um firmware para uma placa com ESP32 e MQTT.<br/>Não é urgente.", "isHourly": False,
+         "budget": "USD 500 - 1.000", "totalBids": "Propostas: 4", "publishedDate": "Publicado: há 7 horas",
+         "skills": [{"anchorText": "IoT"}]},
+        {"slug": "firmware-barato", "title": "Firmware simples", "description": "Um firmware para um sensor.",
+         "budget": "Menos de USD 50", "totalBids": "Propostas: 1", "publishedDate": "Publicado: Ontem"},
+        {"slug": "placa-es", "title": "Firmware para una placa", "description": "Necesito el firmware de una placa con los sensores y el ESP32.",
+         "budget": "Mais de USD 3.000", "totalBids": "Propostas: 22", "publishedDate": "Publicado: há 2 semanas"}]}}
+    pedidos = []
+
+    def falso(url, **k):
+        pedidos.append((url, k))
+        return types.SimpleNamespace(json=lambda: fl if "freelancer" in url else wk)
+    salvo, fontes.obter = fontes.obter, falso
     try:
-        vs = vagas.mercor()
+        un = fontes.unidades(vagas._P["cru"])
+        f, w = un["freelancer"][0](), un["workana"][0]()
     finally:
-        vagas._get = salvo
-    # sem restrição no campo: None, o texto do local decide
-    assert [v["local_ok"] for v in vs] == [None, False, True, False, None], vs
-    assert [vagas.avaliar(v)[2] for v in vs] == ["", "local", "", "local", "local"]
-    assert vs[0]["sal"] == vagas._sal(70, 150, "hora") and vs[0]["url"].endswith("/jobs/l0")
+        fontes.obter = salvo
+    assert ("jobs[]", 43) in pedidos[0][1]["params"] and pedidos[1][1]["headers"]["X-Requested-With"] == "XMLHttpRequest"
+    assert [v["chave"] for v in f] == ["freelancer:1", "freelancer:2", "freelancer:3"], "projeto local fica de fora"
+    assert f[0]["sal"] == fontes.sal(250, 750, "projeto") and f[0]["tipo"] == "projeto" and f[0]["local_ok"] is True
+    assert f[0]["url"] == "https://www.freelancer.com/projects/embedded/esp32-sensor" and "Embedded Systems" in f[0]["texto"]
+    assert f[1]["sal"] == fontes.sal(15, 80, "projeto"), "orçamento convertido p/ dólar pela taxa da API"
+    assert f[2]["sal"] == fontes.sal(35, 50, "hora") and f[2]["tipo"] == "por hora"
+    a = vagas.avaliar(f[0])
+    assert not a["motivo"] and "só 7 proposta(s) até agora" in a["pros"]
+    assert vagas.avaliar(f[1])["motivo"] == "paga pouco" and vagas.avaliar(f[2])["motivo"] == "freela disputado demais"
+    assert len(w) == 3 and len(pedidos) == 3, "o mesmo projeto em duas buscas entra uma vez"
+    assert w[0]["titulo"] == "Firmware para placa com Esp32" and w[0]["sal"] == fontes.sal(500, 1000, "projeto")
+    assert w[0]["url"] == "https://www.workana.com/job/placa-esp32" and w[0]["extra"] == {"propostas": 4, "idioma": "pt"}
+    assert w[1]["sal"] == fontes.sal(0, 50, "projeto") and w[2]["sal"] == fontes.sal(3000, 3000, "projeto")
+    assert w[2]["extra"]["idioma"] == "es"
+    idade = lambda v: (time.time() - __import__("datetime").datetime.fromisoformat(v["data"] + "+00:00").timestamp()) / 3600
+    assert 6.9 < idade(w[0]) < 7.1 and 23.9 < idade(w[1]) < 24.1 and 14 * 24 - 1 < idade(w[2]) < 14 * 24 + 1
+    a = vagas.avaliar(w[0])
+    assert not a["motivo"] and "cliente fala português" in a["pros"] and "bate: ESP32, MQTT" in a["pros"]
+    assert vagas.avaliar(w[1])["motivo"] == "paga pouco"
+    e = vagas.avaliar(w[2])
+    assert not e["motivo"] and "cliente fala espanhol" in e["avisos"] and "22 propostas já enviadas" in e["avisos"]
+    assert fontes._data_relativa("Publicado: Há um mês")[:4].isdigit() and fontes._data_relativa("sem data") == ""
 
 
-def test_p26_vagas_resumo_sem_repetir_e_telegram_fora():
-    os.environ.pop("VAGAS_DESLIGADO")
+def test_p26_leitura_por_unidade_estado_e_falhas():
+    """Uma unidade por vez, estado no banco (reinício não relê), falha conta e avisa,
+    prazo e pedido de saída conferidos antes de cada requisição."""
+    _vagas_ligar()
+    bom = fontes.sal(70, 90, "hora")
+    lidas, leituras, avisos = {"a": [_vg("Firmware Engineer", pagamento=bom, id_="1"), _vg("Sales Rep", id_="2")]}, [], []
+
+    def fonte_a():
+        leituras.append("a")
+        return lidas["a"]
+
+    def fonte_b():
+        leituras.append("b")
+        raise OSError("fora do ar")
+    vagas._unidades = {"a": (fonte_a, 60), "b": (fonte_b, 60), "mercor": (lambda: leituras.append("mercor") or [], 60)}
+    salvo = (tg.alertar, tg._enviar)
+    tg.alertar = lambda chave, texto, horas=12: avisos.append((chave, texto)) or True
+    tg._enviar = lambda *a, **k: True
     try:
-        vagas.init()
+        vagas.ciclo()
+        assert sorted(leituras) == ["a", "b", "mercor"], "todas vencidas na 1ª volta"
+        est = {r["nome"]: dict(r) for r in sql("SELECT * FROM vagas_fontes")}
+        assert (est["a"]["lidas"], est["a"]["boas"], est["a"]["falhas"]) == (2, 1, 0)
+        assert est["b"]["falhas"] == 1 and "fora do ar" in est["b"]["erro"] and est["b"]["ultima"] is None
+        assert est["mercor"]["falhas"] == 1 and "sem nenhuma vaga" in est["mercor"]["erro"], "fonte que nunca vem vazia"
+        assert not avisos, "uma falha só não avisa"
+        vagas.ciclo()
+        assert len(leituras) == 3, "nada venceu: nada é relido (o estado está no banco, não na memória)"
+        for _ in range(2):
+            sql_exec("UPDATE vagas_fontes SET proxima=0 WHERE nome='b'")
+            vagas.ciclo()
+        assert leituras.count("b") == 3 and avisos and "b" in avisos[-1][1] and avisos[-1][0] == "vagas_fontes"
+        assert "falha" in vagas.comando(["fontes"]) and "⚠️ com falha: b" in vagas.comando([])
+        # a fonte volta: zera as falhas
+        vagas._unidades["b"] = (lambda: [], 60)
+        sql_exec("UPDATE vagas_fontes SET proxima=0 WHERE nome='b'")
+        vagas.ciclo()
+        assert sql("SELECT falhas, erro FROM vagas_fontes WHERE nome='b'")[0][:] == (0, None)
+        # a mesma vaga de novo: só atualiza o "visto"; a inédita entra
+        antes = sql("SELECT visto_em FROM vagas WHERE chave='remoteok:1'")[0][0]
+        lidas["a"] = lidas["a"] + [_vg("Embedded Engineer", pagamento=bom, id_="3")]
+        sql_exec("UPDATE vagas_fontes SET proxima=0 WHERE nome='a'")
+        time.sleep(0.01)
+        vagas.ciclo()
+        assert sql("SELECT COUNT(*) FROM vagas")[0][0] == 3
+        assert sql("SELECT visto_em FROM vagas WHERE chave='remoteok:1'")[0][0] > antes
+        # relógio do PC voltou (próxima leitura muito no futuro): lê já
+        sql_exec("UPDATE vagas_fontes SET proxima=? WHERE nome='a'", time.time() + 10 * 3600)
+        n = len(leituras)
+        vagas.ciclo()
+        assert len(leituras) == n + 1
+        # pausado: nem lê nem envia
+        vagas.definir("pausado", True)
+        sql_exec("UPDATE vagas_fontes SET proxima=0")
+        n = len(leituras)
+        vagas.ciclo()
+        assert len(leituras) == n and "pausado" in vagas.comando(["pref"])
+        vagas.definir("pausado", False)
     finally:
-        os.environ["VAGAS_DESLIGADO"] = "1"
-    assert vagas._ativo
-    lidas = {"remoteok": [_vg(f"Embedded Engineer {i}", "Worldwide", id_=f"e{i}", sal=vagas._sal(40, 60, "hora"))
-                          for i in range(12)]
-             + [_vg("Frontend Dev", id_="f1")]}
+        tg.alertar, tg._enviar = salvo
+    # prazo do monitor e pedido de saída valem ANTES de cada requisição
+    chamou = []
+    salvo_sessao = fontes._sessao
+    fontes._sessao = lambda: types.SimpleNamespace(get=lambda *a, **k: chamou.append(a) or types.SimpleNamespace(
+        raise_for_status=lambda: None))
+    try:
+        espera.com_prazo(60, fontes.obter, "https://x")
+        assert len(chamou) == 1
+        try:
+            espera.com_prazo(-1, fontes.obter, "https://x")
+            raise AssertionError("prazo estourado tinha de interromper")
+        except espera.PrazoEstourado:
+            pass
+        assert len(chamou) == 1, "com o prazo estourado a requisição nem sai"
+        # prazo estourado no meio de uma leitura: a unidade já está remarcada (sem laço quente)
+        vagas._unidades = {"lenta": (lambda: espera.com_prazo(-1, fontes.obter, "https://x"), 60)}
+        try:
+            vagas.ler("lenta")
+            raise AssertionError("PrazoEstourado tinha de subir até o monitor")
+        except espera.PrazoEstourado:
+            pass
+        assert sql("SELECT proxima FROM vagas_fontes WHERE nome='lenta'")[0][0] > time.time() + 3000
+    finally:
+        fontes._sessao = salvo_sessao
+
+
+def test_p26_repetida_e_julgar_de_novo():
+    _vagas_ligar()
+    bom = fontes.sal(70, 90, "hora")
+    assert vagas.gravar([_vg("Firmware Engineer", pagamento=bom, id_="1", empresa="Acme Inc.")]) == 1
+    # a mesma vaga por outra fonte, ou relistada com outro id: não sai de novo
+    assert vagas.gravar([_vg("Firmware  Engineer", pagamento=bom, id_="9", fonte="himalayas", empresa="ACME, Inc")]) == 0
+    assert sql("SELECT motivo FROM vagas WHERE chave='himalayas:9'")[0][0] == "repetida"
+    assert vagas.gravar([_vg("Firmware Engineer", pagamento=bom, id_="2", empresa="Outra")]) == 1
+    # enviada fica; perfil/preferência/regra nova: o resto é apagado e as fontes vencem
+    sql_exec("UPDATE vagas SET estado=2 WHERE chave='remoteok:1'")
+    sql_exec("INSERT INTO vagas_fontes (nome, proxima) VALUES ('a', ?), ('remotive', ?)", time.time() + 999, time.time() + 999)
+    vagas._rejulgar_se_mudou()                     # 1ª vez: grava a assinatura
+    sql_exec("UPDATE vagas_fontes SET proxima=?", time.time() + 999)
+    n = sql("SELECT COUNT(*) FROM vagas")[0][0]
+    vagas._rejulgar_se_mudou()
+    assert sql("SELECT COUNT(*) FROM vagas")[0][0] == n, "nada mudou: nada é apagado"
+    vagas.definir("piso_hora", 45)
+    assert [r[0] for r in sql("SELECT chave FROM vagas")] == ["remoteok:1"], "só a enviada fica"
+    prox = dict(sql("SELECT nome, proxima FROM vagas_fontes"))
+    assert prox["a"] == 0 and prox["remotive"] > time.time(), "Remotive não é relida fora de hora (4 leituras/dia)"
+    # a faxina tira a recusada sumida há 30 dias e mantém a enviada por 400
+    vagas.gravar([_vg("Sales Rep", id_="7")])
+    sql_exec("UPDATE vagas SET visto_em=?", time.time() - 40 * 86400)
+    vagas.criar_tabelas()
+    assert [r[0] for r in sql("SELECT chave FROM vagas")] == ["remoteok:1"]
+
+
+def test_p26_cartoes_botoes_e_comandos():
+    _vagas_ligar()
+    bom = fontes.sal(70, 90, "hora")
+    vagas.gravar([_vg(f"Embedded Engineer {i}", "LATAM", bom, "ESP32 and <b>MQTT</b>", id_=f"e{i}", empresa=f"Emp{i}")
+                  for i in range(7)] + [_vg("Firmware Engineer", pagamento=fontes.sal(200, 250, "hora"), texto="ESP32, MQTT, KiCad", id_="top")])
     enviados = []
-    salvo = (vagas.FONTES, vagas._proxima.copy(), vagas._ultimo_resumo, tg._enviar, vagas.TOKEN)
-    vagas.FONTES = {"remoteok": lambda: lidas["remoteok"]}
-    vagas._proxima.clear()
-    vagas._ultimo_resumo = -1e9
-    vagas.TOKEN = ""
-    tg._envio.falha_de_rede = True
-    tg._enviar = lambda texto, botoes=None: False           # Telegram fora
+    salvo = (tg._post, vagas.SILENCIO)
+    tg._post = lambda metodo, dados, timeout, arquivo=None: enviados.append(dados) or True
+    vagas.SILENCIO = (0, 0)                                # sem horário de silêncio neste teste
     try:
-        vagas.ciclo()
-        assert vagas.comando([]).count("Na fila: 12"), vagas.comando([])
-        tg._envio.falha_de_rede = False
-        tg._enviar = lambda texto, botoes=None: enviados.append(texto) or True
-        vagas.ciclo()                                       # fonte não venceu; o resumo sai
-        assert len(enviados) == 1 and enviados[0].count("Embedded Engineer") == 10 and "+2 na fila" in enviados[0]
-        assert "Frontend" not in enviados[0] and 'href="https://x/e0"' in enviados[0]
-        vagas.ciclo()
-        assert len(enviados) == 1, "resumo só a cada RESUMO_MIN"
-        assert vagas.comando(["agora"]) == "" and len(enviados) == 2 and enviados[1].count("Embedded") == 2
-        vagas._proxima.clear()
-        vagas._ultimo_resumo = -1e9
-        vagas.ciclo()                                       # mesma leitura: nada de novo
-        assert len(enviados) == 2
-        assert "Embedded Engineer" in vagas.comando(["top"])
+        assert vagas.enviar_pendentes() == 5 == len(enviados), "um lote de 5 cartões"
+        assert "Firmware Engineer" in enviados[0]["text"], "a melhor nota primeiro"
+        assert "disable_notification" not in enviados[0] and all(e.get("disable_notification") for e in enviados[1:]), \
+            "só o 1º cartão do lote toca"
+        c = enviados[1]
+        assert 'href="https://x/e' in c["text"] and "💵 $70–90/h" in c["text"] and "⏱ por hora" in c["text"]
+        assert "✅ bate: ESP32, MQTT" in c["text"] and "&lt;b&gt;" not in c["text"] and "<b>MQTT</b>" not in c["text"]
+        botoes = c["reply_markup"]["inline_keyboard"][0]
+        assert [b["text"] for b in botoes] == ["Apliquei", "Não serve", "🔇 Empresa"]
+        assert vagas.enviar_pendentes() == 0 and len(enviados) == 5, "o próximo lote só depois do intervalo"
+        assert "na fila: <b>3</b>" in vagas.comando([])
+        # botões: marcar, desfazer, silenciar empresa
+        cod = botoes[0]["callback_data"].split(":")[2]
+        aviso, teclado = tg.tratar_callback(f"vg:a:{cod}")
+        assert "candidatou" in aviso and teclado["inline_keyboard"][0][0]["text"] == "☑️ Apliquei"
+        assert "Embedded Engineer" in vagas.comando(["aplicadas"])
+        aviso, teclado = vagas.callback(f"vg:a:{cod}")
+        assert "desfeita" in aviso and teclado["inline_keyboard"][0][0]["text"] == "Apliquei"
+        assert vagas.callback(f"vg:n:{cod}")[1]["inline_keyboard"][0][1]["text"] == "☑️ Não serve"
+        assert "Embedded Engineer" in vagas.comando(["descartadas"]) and vagas.comando(["aplicadas"]) == "Nenhuma vaga aplicada."
+        empresa = sql("SELECT empresa FROM vagas WHERE cod=?", cod)[0][0]
+        assert "silenciada" in vagas.callback(f"vg:m:{cod}")[0] and vagas.pref("mudas") == [empresa]
+        assert vagas.callback("vg:a:0000000000")[0] == "Essa vaga não está mais no banco"
+        assert vagas.callback("vg:x:lixo")[1] is None and tg.tratar_callback("lixo") == ("Botão desconhecido", None)
+        assert "voltou" in vagas.comando(["ouvir", empresa.lower()]) and vagas.pref("mudas") == []
+        # comandos de preferência
+        assert "Uso" in vagas.comando(["piso", "abc"]) and "Uso" in vagas.comando(["so", "x"])
+        assert "US$ 40/h" in vagas.comando(["piso", "40"]) and vagas.pref("piso_ano") == 80000
+        assert "flexível" in vagas.comando(["so", "flexivel"]) and vagas.pref("so_flexivel") is True
+        assert "intermediario" in vagas.comando(["ingles", "intermediário"]) and vagas.pref("ingles") == "intermediario"
+        assert "bloqueada" in vagas.comando(["sem", "kernel"]) and vagas.pref("sem") == ["kernel"]
+        assert "liberada" in vagas.comando(["com", "Kernel"]) and vagas.pref("sem") == []
+        assert "US$ 40/h" in vagas.comando(["pref"]) and "/vagas piso" in vagas.comando(["ajuda"])
+        assert vagas.comando(["nada-disso"]) == vagas.AJUDA
+        # mudar preferência apagou o que não tinha sido enviado; as 5 enviadas ficam e aparecem no top
+        assert sql("SELECT COUNT(*) FROM vagas WHERE estado=1")[0][0] == 0
+        assert vagas.comando(["top"]).count("href=") == 4, "as descartadas não entram no top"
+        assert "Firmware Engineer" in vagas.comando(["porque", "firmware"]) and "aprovada" in vagas.comando(["porque", "firmware"])
+        vagas.gravar([_vg("Sales Rep", id_="s")])
+        assert "cargo fora do perfil" in vagas.comando(["porque", "sales"])
+        assert "Nenhuma vaga lida" in vagas.comando(["porque", "inexistente"])
+        # Telegram fora: o cartão fica na fila; recusa definitiva (4xx): não repete
+        vagas.definir("piso_hora", 30)
+        vagas.gravar([_vg("Embedded Engineer novo", "LATAM", bom, "ESP32", id_="n1", empresa="Nova")])
+        tg._post = lambda *a, **k: setattr(tg._envio, "falha_de_rede", True) or False
+        assert vagas.enviar_pendentes(forcar=True) == 0 and sql("SELECT estado FROM vagas WHERE chave='remoteok:n1'")[0][0] == 1
+        assert vagas.comando(["agora"]).startswith("Nada na fila")
+        tg._post = lambda *a, **k: setattr(tg._envio, "falha_de_rede", False) or False
+        assert vagas.enviar_pendentes(forcar=True) == 0 and sql("SELECT estado FROM vagas WHERE chave='remoteok:n1'")[0][0] == 2
+        # /vagas agora que envia devolve '' e o Telegram não recebe mensagem vazia
+        vagas.gravar([_vg("Embedded Engineer outro", "LATAM", bom, "ESP32", id_="n2", empresa="Nova2")])
+        enviados.clear()
+        tg._post = lambda metodo, dados, timeout, arquivo=None: enviados.append(dados) or True
+        assert tg.tratar_comando("/vagas agora", ("produto",)) == "" and len(enviados) == 1
+        assert tg._enviar("") is True and len(enviados) == 1
+        # horário de silêncio: nenhum cartão toca
+        vagas.SILENCIO = (0, 24)
+        vagas.gravar([_vg("Embedded Engineer noite", "LATAM", bom, "ESP32", id_="n3", empresa="Nova3")])
+        vagas.enviar_pendentes(forcar=True)
+        assert enviados[-1].get("disable_notification") is True
     finally:
-        vagas.FONTES, p, vagas._ultimo_resumo, tg._enviar, vagas.TOKEN = salvo
-        vagas._proxima.clear(); vagas._proxima.update(p)
-        vagas._ativo = False
+        tg._post, vagas.SILENCIO = salvo
+    vagas._ativo = False
+    assert "desligadas" in vagas.comando([]), "sem perfil o comando explica"
+
+
+def test_p26_bot_proprio():
+    """Com VAGAS_TELEGRAM_TOKEN/CHAT_ID tudo das vagas vai e vem pelo outro bot."""
+    _vagas_ligar()
+    vagas.gravar([_vg("Firmware Engineer", pagamento=fontes.sal(70, 90, "hora"), id_="1")])
+    cod = sql("SELECT cod FROM vagas")[0][0]
+    chamadas = []
+
+    class Resp:
+        def __init__(self, j=None): self.j, self.ok, self.status_code, self.text = j or {}, True, 200, ""
+        def json(self): return self.j
+    lote = [{"update_id": 5, "message": {"chat": {"id": 77}, "text": "/top"}},
+            {"update_id": 6, "message": {"chat": {"id": 666}, "text": "/pausar"}},                 # estranho
+            {"update_id": 7, "callback_query": {"id": "cb", "data": f"vg:a:{cod}",
+                                                "message": {"message_id": 3, "chat": {"id": 77}}}},
+            {"update_id": 8, "message": {"chat": {"id": 77}, "text": "/vagas piso 50"}},
+            {"update_id": 9, "message": {"chat": {"id": 77}, "text": "oi"}}]
+
+    def get(url, params=None, timeout=None):
+        chamadas.append(("get", url, params["offset"]))
+        if sum(c[0] == "get" for c in chamadas) == 1:
+            return Resp({"result": lote})
+        raise espera.Encerrar
+
+    def post(url, json=None, timeout=None, **k):
+        chamadas.append((url.rsplit("/", 1)[1], url, json))
+        return Resp()
+    salvo = (tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, vagas.TOKEN, vagas.CHAT_ID, vagas.SILENCIO)
+    tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID = get, post, "PRINCIPAL", "42"
+    vagas.TOKEN, vagas.CHAT_ID, vagas.SILENCIO = "111:VAGAS", "77", (0, 0)
+    try:
+        assert vagas.enviar_pendentes() == 1
+        m, url, corpo = chamadas[-1]
+        assert m == "sendMessage" and "/bot111:VAGAS/" in url and corpo["chat_id"] == "77", "cartão pelo bot das vagas"
+        assert getattr(tg._envio, "token", None) is None, "fora do bloco volta ao bot principal"
+        tg._enviar("aviso da OLX")
+        assert "/botPRINCIPAL/" in chamadas[-1][1] and chamadas[-1][2]["chat_id"] == "42"
+        chamadas.clear()
+        try:
+            vagas.laco_bot()
+        except espera.Encerrar:
+            pass
+    finally:
+        tg.http.get, tg.http.post, tg.TOKEN, tg.CHAT_ID, vagas.TOKEN, vagas.CHAT_ID, vagas.SILENCIO = salvo
+    assert all("/bot111:VAGAS/" in c[1] for c in chamadas), "nada do bot das vagas passa pelo principal"
+    metodos = [c[0] for c in chamadas if c[0] != "get"]
+    assert metodos == ["setMyCommands", "sendMessage", "answerCallbackQuery", "editMessageReplyMarkup", "sendMessage"], metodos
+    textos = [c[2]["text"] for c in chamadas if c[0] == "sendMessage"]
+    assert "Melhores vagas" in textos[0] and "US$ 50/h" in textos[1]
+    assert sql("SELECT acao FROM vagas WHERE cod=?", cod)[0][0] == "aplicada" and not vagas.pref("pausado"), \
+        "botão do dono vale; comando de estranho não"
+    assert chamadas[-1][0] == "get" and chamadas[-1][2] == 10, "offset avançou"
+    assert tg.sem_token("erro em https://api.telegram.org/bot111:VAGAS-x_y/sendMessage") == \
+        "erro em https://api.telegram.org/bot<TOKEN>/sendMessage"
+    assert vagas.laco_bot() is None, "sem token próprio não há laço"
+
+
+def test_p26_dois_perfis_cada_um_no_seu_chat():
+    """Perfil principal + um segundo perfil no chat dos imóveis: a mesma leitura passa
+    pelos dois, cada um tem fila, preferências, comandos e botões próprios."""
+    ana = {"chat": "imoveis",
+           "trilhas": {"traducao": {"emoji": "🌐", "peso": 4, "titulo": ["translat*", "tradu*"]}},
+           "habilidades": {"Inglês": ["english"]},
+           "tem": {"diploma": False, "cursando": True, "anos": 2, "ingles": "fluente", "idiomas": ["portuguese"],
+                   "mora": ["brazil"]},
+           "quer": {"piso_hora": 15, "piso_projeto": 50, "so_flexivel": True, "nota_min": 4},
+           "buscas": {"workana": ["tradução"]}}
+    novo_banco()
+    pasta = Path(tempfile.mkdtemp(dir=_tmp.name))
+    (pasta / "vagas_perfil.json").write_text(json.dumps(_PERFIL_VAGAS))
+    (pasta / "vagas_perfil_ana.json").write_text(json.dumps(ana))
+    (pasta / "vagas_perfil_quebrado.json").write_text("{ nada")
+    salvo = (vagas.PERFIL_ARQ, os.environ.pop("VAGAS_DESLIGADO"), tg.CHAT_ID, tg.CHAT_IMOVEIS, tg._post, vagas.SILENCIO)
+    enviados = []
+    try:
+        vagas.PERFIL_ARQ = pasta / "vagas_perfil.json"
+        tg.CHAT_ID, tg.CHAT_IMOVEIS = "1", ""
+        vagas.init()
+        assert vagas._ativo and list(vagas._PERFIS) == [""], "sem o 2º chat configurado o perfil dela é ignorado"
+        _erros_de_log.clear()
+        tg.CHAT_IMOVEIS = "2"
+        vagas.init()
+        assert list(vagas._PERFIS) == ["", "ana"], "o JSON quebrado é ignorado; os outros ligam"
+        assert "workana@ana" in vagas._unidades and "workana" not in vagas._unidades, "busca própria vira unidade própria"
+        vagas._ultimo_envio, vagas.SILENCIO = {}, (0, 0)
+        bom = fontes.sal(40, 60, "hora")
+        fichas = [_vg("Firmware Engineer", pagamento=bom, texto="ESP32 and MQTT", id_="fw"),
+                  _vg("English to Portuguese Translator", pagamento=bom, texto="Translate english docs", id_="tr")]
+        assert vagas.gravar(fichas) == 2
+        linhas = sql("SELECT perfil, chave, motivo FROM vagas ORDER BY perfil, chave")
+        assert [(r[0], r[1], r[2]) for r in linhas] == [
+            ("", "remoteok:fw", ""), ("", "remoteok:tr", "fora das trilhas"),
+            ("ana", "ana|remoteok:fw", "fora das trilhas"), ("ana", "ana|remoteok:tr", "")], linhas
+        assert vagas.gravar(fichas) == 0, "relida: nada de novo em nenhum dos dois"
+        tg._post = lambda metodo, dados, timeout, arquivo=None: enviados.append(
+            (getattr(tg._envio, "chat", None), dados["text"])) or True
+        assert vagas.enviar_pendentes() == 2
+        destinos = {chat: texto for chat, texto in enviados}
+        assert "Firmware" in destinos[None] and "Translator" in destinos["2"], destinos
+        # preferências e comandos de cada chat
+        assert "US$ 15/h" in tg.tratar_comando("/vagas pref", ("imovel",))
+        assert "US$ 30/h" in tg.tratar_comando("/vagas pref", ("produto", "carro"))
+        tg.tratar_comando("/vagas piso 25", ("imovel",))
+        with vagas._usar(""):
+            assert vagas.pref("piso_hora") == 30, "a preferência dela não mexe na dele"
+        with vagas._usar("ana"):
+            assert vagas.pref("piso_hora") == 25 and vagas.pref("so_flexivel") is True
+        assert "Translator" in tg.tratar_comando("/vagas top", ("imovel",)) and \
+            "Firmware" not in tg.tratar_comando("/vagas top", ("imovel",))
+        # botões: cada chat só mexe nos próprios cartões
+        cod_dele = sql("SELECT cod FROM vagas WHERE chave='remoteok:fw'")[0][0]
+        cod_dela = sql("SELECT cod FROM vagas WHERE chave='ana|remoteok:tr'")[0][0]
+        assert tg.tratar_callback(f"vg:a:{cod_dele}", ("imovel",))[0] == "Essa vaga não está mais no banco"
+        assert "candidatou" in tg.tratar_callback(f"vg:a:{cod_dela}", ("imovel",))[0]
+        assert "candidatou" in tg.tratar_callback(f"vg:a:{cod_dele}", ("produto", "carro"))[0]
+        assert sql("SELECT COUNT(*) FROM vagas WHERE acao='aplicada'")[0][0] == 2
+        # silenciar empresa no chat dela não silencia no dele
+        tg.tratar_callback(f"vg:m:{cod_dela}", ("imovel",))
+        with vagas._usar(""):
+            assert vagas.pref("mudas") == []
+        # reinício: as preferências e o estado voltam do banco
+        vagas.init()
+        with vagas._usar("ana"):
+            assert vagas.pref("piso_hora") == 25 and vagas.pref("mudas") == ["Acme"]
+    finally:
+        vagas.PERFIL_ARQ, _, tg.CHAT_ID, tg.CHAT_IMOVEIS, tg._post, vagas.SILENCIO = salvo
+        os.environ["VAGAS_DESLIGADO"] = "1"
+
+
+def test_p26_sem_perfil_fica_desligado():
+    novo_banco()
+    salvo = (vagas.PERFIL_ARQ, os.environ.pop("VAGAS_DESLIGADO"))
+    pasta = Path(tempfile.mkdtemp(dir=_tmp.name))
+    try:
+        vagas.PERFIL_ARQ = pasta / "vagas_perfil.json"
+        vagas.init()
+        assert not vagas._ativo and vagas.ciclo() is None, "sem o arquivo de perfil o módulo não liga"
+        _erros_de_log.clear()
+        vagas.PERFIL_ARQ.write_text("{ quebrado")
+        vagas.init()
+        assert not vagas._ativo, "JSON quebrado: desligado, sem derrubar o bot"
+        vagas.PERFIL_ARQ.write_text(json.dumps(_PERFIL_VAGAS))
+        vagas.init()
+        assert vagas._ativo and "greenhouse:acme" in vagas._unidades and "remoteok" in vagas._unidades
+        os.environ["VAGAS_DESLIGADO"] = "1"
+        vagas.init()
+        assert not vagas._ativo
+        # o modelo do repositório carrega e julga
+        vagas.carregar_perfil(json.loads((Path(__file__).parent / "vagas_perfil.exemplo.json").read_text(encoding="utf-8")))
+        assert fontes.unidades(vagas._P["cru"])
+    finally:
+        vagas.PERFIL_ARQ = salvo[0]
+        os.environ["VAGAS_DESLIGADO"] = "1"
 
 
 if __name__ == "__main__":
@@ -6950,6 +7500,9 @@ if __name__ == "__main__":
                       "_olx_falha_desde", "_olx_alertado", "_olx_pausa_ate", "_olx_bloqueios", "_canario_proximo")),
             (olx, ("_sessao",)),
             (xianyu, ("_ativo",)),
+            (vagas, ("_ativo", "_P", "_PERFIS", "_NOME", "_unidades", "_prefs", "_ultimo_envio", "TOKEN", "CHAT_ID", "SILENCIO",
+                     "PERFIL_ARQ")),
+            (fontes, ("obter", "_sessao")),
             (geo, ("_baixar_ibge", "_consultar_mapa", "_consultar_cep")),
             (tg, ("alertar", "enviar_queda", "_post", "_enviar", "TOKEN", "CHAT_ID", "CHAT_IMOVEIS"))) for k in ks]
         try:

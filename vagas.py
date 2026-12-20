@@ -1,474 +1,609 @@
 """
-vagas.py — vagas remotas (pagas em dólar) no perfil do dono, num resumo no Telegram
+vagas.py — vagas remotas no perfil do dono: lê as fontes, julga e manda as boas no Telegram
 
-Lê APIs/feeds públicos de vagas remotas, uma fonte por volta do monitor, cada uma no
-seu intervalo. Fica o que bate com uma TRILHA do perfil (embarcado, robótica, IA/
-código, Linux, Python), aceita quem mora no Brasil e não paga mixaria. O que entra
-vai num resumo (até MAX_RESUMO vagas, um a cada RESUMO_MIN minutos), melhor nota
-primeiro. Vaga já vista não volta.
+O motor é geral; QUEM PROCURA fica em data/vagas_perfil.json (fora do git; modelo em
+vagas_perfil.exemplo.json): as trilhas de interesse, as habilidades, o que a pessoa tem
+(diploma, anos de experiência, inglês, equipamento, onde mora), o que quer (piso de
+pagamento, só trabalho flexível...), as empresas a acompanhar e as buscas das fontes.
+Sem o arquivo de perfil o módulo fica desligado.
 
-Fontes: Mercor (treino de IA com código, $/h, a maioria aceita qualquer país),
-RemoteOK, Remotive, Himalayas, Jobicy, We Work Remotely, Working Nomads e o
-"Who is hiring?"/"Seeking freelancer" mensal do Hacker News.
+Mais gente: data/vagas_perfil_<nome>.json, com "chat": "imoveis" (o segundo chat do
+bot, ver telegram.py). As fontes são lidas uma vez e cada perfil julga tudo o que foi
+lido; cada um tem fila, preferências, botões e /vagas no próprio chat.
+
+De cada vaga o motor tira FATOS da descrição — anos exigidos, diploma, nível de inglês,
+senioridade, onde é preciso morar, equipamento, idiomas, tipo de contrato, pagamento —
+e compara com o perfil: o que o dono não tem barra a vaga (com o motivo gravado); o
+resto vira nota, e os motivos da nota vão escritos no cartão ("bate: ESP32, MQTT",
+"pede inglês intermediário"). Só passa quem atinge a nota mínima.
+
+As fontes (vagas_fontes.py) são lidas uma unidade por vez, cada uma no seu intervalo,
+com o estado no banco (reinício não relê tudo, fonte que falha 3 vezes seguidas avisa).
+As aprovadas saem em cartões com botões (Apliquei / Não serve / silenciar empresa),
+poucos por vez, a melhor primeiro. Preferências mudam pelo Telegram: /vagas pref.
+
+Com VAGAS_TELEGRAM_TOKEN e VAGAS_TELEGRAM_CHAT_ID no .env as vagas têm bot próprio
+(envio, comandos e botões); sem eles, vão pelo bot principal do projeto.
 """
-import html
+import gc
+import hashlib
 import json
 import logging
 import os
 import re
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
-
-from curl_cffi import requests
+from functools import lru_cache
+from pathlib import Path
 
 import banco as db
+import espera
 import telegram
+import vagas_fontes as fontes
+from validacao import FUSO
 
 logger = logging.getLogger(__name__)
 
-# ── AJUSTES ───────────────────────────────────────────────
+# ── AJUSTES DO MOTOR (o que é do dono fica no perfil) ─────
 
-IDADE_MAX_DIAS = 21          # vaga publicada antes disso não interessa (Mercor: listagem ativa vale)
-MIN_ANO_USD = 60_000         # salário declarado abaixo disso = fora (desconhecido passa)
-MIN_HORA_USD = 30            # o dono: "40/h, 4 h por dia todo dia, já é muita grana"
-NOTA_MIN = 4                 # só manda as boas: trilha forte + (salário ok ou Brasil/mundo explícito)
-RESUMO_MIN = 30              # min entre resumos no Telegram
-MAX_RESUMO = 10              # vagas por resumo; o resto sai nos próximos
-GUARDA_DIAS = 120            # vaga vista some do banco depois disso
+PERFIL_ARQ = Path(__file__).parent / "data" / "vagas_perfil.json"
+VERSAO_REGRAS = 3            # some 1 quando uma regra do motor mudar: o que não foi enviado é julgado de novo
+ORCAMENTO = 20               # s de leitura por volta do monitor (a OLX usa o mesmo laço)
+MAX_POR_VOLTA = 6            # unidades (fontes/empresas) lidas por volta
+ENVIO_MIN = 30               # min entre lotes de cartões
+MAX_ENVIO = 5                # cartões por lote; o resto sai nos próximos
+SILENCIO = (23, 7)           # entre essas horas (do FUSO) os cartões chegam sem som
+FALHAS_AVISO = 3             # leituras seguidas com erro até avisar
+GUARDA_FORA = 30             # dias: vaga recusada que não aparece mais sai do banco
+GUARDA_ENVIADA = 400         # dias: a enviada fica (é ela que impede repetir)
+ABERTA_DIAS = 3              # vista há menos que isso = ainda está no ar (p/ o /vagas top)
+SEM_IDADE = {"mercor", "empresa"}   # nessas fontes, listada = aberta (a data de publicação não envelhece)
+NUNCA_VAZIA = {"mercor", "remoteok", "wwr", "jobicy", "workingnomads", "hn", "freelancer", "workana"}   # 0 vagas = formato mudou
+MUITAS_PROPOSTAS = 40        # freela com isso de propostas já enviadas não vale o tempo
+MOEDA_FORTE = {"USD", "EUR", "GBP", "CHF", "CAD", "AUD"}
 
-# trilha: (peso, regex no TÍTULO). ponytail: palavra-chave, não semântica; ajuste aqui.
-TRILHAS = {
-    "embarcado": (3, r"embedded|firmware|zephyr|\brtos\b|freertos|nrf5\d|\bnordic\b|esp32|esp-idf|stm32|"
-                     r"microcontroller|\bmcu\b|bare[- ]?metal|\biot\b|hardware|electronics?|\bpcb\b|"
-                     r"bluetooth|\bble\b|can ?bus|yocto|embedded linux"),
-    "robotica": (3, r"robot\w*|\bros ?2?\b|autonom\w+|perception|\bslam\b|motion control|"
-                    r"mechatronic\w*|drone|\buav\b|computer vision"),
-    "ptbr": (4, r"(?!)"),        # marcada em avaliar(): português + termo técnico no título
-    "ia": (3, r"ai trainer|ai training|\brlhf\b|coding expert|software engineering expert|ai tutor|"
-              r"code review\w*|llm|ai evaluat\w*|prompt engineer\w*|annotat\w+|post-training"),
-    "linux": (3, r"\blinux\b|kernel|ubuntu|device drivers?"),
-    "devops": (2, r"devops|\bsre\b|site reliability"),
-    "python": (2, r"\bpython\b|automation|scrap\w+|crawler"),
-}
-# na descrição só os termos inequívocos (python/linux na descrição = toda vaga)
-FORTE_NA_DESCRICAO = r"zephyr|nrf5\d|esp32|esp-idf|freertos|\bros ?2\b|stm32|embedded linux|yocto"
-# Mercor é toda de treino de IA: qualquer vaga técnica de lá é trilha "ia"
-MERCOR_TECNICA = r"software|engineer|coding|\bcode|developer|programm|infrastructure|codebase|open source"
-RECUSA_TITULO = r"director|\bvp\b|vice president|head of|manager|sales|marketing|recruit\w*|" \
-                r"account exec|customer success|business develop\w*|accountant|lawyer|attorney|" \
-                r"voice act\w*|voice talent|\bactor|language specialist|translat\w*|linguist|civil|chemi\w+|biolog\w*|" \
-                r"\bstaff\b|principal|\blead\b|mechanical engineer\w*|intern\b|internship|research scientist|" \
-                r"front-?end|\bios\b|dubbing|tutor|instructor|interpreter|transcri\w+|audio engineer|\bph\.?d\b|" \
-                r"machine learning|\bml\b|mlops|data scien\w+|offensive|office & productivity"
-# vaga em português do Brasil + técnica: o caminho dele com inglês básico
-PTBR = r"portugu\w+|brazil\w*|pt-br"
-PTBR_TECNICA = r"cod\w+|software|json|math\w*|engineer\w*|program\w+|ai trainer|evaluat\w*|data|python"
-
-# requisito que o dono não tem: some a vaga (na descrição inteira).
-# ponytail: frases comuns em inglês; jeito novo de dizer o mesmo passa
-REQUISITO = (
-    (r"must own (a )?mac|own a macbook|macbook (is )?required|requires? (a )?macbook|macos device required", "MacBook"),
-    (r"(authori[sz]ed|authori[sz]ation|eligible|legally (able|permitted)) to work in the "
-     r"(us|u\.s\.|united states|uk|united kingdom|eu|european union|canada|australia)|"
-     r"(us|u\.s\.) work authori[sz]ation|(us|u\.s\.) (citizen|person)|green card|security clearance|"
-     r"\bclearance\b|\bitar\b|must (be )?(located|based|reside|residing|live) in the "
-     r"(us|u\.s\.|united states|uk|eu)|(us|u\.s\.)[- ]based (only|candidates)|"
-     r"(only|currently) (accepting|considering) (applicants|candidates) (from|in|located in) the "
-     r"(us|u\.s\.|united states)|within the (contiguous )?(us|u\.s\.|united states) only", "morar/autorização no exterior"),
-    (r"ph\.?d\.? (is |degree )?required|(must|need to) (have|hold) a ph\.?d|doctorate required|"
-     r"currently enrolled in a ph\.?d", "doutorado"),
-    (r"licensed (physician|attorney|nurse|pharmacist|professional engineer)|\bpe license|board[- ]certified|"
-     r"active (bar|medical) license", "licença profissional"),
-    (r"native (or near-native )?(speaker|fluency|proficiency) (in|of) (?!english|portuguese)[a-z]+|"
-     r"native[- ](level )?(?!english|portuguese)(german|french|spanish|japanese|korean|chinese|mandarin|"
-     r"italian|dutch|polish|arabic|hindi|turkish|russian|swedish|danish|norwegian|finnish|hebrew)", "idioma nativo"),
-    (r"\b(?:[4-9]|1\d)\+? (?:or more )?years", "4+ anos de experiência"),
-    (r"(bachelor|master)'?s?( degree)? (is |are )?required|must (have|hold) (a |an )?(bachelor|master|degree)|"
-     r"\b(bs|ms|bsc|msc|b\.s\.|m\.s\.)( degree)? required|completed (bachelor|master)'?s?|"
-     r"master'?s (degree )?or (a )?ph\.?d|- a degree in|\bph\.?d\b -|\bph\.?d\b \w+ - ai trainer", "diploma"),
-    # o equipamento dele: Linux (26.04) e um monitor 1080p
-    (r"more than 2\.5 megapixels|\bon windows\b|running \*?\*?linux ubuntu 24\.04", "equipamento"),
-)
-EMOJI = {"ptbr": "🇧🇷", "embarcado": "🔧", "robotica": "🤖", "ia": "🧠", "linux": "🐧", "devops": "🛠", "python": "🐍"}
-
-# local em texto livre: passa se cita o Brasil/LATAM/mundo; se não diz nada além de
-# "remote" é "?" (passa); qualquer outro lugar (Chicago, CET, US...) não passa.
-# ponytail: lista curta de aceitos; lugar novo que inclua o Brasil cai fora até entrar aqui
-ACEITA_LOCAL = r"worldwide|anywhere|global|latam|latin america|south america|\bamericas\b|brazil|" \
-               r"brasil|utc ?-3|gmt ?-3"
-SO_REMOTO = r"remote|remoto|fully|100%|all|work from home|wfh|\bor\b|\band\b|[()/,;|&+\-.:\s]"
-
-INTERVALO = {"mercor": 60, "remoteok": 60, "wwr": 60, "workingnomads": 60, "himalayas": 120,
-             "jobicy": 180, "remotive": 360, "hn": 360, "empresas": 15}   # Remotive pede no máx. 4 leituras/dia
-
-# bot próprio p/ as vagas; vazio = vai no bot da OLX (fase de teste)
 TOKEN = os.getenv("VAGAS_TELEGRAM_TOKEN", "")
 CHAT_ID = os.getenv("VAGAS_TELEGRAM_CHAT_ID", "")
 
 _ativo = False
-_proxima: dict[str, float] = {}
-_ultimo_resumo = 0.0
-_estado: dict[str, str] = {}          # fonte -> "12 lidas, 3 no perfil" (p/ o /vagas)
-_http = None
+_PERFIS: dict[str, dict] = {}              # nome -> perfil compilado ("" = o principal, vem primeiro)
+_P: dict = {}                              # o perfil em uso (ver _usar)
+_NOME = ""
+_trava = threading.RLock()                 # o monitor e um comando do Telegram não trocam o perfil um do outro
+_unidades: dict[str, tuple] = {}           # nome -> (função, intervalo em min)
+_ultimo_envio: dict[str, float] = {}       # perfil -> relógio monotônico do último lote
 
 
-def _sessao():
-    global _http
-    if _http is None:
-        _http = requests.Session(impersonate="chrome")
-    return _http
+# ── PERFIL ────────────────────────────────────────────────
 
-
-def _get(url: str, **k):
-    r = _sessao().get(url, timeout=30, **k)
-    r.raise_for_status()
-    return r
-
-
-def _limpo(t) -> str:
-    """HTML -> texto de uma linha."""
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(t or "")))).strip()
-
-
-def _num(v) -> float | None:
-    try:
-        v = float(v)
-        return v if v > 0 else None
-    except (TypeError, ValueError):
-        return None
-
-
-def _sal(mn, mx, per="ano", moeda="USD") -> dict | None:
-    mn, mx = _num(mn), _num(mx)
-    if not (mn or mx):
-        return None
-    return {"min": mn or mx, "max": mx or mn, "per": per, "moeda": (moeda or "USD").upper()}
-
-
-def _sal_texto(t: str) -> dict | None:
-    """'$120k - $150k', '$70/hr', 'USD 90,000' no texto livre."""
-    t = t.replace(",", "")
-    if m := re.search(r"\$\s?(\d{2,3}(?:\.\d)?)\s?k(?:\s?[-–to]+\s?\$?\s?(\d{2,3}(?:\.\d)?)\s?k)?", t, re.I):
-        return _sal(float(m[1]) * 1000, float(m[2] or m[1]) * 1000)
-    if m := re.search(r"\$\s?(\d{2,3})(?:\s?[-–]\s?\$?(\d{2,3}))?\s?(?:/\s?(?:h|hr|hour)\b|per hour|an hour)", t, re.I):
-        return _sal(m[1], m[2] or m[1], "hora")
-    return None
-
-
-def _data(v) -> str:
-    """ISO (UTC) a partir de epoch ou ISO com fuso; '' se não der."""
-    try:
-        d = datetime.fromtimestamp(float(v), timezone.utc) if str(v).isdigit() else \
-            datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-        return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()[:19]
-    except (TypeError, ValueError, OverflowError):
-        return ""
-
-
-def _tipo(texto: str, sal: dict | None, dado: str = "") -> str:
-    """'por hora', 'contrato', 'meio período', 'integral' ou '' (não diz)."""
-    d = (dado or "").lower()
-    if sal and sal["per"] in ("hora", "tarefa"):
-        return "por " + sal["per"]
-    for rx, nome in ((r"part[- ]?time|parttime", "meio período"), (r"contract|freelanc|contractor", "contrato"),
-                     (r"full[- ]?time|fulltime|permanent", "integral")):
-        if re.search(rx, d):
-            return nome
-    for rx, nome in ((r"\bfreelanc\w*|\bcontract(or)? (role|position)|\b1099\b", "contrato"),
-                     (r"\bpart[- ]time\b", "meio período"), (r"\bfull[- ]time\b", "integral")):
-        if re.search(rx, texto.lower()):
-            return nome
-    return ""
-
-
-def _vaga(fonte, id_, titulo, empresa, url, local="", sal=None, data="", texto="", local_ok=None, tipo=""):
-    return {"chave": f"{fonte}:{id_}", "fonte": fonte, "titulo": _limpo(titulo)[:140],
-            "empresa": _limpo(empresa)[:60], "url": url, "local": _limpo(local)[:80], "sal": sal,
-            "data": _data(data) if data else "", "texto": _limpo(texto)[:30000], "local_ok": local_ok,
-            "tipo": _tipo(_limpo(texto), sal, tipo)}
-
-
-# ── FONTES (cada uma devolve uma lista de _vaga) ─────────
-
-def mercor() -> list[dict]:
-    t = _get("https://work.mercor.com/explore").text
-    i = t.find('"listings":[')
-    if i < 0:
-        raise ValueError("Mercor: página sem 'listings' (formato novo?)")
-    lista, _ = json.JSONDecoder().raw_decode(t, i + len('"listings":'))
-    out = []
-    for x in lista:
-        if x.get("status") != "active" or x.get("disableApplications") or x.get("isPrivate"):
+def _rx(termos) -> re.Pattern:
+    """Lista de termos do perfil -> regex. Termo simples = palavra ou expressão inteira
+    (o espaço casa com hífen ou nada: "can bus" pega "CAN-bus" e "canbus"); "robot*" =
+    começo de palavra; "re:..." = regex cru. Lista vazia não casa com nada."""
+    partes = []
+    for t in termos or []:
+        t = str(t)
+        if t.startswith("re:"):
+            partes.append(f"(?:{t[3:]})")
             continue
-        ok = all("BRA" not in (x.get(k) or []) for k in ("ineligibleLocation", "ineligibleResidenceLocation")) \
-            and all(not x.get(k) or "BRA" in x[k] for k in ("eligibleLocation", "eligibleResidenceLocation"))
-        # sem restrição no campo: o texto do local decide ("US, Canada and Europe" não serve)
-        ok = (True if any("BRA" in (x.get(k) or []) for k in ("eligibleLocation", "eligibleResidenceLocation"))
-              else None) if ok else False
-        per = {"hourly": "hora", "per-task": "tarefa"}.get(x.get("payRateFrequency"), "ano")
-        out.append(_vaga("mercor", x["listingId"], x.get("title"), x.get("companyName") or "Mercor",
-                         f"https://work.mercor.com/jobs/{x['listingId']}", x.get("location") or "Remote",
-                         _sal(x.get("rateMin"), x.get("rateMax"), per), "", x.get("description"), ok))
-    return out
+        nucleo = r"[\s\-]?".join(re.escape(p) for p in t.rstrip("*").split())
+        partes.append(rf"(?<!\w){nucleo}" + (r"\w*" if t.endswith("*") else r"(?!\w)"))
+    return re.compile("|".join(partes) or r"(?!)", re.I)
 
 
-def remoteok() -> list[dict]:
-    out = []
-    for x in _get("https://remoteok.com/api").json()[1:]:   # [0] = termos de uso
-        out.append(_vaga("remoteok", x.get("id"), x.get("position"), x.get("company"), x.get("url"),
-                         x.get("location"), _sal(x.get("salary_min"), x.get("salary_max")), x.get("date"),
-                         f"{' '.join(x.get('tags') or [])} {x.get('description', '')}"))
-    return out
+@lru_cache(maxsize=8)
+def _rx_de(termos: tuple) -> re.Pattern:
+    return _rx(termos)
 
 
-def remotive() -> list[dict]:
-    out = []
-    for x in _get("https://remotive.com/api/remote-jobs?category=software-dev").json()["jobs"]:
-        out.append(_vaga("remotive", x["id"], x.get("title"), x.get("company_name"), x.get("url"),
-                         x.get("candidate_required_location"), _sal_texto(x.get("salary") or ""),
-                         x.get("publication_date"), f"{' '.join(x.get('tags') or [])} {x.get('description', '')}"))
-    return out
-
-
-def himalayas() -> list[dict]:
-    out, vistos = [], set()
-    for q in ("embedded", "firmware", "robotics", "ai trainer", "portuguese ai trainer", "brazilian portuguese"):
-        for x in _get("https://himalayas.app/jobs/api/search", params={"q": q}).json().get("jobs", []):
-            if x["guid"] in vistos:
-                continue
-            vistos.add(x["guid"])
-            paises, fusos = x.get("locationRestrictions") or [], x.get("timezoneRestrictions") or []
-            ok = (not paises or "Brazil" in paises) and (not fusos or -3 in fusos)
-            per = "hora" if x.get("salaryPeriod") == "hourly" else "ano"
-            onde = ", ".join(paises) if len(paises) <= 4 else f"{len(paises)} países, inclui Brasil" if ok \
-                else f"{len(paises)} países"
-            out.append(_vaga("himalayas", x["guid"], x.get("title"), x.get("companyName"),
-                             x.get("applicationLink") or x["guid"], onde or "Worldwide",
-                             _sal(x.get("minSalary"), x.get("maxSalary"), per, x.get("currency")),
-                             x.get("pubDate"), f"{' '.join(x.get('categories') or [])} {x.get('description', '')}", ok))
-    return out
-
-
-def jobicy() -> list[dict]:
-    out = []
-    for x in _get("https://jobicy.com/api/v2/remote-jobs", params={"count": 100}).json().get("jobs", []):
-        out.append(_vaga("jobicy", x["id"], x.get("jobTitle"), x.get("companyName"), x.get("url"), x.get("jobGeo"),
-                         _sal(x.get("annualSalaryMin"), x.get("annualSalaryMax"), "ano", x.get("salaryCurrency")),
-                         x.get("pubDate"), f"{x.get('jobIndustry')} {x.get('jobDescription', '')}"))
-    return out
-
-
-def wwr() -> list[dict]:
-    out = []
-    for it in re.findall(r"<item>(.*?)</item>", _get("https://weworkremotely.com/remote-jobs.rss").text, re.S):
-        tag = lambda n: _limpo((re.search(rf"<{n}>(.*?)</{n}>", it, re.S) or [None, ""])[1])  # noqa: E731
-        empresa, _, titulo = tag("title").partition(": ")
-        out.append(_vaga("wwr", tag("guid") or tag("link"), titulo or empresa, empresa, tag("link"),
-                         tag("region"), None, _data_rss(tag("pubDate")), f"{tag('skills')} {tag('description')}"))
-    return out
-
-
-def _data_rss(v: str) -> str:
-    from email.utils import parsedate_to_datetime
-    try:
-        return parsedate_to_datetime(v).isoformat()
-    except (TypeError, ValueError):
-        return ""
-
-
-def workingnomads() -> list[dict]:
-    out = []
-    for x in _get("https://www.workingnomads.com/api/exposed_jobs/").json():
-        out.append(_vaga("workingnomads", x["url"], x.get("title"), x.get("company_name"), x["url"],
-                         x.get("location"), None, x.get("pub_date"), f"{x.get('tags')} {x.get('description', '')}"))
-    return out
-
-
-def hn() -> list[dict]:
-    """Comentários de 1º nível do último 'Who is hiring?' e do 'Freelancer?' do mês."""
-    hist = _get("https://hn.algolia.com/api/v1/search_by_date",
-                params={"tags": "story,author_whoishiring", "hitsPerPage": 10}).json()["hits"]
-    out = []
-    for nome in ("who is hiring", "freelancer"):
-        st = next((h for h in hist if nome in h["title"].lower()), None)
-        if not st:
-            continue
-        sid = int(st["objectID"])
-        for c in _get("https://hn.algolia.com/api/v1/search",
-                      params={"tags": f"comment,story_{sid}", "hitsPerPage": 1000}).json()["hits"]:
-            if c.get("parent_id") != sid or not c.get("comment_text"):
-                continue
-            linha1 = _limpo(re.split(r"<p>", c["comment_text"], maxsplit=1)[0])
-            if nome == "freelancer" and not linha1.upper().startswith("SEEKING FREELANCER"):
-                continue                       # o resto é gente se oferecendo
-            if not re.search(r"remote", linha1, re.I):
-                continue
-            # 'Acme | Embedded Eng | REMOTE (US) | $150k': o local fica nos pedaços depois do 1º
-            pedacos = [p.strip() for p in linha1.split("|")]
-            out.append(_vaga("hn", c["objectID"], linha1, pedacos[0],
-                             f"https://news.ycombinator.com/item?id={c['objectID']}",
-                             " ".join(p for p in pedacos if re.search(r"remote", p, re.I)),
-                             _sal_texto(linha1), c.get("created_at"), c["comment_text"]))
-    return out
-
-
-# empresas com página de vagas pública (Greenhouse, Lever, Ashby): embarcados/Linux,
-# robótica, treino de IA e remotas que contratam fora dos EUA. Conferidas em 12/2026;
-# empresa que muda de plataforma só falha (aviso no /vagas)
-EMPRESAS = {
-    "canonical": "gh", "toradex": "gh", "collabora": "lever", "gitlab": "gh", "grafanalabs": "gh",
-    "elastic": "gh", "mongodb": "gh", "chainguard": "gh", "tailscale": "gh", "vercel": "gh", "netlify": "gh",
-    "samsara": "gh", "verkada": "gh", "oura": "gh", "whoop": "ashby", "eightsleep": "ashby",
-    "foxglove": "ashby", "anybotics": "lever", "dexterity": "lever", "polymath": "ashby", "sanctuary": "ashby",
-    "standardbots": "ashby", "serverobotics": "ashby", "physicalintelligence": "ashby", "wayve": "ashby",
-    "1x": "ashby", "skydio": "ashby", "figureai": "gh", "agilityrobotics": "gh", "apptronik": "gh",
-    "formic": "gh", "locusrobotics": "gh", "outrider": "gh", "tenstorrent": "gh",
-    "scaleai": "gh", "snorkelai": "gh", "handshake": "ashby", "invisibletech": "gh", "turing": "gh",
-    "labelbox": "gh", "toloka": "gh", "prolific": "gh", "toptal": "lever", "posthog": "ashby",
-    "supabase": "ashby", "kong": "ashby", "sentry": "ashby", "zapier": "ashby", "terminal": "ashby",
-}
-POR_VEZ = 10                 # empresas por leitura (a fonte roda a cada 15 min: todas em ~1 h 15)
-_fila_empresas: list[str] = []
-
-
-def _remota(*textos) -> bool:
-    return any(re.search(r"remote|remoto|anywhere|worldwide|distributed|home[- ]based", t or "", re.I)
-               for t in textos)
-
-
-def _greenhouse(slug: str) -> list[dict]:
-    out = []
-    for x in _get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs").json()["jobs"]:
-        loc, id_ = (x.get("location") or {}).get("name", ""), f"gh:{slug}:{x['id']}"
-        v = _vaga("empresa", id_, x.get("title"), x.get("company_name") or slug,
-                  x.get("absolute_url"), loc, None, x.get("first_published") or x.get("updated_at"),
-                  local_ok=None if _remota(loc) else False)
-        # descrição só de quem passa no título e no local (a lista sem conteúdo é leve)
-        if avaliar(v)[2] == "":
-            d = _get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{x['id']}").json()
-            texto = html.unescape(d.get("content") or "")
-            v = _vaga("empresa", id_, v["titulo"], v["empresa"], v["url"], loc, _sal_texto(_limpo(texto)),
-                      v["data"], texto, v["local_ok"])
-        out.append(v)
-    return out
-
-
-def _lever(slug: str) -> list[dict]:
-    out = []
-    for x in _get(f"https://api.lever.co/v0/postings/{slug}", params={"mode": "json"}).json():
-        cat = x.get("categories") or {}
-        loc = ", ".join(cat.get("allLocations") or [cat.get("location") or ""])
-        sr = x.get("salaryRange") or {}
-        per = {"per-hour-wage": "hora"}.get(sr.get("interval"), "ano")
-        texto = " ".join([x.get("descriptionPlain") or "", x.get("additionalPlain") or ""]
-                         + [f"{li.get('text')} {_limpo(li.get('content'))}" for li in x.get("lists") or []])
-        out.append(_vaga("empresa", f"lever:{slug}:{x['id']}", x.get("text"), slug, x.get("hostedUrl"), loc,
-                         _sal(sr.get("min"), sr.get("max"), per, sr.get("currency")) if sr else _sal_texto(texto),
-                         x.get("createdAt", 0) // 1000 or "", texto,
-                         None if x.get("workplaceType") == "remote" or _remota(loc) else False,
-                         cat.get("commitment") or ""))
-    return out
-
-
-def _ashby(slug: str) -> list[dict]:
-    out = []
-    for x in _get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}",
-                  params={"includeCompensation": "true"}).json()["jobs"]:
-        if not x.get("isListed", True):
-            continue
-        locs = [x.get("location") or ""] + [s.get("location", "") for s in x.get("secondaryLocations") or []]
-        comp = (x.get("compensation") or {}).get("compensationTierSummary") or ""
-        out.append(_vaga("empresa", f"ashby:{slug}:{x['id']}", x.get("title"), slug, x.get("jobUrl"),
-                         ", ".join(l for l in locs if l), _sal_texto(comp), x.get("publishedAt"),
-                         x.get("descriptionPlain") or "",
-                         None if x.get("isRemote") or x.get("workplaceType") == "Remote" or _remota(*locs) else False,
-                         x.get("employmentType") or ""))
-    return out
-
-
-def empresas() -> list[dict]:
-    """POR_VEZ empresas por leitura, em rodízio."""
-    global _fila_empresas
-    if not _fila_empresas:
-        _fila_empresas = list(EMPRESAS)
-    lote, _fila_empresas = _fila_empresas[:POR_VEZ], _fila_empresas[POR_VEZ:]
-    out = []
-    for slug in lote:
+@contextmanager
+def _usar(nome: str):
+    """Dentro do bloco, o julgamento, as preferências, a fila e o envio são os do perfil `nome`."""
+    global _P, _NOME
+    with _trava:
+        antes = _P, _NOME
+        _P, _NOME = _PERFIS[nome], nome
         try:
-            out += {"gh": _greenhouse, "lever": _lever, "ashby": _ashby}[EMPRESAS[slug]](slug)
-        except Exception as e:             # uma empresa fora não derruba o lote
-            logger.warning(f"vagas: empresa {slug} falhou: {e!r}")
-    return out
+            yield
+        finally:
+            _P, _NOME = antes
 
 
-FONTES = {"mercor": mercor, "remoteok": remoteok, "remotive": remotive, "himalayas": himalayas,
-          "jobicy": jobicy, "wwr": wwr, "workingnomads": workingnomads, "hn": hn, "empresas": empresas}
+def carregar_perfil(d: dict, nome: str = ""):
+    """Compila um perfil (o dict do JSON) e o deixa como o único. Campo inválido =
+    ValueError dizendo qual."""
+    global _PERFIS, _P, _NOME
+    _PERFIS = {nome: _compilar(d, nome)}
+    _P, _NOME = _PERFIS[nome], nome
 
 
-# ── FILTRO ────────────────────────────────────────────────
+def _compilar(d: dict, nome: str = "") -> dict:
+    try:
+        tem, quer = dict(d.get("tem") or {}), dict(d.get("quer") or {})
+        trilhas = {}
+        for nome, t in (d.get("trilhas") or {}).items():
+            trilhas[nome] = {"peso": int(t.get("peso", 2)), "emoji": str(t.get("emoji", "•")),
+                             "titulo": _rx(t.get("titulo")), "tambem": _rx(t.get("tambem")) if t.get("tambem") else None,
+                             "descricao": _rx(t.get("descricao")), "fontes": set(t.get("fontes") or []),
+                             "habilidades": int(t.get("habilidades", 0))}
+        if not trilhas:
+            raise ValueError("sem nenhuma trilha")
+        chat = str(d.get("chat") or "principal")
+        if chat not in ("principal", "imoveis"):
+            raise ValueError(f"chat {chat!r}: use 'principal' ou 'imoveis'")
+        p = {"cru": d, "nome": nome, "chat": chat, "trilhas": trilhas, "tem": tem, "quer": quer,
+             "habilidades": [(nome, _rx(termos)) for nome, termos in (d.get("habilidades") or {}).items()],
+             "genericas": set(d.get("habilidades_genericas") or []),
+             "recusa": _rx(d.get("recusa_titulo")), "mora": _rx(tem.get("mora")),
+             "idiomas": {str(i).lower() for i in tem.get("idiomas") or []},
+             "equipamento": {str(e).lower() for e in tem.get("equipamento") or []}}
+    except (re.error, TypeError, AttributeError) as e:
+        raise ValueError(f"perfil inválido: {e}") from e
+    return p
+
+
+def _assinatura() -> str:
+    """Muda quando o perfil, uma preferência que entra no julgamento ou uma regra do
+    motor muda: é o sinal para julgar de novo o que ainda não foi enviado."""
+    prefs = {k: pref(k) for k in ("piso_hora", "piso_ano", "piso_projeto", "so_flexivel", "ingles", "sem", "mudas")}
+    cru = json.dumps([VERSAO_REGRAS, _P.get("cru"), prefs], sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.md5(cru.encode()).hexdigest()
+
+
+# ── FATOS (o que a vaga exige, lido da descrição linha a linha) ──
+
+_DESEJAVEL = re.compile(r"\bideal|preferr|nice[- ]to[- ]have|\bbonus|\ba plus\b|\bpluses\b|desirable|desired|"
+                        r"preferably|good to have|would be (?:great|nice|a plus)|not required|optional|"
+                        r"advantage|desejáve|diferencia", re.I)
+_SECAO = re.compile(r"require|must[- ]have|minimum|qualification|what you(?:'|’)?ll (?:bring|need|do)|"
+                    r"what we(?:'|’)?re looking for|who you are|about you|your profile|responsibilit|"
+                    r"the role|about the|requisito|você", re.I)
+
+
+def _linhas(texto: str):
+    """(linha, é desejável?): 'desejável' vale da linha-título de seção ("Preferred",
+    "Nice to have", "Ideal qualifications") até o próximo título, ou na própria linha."""
+    desej = False
+    for linha in texto.split("\n"):
+        titulo = len(linha.split()) <= 8 and not linha.rstrip().endswith((".", ";", ","))
+        if titulo and _DESEJAVEL.search(linha):
+            desej = True
+        elif titulo and _SECAO.search(linha):
+            desej = False
+        yield linha, desej or bool(_DESEJAVEL.search(linha))
+
+
+_ANOS = re.compile(r"(?<![\d.$,])(\d{1,2})\s*(\+)?\s*(?:(?:-|–|to)\s*\d{1,2}\s*\+?\s*)?(or more\s+)?"
+                   r"(?:years?|yrs?|anos)\b(?!['’]?\s*(?:old|ago))", re.I)
+_ANOS_EXP = re.compile(r"experienc|experiênc|background|expertise|track record|hands-on|professional|commercial|"
+                       r"industry|working|worked|managing|leading|building|developing|programming|designing|"
+                       r"writing|shipping|operating|supporting|testing|practice", re.I)
+_ANOS_NAO = re.compile(r"vest|been with|stays?\b|tenure|founded|in business|anniversar|warranty|history|"
+                       r"over the (?:last|past|next)|(?:last|past|next|first|every|within|for over) \d", re.I)
+
+
+def anos(texto: str) -> tuple[int, int]:
+    """(anos de experiência exigidos, anos só desejáveis): o maior de cada. Numa faixa
+    ("2–4 years") vale o começo. "N+ years" e "at least N years" contam sempre; "N years"
+    solto só em linha que fala de experiência; tempo de casa, vesting etc. não contam."""
+    exig = des = 0
+    for linha, desej in _linhas(texto):
+        for m in _ANOS.finditer(linha):
+            n = int(m[1])
+            if n > 20 or _ANOS_NAO.search(linha[max(0, m.start() - 40):m.end() + 25]):
+                continue
+            if not (m[2] or m[3] or _ANOS_EXP.search(linha)
+                    or re.search(r"(?:at least|minimum(?: of)?|min\.?|mínimo de)\s*$", linha[:m.start()], re.I)):
+                continue
+            if desej:
+                des = max(des, n)
+            else:
+                exig = max(exig, n)
+    return exig, des
+
+
+_GRAU = re.compile(r"\bbachelor|\bmaster(?:['’]s|s)?\s+(?:degree|of|in|or)\b|\bmaster['’]s\b|\bmsc\b|\bbsc\b|"
+                   r"\bb\.s\.|\bm\.s\.|\bbs/ms\b|\bbs or ms\b|\bdegree\b|\bph\.?d\b|\bdoctora|\bundergraduate\b|"
+                   r"\bpostgrad|\bgraduação\b|\bensino superior\b|\bformação superior\b", re.I)
+_GRAU_NAO = re.compile(r"degrees? of|high degree|some degree|\d+[- ]degree|degree of freedom", re.I)
+_GRAU_EQUIV = re.compile(r"equivalent|or (?:a )?compelling|or similar|or relevant|or comparable|in lieu|probably|"
+                         r"different route|alternative path|not a (?:must|requirement)|"
+                         r"or \d\+? years|self[- ]taught|not required|no degree|ou experiência", re.I)
+_POS = re.compile(r"\bph\.?d\b|doctora|postgrad|\bmaster", re.I)
+_GRADUACAO = re.compile(r"bachelor|\bbsc?\b|\bb\.s\.|undergraduate|graduação", re.I)
+_ESTUDANTE = re.compile(r"currently (?:enrolled|pursuing|studying)|\bstudents?\b|recent graduate|final[- ]year|"
+                        r"penultimate|cursando|estudante", re.I)
+_ORDEM_GRAU = ("", "desejavel", "estudante", "exigido", "pos")
+
+
+def diploma(texto: str) -> str:
+    """'' | 'desejavel' | 'estudante' (pede quem ainda cursa a graduação) | 'exigido'
+    (graduação completa) | 'pos' (mestrado/doutorado exigido). Vale o mais forte."""
+    achado = ""
+    for linha, desej in _linhas(texto):
+        if not _GRAU.search(linha) or _GRAU_NAO.search(linha):
+            continue
+        pos = bool(_POS.search(linha)) and not _GRADUACAO.search(linha)
+        if desej or _GRAU_EQUIV.search(linha):
+            v = "desejavel"
+        elif _ESTUDANTE.search(linha):
+            v = "pos" if pos else "estudante"
+        else:
+            v = "pos" if pos else "exigido"
+        if _ORDEM_GRAU.index(v) > _ORDEM_GRAU.index(achado):
+            achado = v
+    return achado
+
+
+NIVEIS = ("", "basico", "intermediario", "fluente", "nativo")
+_INGLES = (("nativo", re.compile(r"native|bilingual|mother tongue|\bc2\b")),
+           ("fluente", re.compile(r"fluen|advanced|proficien|excellent|strong|professional|\bc1\b|business[- ]level|"
+                                  r"high level|impeccable|exceptional|outstanding|avançado")),
+           ("intermediario", re.compile(r"\bb1\b|\bb2\b|intermedi|good|solid|working|conversational|upper|"
+                                        r"comfortable|competent|effective|clear|able to communicate")),
+           ("basico", re.compile(r"read|google translate|instructions|basic|básico")))
+
+
+def ingles(texto: str) -> str:
+    """O maior nível de inglês que a vaga pede: '' (não diz) | basico | intermediario |
+    fluente | nativo. Lê só o que está perto da palavra "English"."""
+    achado = ""
+    for linha in texto.split("\n"):
+        for m in re.finditer(r"\benglish\b|\binglês\b", linha, re.I):
+            perto = linha[max(0, m.start() - 90):m.end() + 60].lower()
+            if re.search(r"english (?:classes|lessons|courses|training)|other than english|non-english|aulas de inglês", perto):
+                continue
+            v = "fluente" if "in addition to english" in perto else \
+                next((n for n, rx in _INGLES if rx.search(perto)), "")
+            if NIVEIS.index(v) > NIVEIS.index(achado):
+                achado = v
+    return achado
+
+
+_SENIORIDADE = (("lideranca", re.compile(r"\bstaff\b|principal|\blead\b|\bhead\b|director|\bvp\b|vice president|"
+                                         r"manager|architect|\bchief\b|distinguished|\bfellow\b|gerente|diretor")),
+                ("senior", re.compile(r"\bsenior\b|\bsr\.?\b|sênior|\biii\b|\biv\b")),
+                ("junior", re.compile(r"junior|júnior|\bjr\.?\b|graduate|associate|entry[- ]level|trainee|"
+                                      r"\bintern\b|internship|estági|apprentice|early career|new grad")),
+                ("pleno", re.compile(r"mid[- ]level|\bmid\b|\bpleno\b|\bii\b|intermediate")))
+
+
+def senioridade(titulo: str) -> str:
+    """'' | junior | pleno | senior | lideranca, pelo título."""
+    t = titulo.lower()
+    return next((n for n, rx in _SENIORIDADE if rx.search(t)), "")
+
+
+_LUGAR = (r"u\.?s\.?a?\.?|united states|uk|united kingdom|britain|eu|european union|europe|eea|emea|canada|"
+          r"north america|australia|new zealand|germany|france|spain|portugal|italy|netherlands|poland|ireland|"
+          r"sweden|switzerland|india|philippines|singapore|japan|china|mexico|argentina|colombia|chile|israel|"
+          r"turkey|nigeria|kenya|south africa|egypt|pakistan|ukraine|romania|apac|asia|brazil|brasil|latam|"
+          r"latin america|south america")
+_SO_LA = re.compile(
+    rf"(?:authori[sz]ed|authori[sz]ation|eligible|eligibility|legally (?:able|permitted|allowed)|right|permission)"
+    rf" to work in (?:the )?(?P<a>{_LUGAR})\b|"
+    rf"\b(?:must|need to|should|required to) (?:be |currently )?(?:located|based|reside|residing|live|living|resident)"
+    rf"(?: and work)? in (?:the )?(?P<b>{_LUGAR})\b|"
+    rf"(?<![\w-])(?P<c>{_LUGAR})[- ](?:based|residents?|citizens?)\b(?! (?:company|startup|team|client|customer|firm))|"
+    rf"\b(?:only|exclusively) (?:open|available|hiring|considering|accepting)[^.\n]{{0,40}}\b(?:in|from|within) "
+    rf"(?:the )?(?P<d>{_LUGAR})\b|"
+    rf"\b(?:located|based|residing|live) in (?:the )?(?P<e>{_LUGAR})\b[^.\n]{{0,30}}\b(?:only|required|is required|a must)\b|"
+    rf"\bwork authori[sz]ation (?:in|for) (?:the )?(?P<f>{_LUGAR})\b|"
+    rf"\b(?P<g>u\.?s\.?) (?:work authori[sz]ation|citizen(?:ship)?|persons?\b)", re.I)
+_HABILITACAO = re.compile(r"security clearance|\bclearance\b|\bitar\b|green card|\bts/sci\b|public trust", re.I)
+
+
+def lugares_exigidos(texto: str) -> list[str]:
+    """Onde a vaga diz que é preciso morar ou ter autorização de trabalho (em minúsculas),
+    mais 'clearance' quando pede habilitação de segurança/cidadania."""
+    achados = []
+    for linha in texto.split("\n"):
+        for m in _SO_LA.finditer(linha):
+            lugar = next(g for g in m.groups() if g).lower().strip(". ")
+            if lugar not in achados:
+                achados.append(lugar)
+        if _HABILITACAO.search(linha) and "clearance" not in achados:
+            achados.append("clearance")
+    return achados
+
+
+_EQUIPAMENTO = (
+    ("mac", re.compile(r"must (?:own|have)(?: access to)? an? (?:apple )?mac|own a macbook|must own macbook|"
+                       r"macbook (?:is )?required|requires? an? mac|macos (?:device|machine|computer) (?:is )?required|"
+                       r"apple silicon (?:mac )?(?:is )?required", re.I)),
+    ("windows", re.compile(r"windows (?:pc|machine|computer|device|laptop) (?:is )?required|must (?:own|have) a windows", re.I)),
+    ("tela grande", re.compile(r"more than 2\.5 megapixels|(?:qhd|1440p|4k) (?:monitor|display) (?:is )?required|"
+                               r"dual[- ]monitor (?:setup )?(?:is )?required", re.I)),
+    ("iphone", re.compile(r"must (?:own|have) an iphone|iphone (?:is )?required", re.I)),
+)
+_EQUIP_TITULO = (("mac", re.compile(r"\bmacos\b|\bmacbook\b|\bon mac\b", re.I)),
+                 ("windows", re.compile(r"\bon windows\b", re.I)))
+
+
+def equipamento(titulo: str, texto: str) -> list[str]:
+    """Equipamento que a vaga exige do candidato: mac, windows, tela grande, iphone."""
+    return [n for n, rx in _EQUIP_TITULO if rx.search(titulo)] + \
+           [n for n, rx in _EQUIPAMENTO if rx.search(texto) and not any(n == t for t, r in _EQUIP_TITULO if r.search(titulo))]
+
+
+_LINGUAS = ("spanish|german|french|italian|dutch|polish|japanese|korean|chinese|mandarin|cantonese|arabic|hindi|"
+            "turkish|russian|swedish|danish|norwegian|finnish|hebrew|greek|czech|hungarian|romanian|ukrainian|thai|"
+            "vietnamese|indonesian|malay|tagalog|filipino|bengali|urdu|persian|farsi|swahili|portuguese|"
+            "pashto|oromo|amharic|somali|yoruba|igbo|hausa|zulu|xhosa|tamil|telugu|marathi|gujarati|punjabi|kannada|"
+            "malayalam|nepali|sinhala|burmese|khmer|lao|mongolian|kazakh|uzbek|azerbaijani|georgian|armenian|albanian|"
+            "serbian|croatian|bosnian|slovak|slovenian|bulgarian|lithuanian|latvian|estonian|icelandic|catalan|basque|"
+            "galician|maori|haitian|creole|tigrinya|kinyarwanda|cebuano|javanese|"
+            "français|francês|francesa|espanhol|alemão|alemã|italiano|japonês|chinês|mandarim|russo|árabe")
+_LINGUA_EXIGIDA = re.compile(
+    rf"\b(?:native|fluent|fluency|proficien\w+|bilingual)\s+(?:level\s+)?(?:in\s+|of\s+)?(?:both\s+)?(?:english\s*(?:and|&|,|/)\s*)?"
+    rf"(?P<a>{_LINGUAS})\b|"
+    rf"\b(?P<b>{_LINGUAS})\s*(?:\((?:native|fluent|c1|c2)[^)]*\)|native|fluency|speakers?\b|speaking\b|"
+    rf"language (?:skills|proficiency) (?:is |are )?required)", re.I)
+_LINGUA_PT = {"français": "french", "francês": "french", "francesa": "french", "espanhol": "spanish",
+              "alemão": "german", "alemã": "german", "italiano": "italian", "japonês": "japanese", "chinês": "chinese",
+              "mandarim": "chinese", "russo": "russian", "árabe": "arabic"}
+_LINGUA_TITULO = re.compile(rf"\b(?P<a>{_LINGUAS})\b", re.I)
+
+
+def idiomas(titulo: str, texto: str) -> set[str]:
+    """Idiomas (fora o inglês) que a vaga exige em nível fluente/nativo, ou que estão no
+    título (vaga de idioma). Linha de "desejável" não conta."""
+    achados = {_LINGUA_PT.get(m["a"].lower(), m["a"].lower()) for m in _LINGUA_TITULO.finditer(titulo)}
+    for linha, desej in _linhas(texto):
+        if not desej:
+            achados |= {_LINGUA_PT.get(l := (m["a"] or m["b"]).lower(), l) for m in _LINGUA_EXIGIDA.finditer(linha)}
+    return achados
+
+
+_CADASTRO = re.compile(r"talent network|talent pool|talent community|standing listing|not a specific job opening|"
+                       r"general application|future opportunities|expression of interest|banco de talentos", re.I)
+
+
+# ── JULGAMENTO ────────────────────────────────────────────
+
+_MUNDO = re.compile(r"worldwide|anywhere|global|international|any location|any country|\bearth\b|everywhere|"
+                    r"qualquer lugar|todo o mundo", re.I)
+_SO_REMOTO = re.compile(r"remote|remoto|fully|100%|\ball\b|work from home|wfh|home[- ]based|\bor\b|\band\b|"
+                        r"first|only|job|position|[()/,;|&+\-.:\s]", re.I)
+
 
 def local_aceita(v: dict) -> bool | None:
-    """True = aceita quem mora no Brasil, False = não, None = não diz."""
+    """True = aceita quem mora onde o dono mora; False = não; None = não diz."""
     if v["local_ok"] is not None:
         return v["local_ok"]
-    loc = v["local"].lower()
-    if re.search(ACEITA_LOCAL, loc):
+    loc = v["local"]
+    if _MUNDO.search(loc) or _P["mora"].search(loc):
         return True
-    return None if not re.sub(SO_REMOTO, "", loc) else False
+    return None if not _SO_REMOTO.sub("", loc) else False
 
 
-def _usd(sal: dict) -> bool:
-    return sal["moeda"] in ("USD", "EUR", "GBP", "CHF", "CAD", "AUD")
+def _trilhas(v: dict) -> list[str]:
+    titulo, achadas = v["titulo"], []
+    for nome, t in _P["trilhas"].items():
+        if t["fontes"] and v["fonte"] not in t["fontes"]:
+            continue
+        if t["titulo"].search(titulo) and (not t["tambem"] or t["tambem"].search(titulo)):
+            achadas.append(nome)
+    if not achadas and v["texto"]:     # título neutro, mas a descrição cita o que é a cara do dono
+        achadas = [n for n, t in _P["trilhas"].items()
+                   if not t["fontes"] and t["descricao"].search(v["texto"])][:1]
+    return achadas
 
 
-def avaliar(v: dict) -> tuple[list[str], int, str]:
-    """(trilhas, nota, motivo de recusa ou '')."""
-    t = v["titulo"].lower()
-    if re.search(RECUSA_TITULO, t):
-        return [], 0, "cargo"
-    trilhas = [n for n, (_, rx) in TRILHAS.items() if re.search(rx, t)]
-    if re.search(PTBR, t) and re.search(PTBR_TECNICA, t):
-        trilhas.insert(0, "ptbr")
-    if re.search(r"macos|macbook|\bmac\b", t):
-        return trilhas, 0, "pede MacBook"
-    if not trilhas and v["fonte"] == "mercor" and re.search(MERCOR_TECNICA, t):
-        trilhas = ["ia"]
-    if not trilhas and re.search(FORTE_NA_DESCRICAO, v["texto"].lower()):
-        trilhas = ["embarcado"]
+def triagem(v: dict) -> tuple[list[str], str]:
+    """O que dá para decidir só com o título e o local: (trilhas, motivo de recusa).
+    É também o que decide se vale buscar a descrição nas fontes que a cobram à parte."""
+    titulo = v["titulo"]
+    if _P["recusa"].search(titulo):
+        return [], "cargo fora do perfil"
+    nivel = senioridade(titulo)
+    maximo = _P["tem"].get("senioridade_max", "pleno")
+    if nivel == "lideranca" or (nivel == "senior" and maximo != "senior"):
+        return [], "cargo sênior/liderança"
+    if (alvo := pref("sem")) and _rx_de(tuple(alvo)).search(titulo):
+        return [], "palavra bloqueada"
+    if v["empresa"].lower() in {m.lower() for m in pref("mudas") or []}:
+        return [], "empresa silenciada"
+    trilhas = _trilhas(v)
     if not trilhas:
-        return [], 0, "fora do perfil"
-    loc = local_aceita(v)
-    if loc is False:
-        return trilhas, 0, "local"
-    s = v["sal"]
-    if s and _usd(s) and ((s["per"] == "ano" and s["max"] < MIN_ANO_USD)
-                          or (s["per"] == "hora" and s["max"] < MIN_HORA_USD)):
-        return trilhas, 0, "salário"
-    texto = f"{v['titulo']} {v['texto']}".lower()
-    if falta := next((nome for rx, nome in REQUISITO if re.search(rx, texto)), ""):
-        return trilhas, 0, f"pede {falta}"
-    if v["data"] and v["fonte"] not in ("mercor", "empresa"):   # na página da empresa, listada = aberta
+        return [], "fora das trilhas"
+    if local_aceita(v) is False:
+        return trilhas, "local"
+    return trilhas, ""
+
+
+def _piso(s: dict | None) -> float | None:
+    """O mínimo que o dono aceita na unidade do pagamento da vaga (None = não dá p/ comparar)."""
+    if not s or s["moeda"] not in MOEDA_FORTE:
+        return None
+    return {"hora": pref("piso_hora"), "ano": pref("piso_ano"), "mes": (pref("piso_ano") or 0) / 12,
+            "projeto": pref("piso_projeto")}.get(s["per"]) or None
+
+
+def avaliar(v: dict) -> dict:
+    """{'trilhas', 'nota', 'motivo', 'pros', 'avisos'}; motivo '' = aprovada."""
+    trilhas, motivo = triagem(v)
+    r = {"trilhas": trilhas, "nota": 0, "motivo": motivo, "pros": [], "avisos": []}
+    if motivo:
+        return r
+    tem, pros, avisos = _P["tem"], r["pros"], r["avisos"]
+    titulo, texto, s = v["titulo"], v["texto"], v["sal"]
+    inteiro = f"{titulo}\n{texto}"
+
+    def fora(porque: str) -> dict:
+        r["motivo"] = porque
+        return r
+
+    # trilha genérica (marcada no perfil com "habilidades": N) só vale se a vaga citar
+    # N habilidades do dono: "Backend Engineer" bem pago não é vaga para ele
+    habs = [nome for nome, rx in _P["habilidades"] if rx.search(inteiro)]
+    proprias = [h for h in habs if h not in _P["genericas"]]     # "Python", "Linux" toda vaga cita
+    trilhas[:] = [n for n in trilhas if len(proprias) >= _P["trilhas"][n]["habilidades"]]
+    if not trilhas:
+        return fora("pouca aderência às habilidades")
+    piso = _piso(s)
+    if piso and s["max"] < piso:
+        return fora("paga pouco")
+    nivel = senioridade(titulo)
+    exig, des = anos(texto)
+    if exig > int(tem.get("anos", 99)):
+        return fora(f"pede {exig}+ anos")
+    grau = diploma(texto)
+    if grau == "pos" and not tem.get("pos"):
+        return fora("pede pós-graduação")
+    if grau == "exigido" and not tem.get("diploma"):
+        return fora("pede diploma")
+    if grau == "estudante" and not (tem.get("cursando") or tem.get("diploma")):
+        return fora("pede estudante de graduação")
+    pedido = NIVEIS.index(ingles(texto))
+    tenho = NIVEIS.index(pref("ingles") if pref("ingles") in NIVEIS else "fluente")
+    if pedido - tenho >= 2 or (NIVEIS[pedido] == "nativo" and tenho < pedido):    # nativo não se improvisa
+        return fora(f"pede inglês {NIVEIS[pedido]}")
+    for lugar in lugares_exigidos(texto):
+        if lugar == "clearance":
+            return fora("pede habilitação de segurança/cidadania")
+        if not _P["mora"].search(lugar):
+            return fora(f"só para quem mora/trabalha em: {lugar}")
+    if falta := [e for e in equipamento(titulo, texto) if e not in _P["equipamento"]]:
+        return fora(f"pede {falta[0]}")
+    if falta := sorted(idiomas(titulo, texto) - _P["idiomas"]):
+        return fora(f"pede {falta[0]}")
+    propostas = int(v["extra"].get("propostas") or 0)
+    if propostas >= MUITAS_PROPOSTAS:
+        return fora("freela disputado demais")
+    flexivel = v["tipo"] in ("por hora", "por tarefa", "projeto", "contrato", "meio período", "estágio")
+    if pref("so_flexivel") and v["tipo"] == "integral":
+        return fora("tempo integral")
+    if v["data"] and v["fonte"] not in SEM_IDADE:
         idade = datetime.now(timezone.utc) - datetime.fromisoformat(v["data"]).replace(tzinfo=timezone.utc)
-        if idade.days > IDADE_MAX_DIAS:
-            return trilhas, 0, "antiga"
-    nota = max(TRILHAS[n][0] for n in trilhas) + len(trilhas) - 1 + (1 if loc else 0)
-    if s and _usd(s):                      # salário declarado e acima do piso vale muito
-        nota += 2 + ((s["per"] == "hora" and s["max"] >= 60) or (s["per"] == "ano" and s["max"] >= 120_000))
-    if re.search(r"portuguese|português|brazilian", texto):
-        nota += 1                          # português é vantagem dele
-    if re.search(r"junior|\bjr\b|graduate|associate|entry[- ]level|mid[- ]level|\bmid\b", v["titulo"].lower()):
-        nota += 1                          # vaga que ele consegue de fato
-    if nota < NOTA_MIN:
-        return trilhas, nota, "nota baixa"
-    return trilhas, nota, ""
+        if idade.days > int(_P["quer"].get("idade_max_dias", 21)):
+            return fora("antiga")
+
+    # a nota, com os motivos que vão no cartão
+    nota = max(_P["trilhas"][n]["peso"] for n in trilhas) + (len(trilhas) > 1)
+    if habs:
+        nota += 2 if len(proprias) >= 3 else 1 if proprias else 0
+        pros.append("bate: " + ", ".join((proprias + [h for h in habs if h not in proprias])[:5]))
+    if local_aceita(v):
+        nota += 1
+        if "propostas" not in v["extra"]:      # em freela por projeto isso é óbvio
+            pros.append("aceita o seu país")
+    if piso:
+        largo = s["per"] == "hora" and s["min"] < piso / 2      # "$6–65/h conforme o país": o teto não é promessa
+        nota += 1 if largo else 2 + (s["max"] >= 2 * piso)
+        if largo:
+            avisos.append("faixa de pagamento larga: o valor depende do país/da avaliação")
+    elif s and s["moeda"] not in MOEDA_FORTE:
+        avisos.append(f"paga em {s['moeda']}")
+    if "portuguese" in idiomas(titulo, texto) or re.search(r"portugu[eê]s|brazilian|pt-br", inteiro, re.I):
+        nota += 1
+        pros.append("pede português")
+    if nivel == "junior":
+        nota += 1
+        pros.append("vaga de entrada")
+    if flexivel:
+        nota += 1
+    if exig and exig >= int(tem.get("anos", 99)):
+        avisos.append(f"pede {exig}+ anos de experiência")
+    elif des > int(tem.get("anos", 99)):
+        avisos.append(f"prefere {des}+ anos de experiência")
+    if grau == "desejavel" and not tem.get("diploma"):
+        avisos.append("diploma é desejável")
+    if grau == "estudante":
+        pros.append("para quem ainda estuda")
+    if pedido - tenho == 1:
+        nota -= 1
+        avisos.append(f"pede inglês {NIVEIS[pedido]}")
+    if "propostas" in v["extra"]:          # freela: quanto mais proposta, menor a chance
+        if propostas >= 20:
+            nota -= 1
+            avisos.append(f"{propostas} propostas já enviadas")
+        else:
+            pros.append(f"só {propostas} proposta(s) até agora" if propostas else "nenhuma proposta ainda")
+    if v["extra"].get("idioma") == "pt":
+        nota += 1
+        pros.append("cliente fala português")
+    elif v["extra"].get("idioma") == "es":
+        avisos.append("cliente fala espanhol")
+    if _CADASTRO.search(inteiro):
+        nota -= 1
+        avisos.append("cadastro permanente: chamam quando aparece projeto")
+    r["nota"] = nota
+    if nota < int(_P["quer"].get("nota_min", 4)):
+        return fora("nota baixa")
+    return r
 
 
 # ── BANCO ─────────────────────────────────────────────────
 
+_COLUNAS = (("tipo", "TEXT"), ("pros", "TEXT"), ("avisos", "TEXT"), ("par", "TEXT"), ("cod", "TEXT"),
+            ("acao", "TEXT"), ("enviada_em", "REAL"), ("perfil", "TEXT DEFAULT ''"))
+
+
 def init():
-    global _ativo
-    if os.getenv("VAGAS_DESLIGADO"):        # testes e quem não quer o recurso
+    """Liga o módulo: tabelas, perfil, unidades de leitura. Sem perfil (ou com
+    VAGAS_DESLIGADO no ambiente) fica desligado, e o resto do bot segue igual."""
+    global _ativo, _unidades, _PERFIS, _P, _NOME
+    _ativo = False
+    if os.getenv("VAGAS_DESLIGADO"):
         return
+    if not PERFIL_ARQ.exists():
+        logger.info(f"vagas: sem {PERFIL_ARQ.name} em data/ — módulo desligado (modelo: vagas_perfil.exemplo.json)")
+        return
+    perfis = {}
+    for arq in [PERFIL_ARQ] + sorted(PERFIL_ARQ.parent.glob(PERFIL_ARQ.stem + "_*.json")):
+        nome = arq.stem[len(PERFIL_ARQ.stem) + 1:]
+        try:
+            p = _compilar(json.loads(arq.read_text(encoding="utf-8")), nome)
+        except ValueError as e:                # JSON quebrado também é ValueError
+            logger.error(f"vagas: {arq.name}: {e} — " + ("módulo desligado" if not nome else "perfil ignorado"))
+            if not nome:
+                return
+            continue
+        if p["chat"] == "imoveis" and not telegram._separado():
+            logger.error(f"vagas: {arq.name} quer o chat dos imóveis, mas TELEGRAM_CHAT_ID_IMOVEIS não está "
+                         "configurado — perfil ignorado")
+            continue
+        perfis[nome] = p
+    _PERFIS = perfis
+    _P, _NOME = perfis[""], ""
+    criar_tabelas()
+    _unidades = _montar_unidades()
+    _ativo = True
+    for nome in _PERFIS:
+        with _usar(nome):
+            _rejulgar_se_mudou()
+    logger.info(f"vagas: ligado — {len(_unidades)} unidades de leitura, perfis: "
+                + ", ".join(n or "principal" for n in _PERFIS) + (", bot próprio" if TOKEN and CHAT_ID else ""))
+
+
+def _montar_unidades() -> dict[str, tuple]:
+    """As fontes do perfil principal, as empresas de todos e, de cada outro perfil, as
+    buscas próprias (himalayas@nome, freelancer@nome, workana@nome). Tudo o que é lido
+    passa por todos os perfis."""
+    def interessa(v):
+        for nome in _PERFIS:
+            with _usar(nome):
+                if triagem(v)[1] == "":
+                    return True
+        return False
+    principal = dict(_PERFIS[""]["cru"])
+    principal["empresas"] = {}
+    for p in _PERFIS.values():
+        principal["empresas"].update(p["cru"].get("empresas") or {})
+    u = fontes.unidades(principal, interessa)
+    for nome, p in _PERFIS.items():
+        buscas = p["cru"].get("buscas") or {}
+        if not nome or not buscas:
+            continue
+        extra = fontes.unidades({"buscas": buscas}, interessa)
+        u.update({f"{un}@{nome}": extra[un] for un in ("himalayas", "freelancer", "workana") if buscas.get(un) and un in extra})
+    return u
+
+
+def criar_tabelas():
     with db.get_conn() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS vagas (
@@ -477,168 +612,617 @@ def init():
             salario   TEXT,                       -- JSON {min,max,per,moeda} ou NULL
             trilhas   TEXT,                       -- JSON
             nota      INTEGER DEFAULT 0,
-            motivo    TEXT,                       -- '' = no perfil
+            motivo    TEXT,                       -- '' = aprovada
             publicada TEXT,
-            visto_em  REAL,
+            visto_em  REAL,                       -- última vez que a fonte a listou
             estado    INTEGER DEFAULT 0,          -- 0 fora, 1 a enviar, 2 enviada
-            tipo      TEXT                        -- por hora / contrato / meio período / integral
+            tipo      TEXT,                       -- por hora / projeto / contrato / meio período / integral...
+            pros      TEXT, avisos TEXT,          -- JSON: os motivos da nota (vão no cartão)
+            par       TEXT,                       -- empresa|título normalizados: a mesma vaga em outra fonte
+            cod       TEXT,                       -- id curto dos botões
+            acao      TEXT,                       -- aplicada / descartada (botões)
+            enviada_em REAL
         );
+        CREATE TABLE IF NOT EXISTS vagas_fontes (
+            nome TEXT PRIMARY KEY, proxima REAL, ultima REAL, lidas INTEGER, boas INTEGER,
+            falhas INTEGER DEFAULT 0, erro TEXT
+        );
+        CREATE TABLE IF NOT EXISTS vagas_pref (chave TEXT PRIMARY KEY, valor TEXT);
         """)
-        if "tipo" not in {r[1] for r in c.execute("PRAGMA table_info(vagas)")}:
-            c.execute("ALTER TABLE vagas ADD COLUMN tipo TEXT")
-        c.execute("DELETE FROM vagas WHERE visto_em < ?", (time.time() - GUARDA_DIAS * 86400,))
-        # o que não foi enviado é relido e julgado de novo: regra nova vale p/ tudo que não saiu
-        c.execute("DELETE FROM vagas WHERE estado != 2")
-    _ativo = True
+        tem = {r[1] for r in c.execute("PRAGMA table_info(vagas)")}
+        for col, tipo in _COLUNAS:            # tabela criada por versão anterior
+            if col not in tem:
+                c.execute(f"ALTER TABLE vagas ADD COLUMN {col} {tipo}")
+        c.executescript("CREATE INDEX IF NOT EXISTS vagas_par ON vagas(par);"
+                        "CREATE INDEX IF NOT EXISTS vagas_cod ON vagas(cod);"
+                        "CREATE INDEX IF NOT EXISTS vagas_perfil ON vagas(perfil, estado);")
+        agora = time.time()
+        c.execute("DELETE FROM vagas WHERE (estado != 2 AND visto_em < ?) OR visto_em < ?",
+                  (agora - GUARDA_FORA * 86400, agora - GUARDA_ENVIADA * 86400))
+    _ler_prefs()
 
 
-def gravar(vagas: list[dict]) -> int:
-    """Grava as inéditas; devolve quantas entraram no perfil."""
-    novas = 0
+def _linhas_sql(q, *a) -> list[dict]:
     with db.get_conn() as c:
-        conhecidas = {r[0] for r in c.execute("SELECT chave FROM vagas")}
-        for v in vagas:
-            if v["chave"] in conhecidas:
+        return [dict(r) for r in c.execute(q, a).fetchall()]
+
+
+def _par(v: dict) -> str:
+    n = lambda t: re.sub(r"[^a-z0-9]+", " ", t.lower()).strip()  # noqa: E731
+    return f"{n(v['empresa'])}|{n(v['titulo'])}"
+
+
+def _cod(chave: str) -> str:
+    return hashlib.md5(chave.encode()).hexdigest()[:10]
+
+
+def _ch(chave: str) -> str:
+    """A chave da vaga no banco: a da fonte no perfil principal, 'nome|fonte:id' nos outros."""
+    return f"{_NOME}|{chave}" if _NOME else chave
+
+
+def gravar(fichas: list[dict]) -> int:
+    """Passa as fichas por todos os perfis (ver _gravar). Devolve quantas foram aprovadas."""
+    boas = 0
+    for nome in _PERFIS:
+        with _usar(nome):
+            boas += _gravar(fichas)
+    return boas
+
+
+def _gravar(fichas: list[dict]) -> int:
+    """No perfil em uso: marca como vistas as que já conhece e julga e grava as inéditas.
+    A mesma vaga (empresa + título) já enviada ou na fila por outra fonte, ou relistada
+    com outro id, entra como 'repetida' e não sai de novo."""
+    agora, boas = time.time(), 0
+    with db.get_conn() as c:
+        conhecidas = {r[0] for r in c.execute("SELECT chave FROM vagas WHERE perfil=?", (_NOME,))}
+        c.executemany("UPDATE vagas SET visto_em=? WHERE chave=?",
+                      [(agora, _ch(v["chave"])) for v in fichas if _ch(v["chave"]) in conhecidas])
+        for v in fichas:
+            chave = _ch(v["chave"])
+            if chave in conhecidas:
                 continue
-            conhecidas.add(v["chave"])
-            trilhas, nota, motivo = avaliar(v)
-            novas += not motivo
-            c.execute("INSERT INTO vagas (chave, fonte, titulo, empresa, local, url, salario, trilhas, nota, "
-                      "motivo, publicada, visto_em, estado, tipo) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                      (v["chave"], v["fonte"], v["titulo"], v["empresa"], v["local"], v["url"],
-                       json.dumps(v["sal"]) if v["sal"] else None, json.dumps(trilhas), nota, motivo,
-                       v["data"], time.time(), 0 if motivo else 1, v["tipo"]))
-    return novas
+            conhecidas.add(chave)
+            a, par = avaliar(v), _par(v)
+            if not a["motivo"] and c.execute("SELECT 1 FROM vagas WHERE par=? AND estado>0 AND perfil=?",
+                                             (par, _NOME)).fetchone():
+                a["motivo"] = "repetida"
+            boas += not a["motivo"]
+            c.execute("INSERT INTO vagas (chave, fonte, titulo, empresa, local, url, salario, trilhas, nota, motivo, "
+                      "publicada, visto_em, estado, tipo, pros, avisos, par, cod, perfil) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (chave, v["fonte"], v["titulo"], v["empresa"], v["local"], v["url"],
+                       json.dumps(v["sal"]) if v["sal"] else None, json.dumps(a["trilhas"]), a["nota"], a["motivo"],
+                       v["data"], agora, 0 if a["motivo"] else 1, v["tipo"],
+                       json.dumps(a["pros"], ensure_ascii=False), json.dumps(a["avisos"], ensure_ascii=False),
+                       par, _cod(chave), _NOME))
+    return boas
+
+
+def _rejulgar_se_mudou():
+    """Perfil, preferência ou regra mudou: o que ainda não foi enviado sai do banco e
+    as unidades vencem — as fontes são relidas e tudo é julgado com a regra nova. O
+    que já foi enviado fica (não se repete). ponytail: reler em vez de guardar o texto
+    de cada vaga; a Remotive (4 leituras/dia) respeita o intervalo dela mesmo assim."""
+    nova = _assinatura()
+    with db.get_conn() as c:
+        atual = c.execute("SELECT valor FROM vagas_pref WHERE chave=?", (_k("_regras"),)).fetchone()
+        if atual and atual[0] == nova:
+            return
+        c.execute("DELETE FROM vagas WHERE estado != 2 AND perfil=?", (_NOME,))
+        c.execute("UPDATE vagas_fontes SET proxima = CASE WHEN nome='remotive' THEN proxima ELSE 0 END")
+        c.execute("INSERT INTO vagas_pref (chave, valor) VALUES (?, ?) "
+                  "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor", (_k("_regras"), nova))
+    if atual:
+        logger.info(f"vagas: perfil/regras mudaram ({_NOME or 'principal'}) — o que não foi enviado será relido e julgado de novo")
+
+
+# ── PREFERÊNCIAS (mudam pelo Telegram; o padrão vem do perfil) ──
+
+_PADRAO = {"piso_hora": 0, "piso_ano": 0, "piso_projeto": 0, "so_flexivel": False, "ingles": "fluente",
+           "sem": [], "mudas": [], "pausado": False}
+
+
+_prefs: dict = {}                          # cópia em memória da tabela vagas_pref (o julgamento lê a cada vaga)
+
+
+def _k(chave: str) -> str:
+    """A chave da preferência no banco: sem prefixo no perfil principal, 'nome:chave' nos outros."""
+    return f"{_NOME}:{chave}" if _NOME else chave
+
+
+def _ler_prefs():
+    global _prefs
+    with db.get_conn() as c:
+        _prefs = {k: json.loads(v) for k, v in c.execute("SELECT chave, valor FROM vagas_pref")
+                  if not k.rpartition(":")[2].startswith("_")}
+
+
+def pref(chave: str):
+    """Valor em vigor no perfil em uso: o gravado pelo Telegram, senão o do perfil
+    ("quer"; inglês em "tem"), senão o padrão do motor."""
+    if _k(chave) in _prefs:
+        return _prefs[_k(chave)]
+    if chave == "ingles":
+        return _P.get("tem", {}).get("ingles", _PADRAO["ingles"])
+    return _P.get("quer", {}).get(chave, _PADRAO[chave])
+
+
+def definir(chave: str, valor):
+    with db.get_conn() as c:
+        c.execute("INSERT INTO vagas_pref (chave, valor) VALUES (?, ?) "
+                  "ON CONFLICT(chave) DO UPDATE SET valor=excluded.valor", (_k(chave), json.dumps(valor, ensure_ascii=False)))
+    _prefs[_k(chave)] = valor
+    if chave != "pausado":
+        _rejulgar_se_mudou()
 
 
 # ── TELEGRAM ──────────────────────────────────────────────
 
-def _sal_txt(s: dict | None) -> str:
+_TIPO_TXT = {"por hora": "⏱ por hora", "por tarefa": "⏱ por tarefa", "projeto": "📦 por projeto",
+             "contrato": "📝 contrato", "meio período": "🕐 meio período", "integral": "🏢 integral",
+             "estágio": "🎓 estágio"}
+
+
+def sal_txt(s: dict | None) -> str:
     if not s:
         return ""
-    sim = {"USD": "$", "EUR": "€", "GBP": "£"}.get(s["moeda"], s["moeda"] + " ")
-    if s["per"] == "ano":
+    sim = {"USD": "$", "EUR": "€", "GBP": "£", "BRL": "R$ "}.get(s["moeda"], s["moeda"] + " ")
+    if s["per"] in ("ano", "mes") and s["max"] >= 10_000:
         f = lambda v: f"{v / 1000:.0f}k"  # noqa: E731
-        suf = "/ano"
     else:
         f = lambda v: f"{v:.0f}"          # noqa: E731
-        suf = "/h" if s["per"] == "hora" else "/tarefa"
+    suf = {"ano": "/ano", "mes": "/mês", "hora": "/h", "tarefa": "/tarefa", "projeto": " (projeto)"}[s["per"]]
     faixa = f(s["min"]) if s["min"] == s["max"] else f"{f(s['min'])}–{f(s['max'])}"
     return f"💵 {sim}{faixa}{suf}"
 
 
-def _linha(v: dict) -> str:
+def _idade_txt(publicada: str) -> str:
+    if not publicada:
+        return ""
+    dias = (datetime.now(timezone.utc) - datetime.fromisoformat(publicada).replace(tzinfo=timezone.utc)).days
+    return "hoje" if dias <= 0 else "ontem" if dias == 1 else f"há {dias} dias" if dias < 60 else f"há {dias // 30} meses"
+
+
+def cartao(v: dict, curto=False) -> str:
+    """O texto de uma vaga (linha do banco). `curto` = sem os motivos (listas)."""
     esc = telegram.esc
-    tr = json.loads(v["trilhas"])
-    info = " · ".join(x for x in (f"🌎 {esc(v['local'] or '?')}",
-                                  _sal_txt(json.loads(v["salario"]) if v["salario"] else None),
-                                  {"por hora": "⏱ por hora", "por tarefa": "⏱ por tarefa", "contrato": "📝 contrato", "meio período": "🕐 meio período",
-                                   "integral": "🏢 integral"}.get(v.get("tipo") or "", ""), v["fonte"]) if x)
-    return (f"{''.join(EMOJI[t] for t in tr)} <a href=\"{esc(v['url'])}\"><b>{esc(v['titulo'])}</b></a>"
-            f" — {esc(v['empresa'])}\n   {info}")
+    emojis = "".join(_P["trilhas"].get(t, {}).get("emoji", "") for t in json.loads(v["trilhas"] or "[]"))
+    s = json.loads(v["salario"]) if v["salario"] else None
+    info = " · ".join(x for x in (esc(v["empresa"]), f"🌎 {esc(v['local'] or '?')}", sal_txt(s),
+                                  _TIPO_TXT.get(v.get("tipo") or "", ""),
+                                  _idade_txt(v["publicada"]) if v["fonte"] not in SEM_IDADE else "") if x)
+    linhas = [f"{emojis} <a href=\"{esc(v['url'])}\"><b>{esc(v['titulo'])}</b></a>".strip(), info]
+    if not curto:
+        if pros := json.loads(v.get("pros") or "[]"):
+            linhas.append("✅ " + esc(" · ".join(pros)))
+        if avisos := json.loads(v.get("avisos") or "[]"):
+            linhas.append("⚠️ " + esc(" · ".join(avisos)))
+    return "\n".join(linhas)
 
 
-def _enviar(texto: str) -> bool | None:
-    """True = entregue; False = Telegram/rede fora (tenta depois); None = recusado de vez (4xx)."""
-    if not (TOKEN and CHAT_ID):
-        if telegram._enviar(texto):
+def teclado(cod: str, acao: str | None = None) -> dict:
+    return {"inline_keyboard": [[
+        {"text": ("☑️ " if acao == "aplicada" else "") + "Apliquei", "callback_data": f"vg:a:{cod}"},
+        {"text": ("☑️ " if acao == "descartada" else "") + "Não serve", "callback_data": f"vg:n:{cod}"},
+        {"text": "🔇 Empresa", "callback_data": f"vg:m:{cod}"}]]}
+
+
+@contextmanager
+def _destino():
+    """Para onde vão as mensagens do perfil em uso: o chat dos imóveis (pelo bot
+    principal) ou o principal (pelo bot próprio das vagas, se houver)."""
+    if _P.get("chat") == "imoveis":
+        with telegram._para(telegram.CHAT_IMOVEIS):
+            yield
+    else:
+        with telegram.por_bot(TOKEN, CHAT_ID):
+            yield
+
+
+def _mandar(texto: str, botoes: dict | None = None, mudo=False) -> bool | None:
+    """True = entregue; False = Telegram/rede fora (tentar depois); None = recusado de vez."""
+    with _destino():
+        if telegram._enviar(texto, botoes, mudo=mudo):
             return True
         return False if telegram.falha_de_rede() else None
-    for parte in telegram._partes(texto):
+
+
+def enviar_pendentes(forcar=False) -> int:
+    """Os cartões da fila de cada perfil (ver _enviar_fila). Devolve quantos saíram."""
+    enviados = 0
+    for nome in _PERFIS:
+        with _usar(nome):
+            if not pref("pausado"):
+                enviados += _enviar_fila(forcar)
+    return enviados
+
+
+def _enviar_fila(forcar=False) -> int:
+    """No perfil em uso: até MAX_ENVIO cartões da fila, a melhor nota primeiro; um lote
+    a cada ENVIO_MIN minutos."""
+    if not forcar and time.monotonic() - _ultimo_envio.get(_NOME, -1e18) < ENVIO_MIN * 60:
+        return 0
+    lote = _linhas_sql("SELECT * FROM vagas WHERE estado=1 AND perfil=? ORDER BY nota DESC, publicada DESC LIMIT ?",
+                       _NOME, MAX_ENVIO)
+    hora, enviados = datetime.now(FUSO).hour, 0
+    ini, fim = SILENCIO                      # (23, 7) atravessa a meia-noite; (0, 0) = nunca
+    quieto = ini <= hora < fim if ini <= fim else hora >= ini or hora < fim
+    for i, v in enumerate(lote):
+        ok = _mandar(cartao(v), teclado(v["cod"]), mudo=quieto or i > 0)
+        if ok is False:
+            break                          # Telegram fora: o resto espera a próxima volta
+        with db.get_conn() as c:           # entregue ou recusado de vez (4xx): não repete
+            c.execute("UPDATE vagas SET estado=2, enviada_em=? WHERE chave=?", (time.time(), v["chave"]))
+        enviados += bool(ok)
+    if lote:
+        _ultimo_envio[_NOME] = time.monotonic()
+    if enviados:
+        resto = _linhas_sql("SELECT COUNT(*) n FROM vagas WHERE estado=1 AND perfil=?", _NOME)[0]["n"]
+        logger.info(f"vagas: {enviados} cartão(ões) enviado(s) ({_NOME or 'principal'}), {resto} na fila")
+    return enviados
+
+
+def perfil_do_chat(tipos) -> str | None:
+    """O perfil de vagas do chat que mandou o comando (pelas modalidades que ele enxerga,
+    ver telegram.tipos_do); None = esse chat não tem vagas."""
+    if not _ativo or not tipos:
+        return None
+    imoveis = tuple(tipos) == ("imovel",)
+    return next((n for n, p in _PERFIS.items() if (p["chat"] == "imoveis") == imoveis), None)
+
+
+def callback(dados: str, perfil: str | None = None) -> tuple[str, dict | None]:
+    """Clique num botão de cartão ('vg:<a|n|m>:<cod>') -> (aviso, teclado novo). Com
+    `perfil`, só vale para as vagas desse perfil (o chat de um não mexe nas do outro)."""
+    m = re.fullmatch(r"vg:([anm]):([0-9a-f]{10})", dados or "")
+    v = _linhas_sql("SELECT * FROM vagas WHERE cod=?", m[2]) if m else []
+    if not v or (perfil is not None and (v[0].get("perfil") or "") != perfil) or (v[0].get("perfil") or "") not in _PERFIS:
+        return "Essa vaga não está mais no banco", None
+    v = v[0]
+    with _usar(v.get("perfil") or ""):
+        return _callback(m[1], v)
+
+
+def _callback(acao: str, v: dict) -> tuple[str, dict | None]:
+    if acao == "m":
+        mudas = pref("mudas") or []
+        if v["empresa"] not in mudas:
+            definir("mudas", mudas + [v["empresa"]])
+        return f"🔇 {v['empresa']} silenciada (desfazer: /vagas ouvir {v['empresa']})", None
+    nova = {"a": "aplicada", "n": "descartada"}[acao]
+    nova = None if v["acao"] == nova else nova           # clicar de novo desfaz
+    with db.get_conn() as c:
+        c.execute("UPDATE vagas SET acao=? WHERE chave=?", (nova, v["chave"]))
+    return ({"aplicada": "✅ Anotado: você se candidatou", "descartada": "👎 Anotado: não serve",
+             None: "Marcação desfeita"}[nova], teclado(v["cod"], nova))
+
+
+AJUDA = (
+    "💼 <b>Vagas remotas</b>\n"
+    "<code>/vagas</code> — situação · <code>/vagas top</code> — as melhores no ar · "
+    "<code>/vagas agora</code> — manda o próximo lote já\n"
+    "<code>/vagas aplicadas</code> · <code>/vagas descartadas</code> · "
+    "<code>/vagas porque &lt;palavra&gt;</code> — por que uma vaga não chegou\n"
+    "<code>/vagas fontes</code> — leitura de cada fonte\n"
+    "<b>Preferências</b> (<code>/vagas pref</code>):\n"
+    "<code>/vagas piso 40</code> — mínimo em US$/h (o anual acompanha: ×2000)\n"
+    "<code>/vagas so flexivel</code> | <code>/vagas so tudo</code> — só por hora/projeto/meio período, ou tudo\n"
+    "<code>/vagas ingles basico|intermediario|fluente</code> — o SEU nível\n"
+    "<code>/vagas sem &lt;palavra&gt;</code> | <code>/vagas com &lt;palavra&gt;</code> — bloquear/liberar palavra no título\n"
+    "<code>/vagas ouvir &lt;empresa&gt;</code> — volta a ouvir empresa silenciada\n"
+    "<code>/vagas pausar</code> | <code>/vagas retomar</code>"
+)
+
+
+def _lista(titulo: str, linhas: list[dict], vazio: str) -> str:
+    if not linhas:
+        return vazio
+    return f"💼 <b>{titulo}</b>\n\n" + "\n\n".join(cartao(v, curto=True) for v in linhas)
+
+
+def _prefs_txt() -> str:
+    esc = telegram.esc
+    return (f"piso: US$ {pref('piso_hora'):g}/h · US$ {pref('piso_ano'):,.0f}/ano".replace(",", ".")
+            + f" · US$ {pref('piso_projeto'):g}/projeto\n"
+            f"tipo: {'só flexível (hora/projeto/meio período)' if pref('so_flexivel') else 'tudo'}"
+            f" · seu inglês: {esc(pref('ingles'))}\n"
+            f"palavras bloqueadas: {esc(', '.join(pref('sem') or []) or '—')}\n"
+            f"empresas silenciadas: {esc(', '.join(pref('mudas') or []) or '—')}"
+            + ("\n⏸ <b>pausado</b>" if pref("pausado") else ""))
+
+
+def comando(args: list[str], perfil: str = "") -> str:
+    """/vagas <sub> ... no perfil dado -> resposta em HTML ('' = a resposta já foi enviada)."""
+    if not _ativo:
+        return "Vagas desligadas: falta o perfil em data/vagas_perfil.json (modelo: vagas_perfil.exemplo.json)."
+    if perfil not in _PERFIS:
+        return "Este chat não tem perfil de vagas."
+    with _usar(perfil):
+        return _comando(args)
+
+
+def _comando(args: list[str]) -> str:
+    esc = telegram.esc
+    sub, resto = (args[0].lower() if args else ""), " ".join(args[1:]).strip()
+    no_ar = time.time() - ABERTA_DIAS * 86400
+    if sub in ("", "status"):
+        n = {r["estado"]: r["n"] for r in _linhas_sql("SELECT estado, COUNT(*) n FROM vagas WHERE perfil=? GROUP BY estado", _NOME)}
+        acoes = {r["acao"]: r["n"] for r in _linhas_sql(
+            "SELECT acao, COUNT(*) n FROM vagas WHERE acao IS NOT NULL AND perfil=? GROUP BY acao", _NOME)}
+        ruins = _linhas_sql("SELECT nome FROM vagas_fontes WHERE falhas >= ?", FALHAS_AVISO)
+        lidas = _linhas_sql("SELECT COUNT(*) n FROM vagas_fontes WHERE ultima IS NOT NULL")[0]["n"]
+        return "\n".join([
+            "💼 <b>Vagas remotas</b>",
+            f"na fila: <b>{n.get(1, 0)}</b> · enviadas: {n.get(2, 0)} · recusadas: {n.get(0, 0)}",
+            f"você marcou: {acoes.get('aplicada', 0)} aplicada(s), {acoes.get('descartada', 0)} descartada(s)",
+            f"fontes: {lidas}/{len(_unidades)} já lidas"
+            + (f" · ⚠️ com falha: {esc(', '.join(r['nome'] for r in ruins))}" if ruins else " · todas ok"),
+            "", _prefs_txt(), "", "Comandos: /vagas ajuda"])
+    if sub in ("ajuda", "help"):
+        return AJUDA
+    if sub == "agora":
+        return "" if _enviar_fila(forcar=True) else "Nada na fila agora (ou o Telegram recusou)."
+    if sub == "top":
+        return _lista("Melhores vagas no ar", _linhas_sql(
+            "SELECT * FROM vagas WHERE motivo='' AND visto_em > ? AND COALESCE(acao,'') != 'descartada' AND perfil=? "
+            "ORDER BY nota DESC, publicada DESC LIMIT 10", no_ar, _NOME), "Nenhuma vaga aprovada no ar agora.")
+    if sub in ("aplicadas", "descartadas"):
+        return _lista(f"Vagas {sub}", _linhas_sql(
+            "SELECT * FROM vagas WHERE acao=? AND perfil=? ORDER BY enviada_em DESC LIMIT 20", sub[:-1], _NOME),
+            f"Nenhuma vaga {sub[:-1]}.")
+    if sub == "porque":
+        if len(resto) < 3:
+            return "Uso: <code>/vagas porque &lt;palavra do título ou empresa&gt;</code>"
+        achadas = _linhas_sql("SELECT titulo, empresa, motivo, estado, nota FROM vagas WHERE (titulo LIKE ? OR empresa LIKE ?) "
+                              "AND perfil=? ORDER BY visto_em DESC LIMIT 15", f"%{resto}%", f"%{resto}%", _NOME)
+        if not achadas:
+            return f"Nenhuma vaga lida com “{esc(resto)}”."
+        return "\n".join(f"• {esc(v['titulo'][:70])} — {esc(v['empresa'])}: "
+                         + (f"<b>aprovada</b> (nota {v['nota']})" if not v["motivo"] else esc(v["motivo"]))
+                         for v in achadas)
+    if sub == "fontes":
+        est = {r["nome"]: r for r in _linhas_sql("SELECT * FROM vagas_fontes")}
+        linhas, empresas = ["💼 <b>Fontes</b>"], [0, 0, 0]
+        for nome in _unidades:
+            e = est.get(nome) or {}
+            if ":" in nome and not (e.get("falhas") or 0):      # empresas saudáveis: só o total
+                empresas[0] += 1
+                empresas[1] += e.get("lidas") or 0
+                empresas[2] += e.get("boas") or 0
+                continue
+            quando = datetime.fromtimestamp(e["ultima"], FUSO).strftime("%d/%m %H:%M") if e.get("ultima") else "ainda não lida"
+            linhas.append(f"• {esc(nome)}: {quando}" + (f" · {e.get('lidas') or 0} lidas, {e.get('boas') or 0} novas boas" if e.get("ultima") else "")
+                          + (f" · ⚠️ {e['falhas']} falha(s): {esc((e.get('erro') or '')[:80])}" if e.get("falhas") else ""))
+        linhas.append(f"• páginas de empresas: {empresas[0]} ok · {empresas[1]} vagas lidas, {empresas[2]} novas boas na última volta")
+        return "\n".join(linhas)
+    if sub == "pref":
+        return "⚙️ <b>Preferências</b>\n" + _prefs_txt() + "\n\nMudar: /vagas ajuda"
+    if sub == "piso":
         try:
-            r = telegram.http.post(f"{telegram.API}/bot{TOKEN}/sendMessage", timeout=10, json={
-                "chat_id": CHAT_ID, "text": parte, "parse_mode": "HTML", "disable_web_page_preview": True})
+            valor = float(resto.replace(",", ".").lstrip("$"))
+            if not 0 <= valor <= 1000:
+                raise ValueError
+        except ValueError:
+            return "Uso: <code>/vagas piso 40</code> (US$ por hora; 0 = sem piso)"
+        definir("piso_hora", valor)
+        definir("piso_ano", valor * 2000)
+        return f"✅ Piso: US$ {valor:g}/h (US$ {valor * 2000:,.0f}/ano). As vagas ainda não enviadas serão julgadas de novo.".replace(",", ".")
+    if sub == "so":
+        if resto not in ("flexivel", "flexível", "tudo"):
+            return "Uso: <code>/vagas so flexivel</code> (hora/projeto/meio período) ou <code>/vagas so tudo</code>"
+        definir("so_flexivel", resto != "tudo")
+        return "✅ " + ("Só trabalho flexível: tempo integral fica de fora." if resto != "tudo" else "Todos os tipos de contrato.")
+    if sub in ("ingles", "inglês"):
+        nivel = resto.replace("á", "a").replace("ç", "c")
+        if nivel not in NIVEIS[1:]:
+            return "Uso: <code>/vagas ingles basico|intermediario|fluente|nativo</code> — o SEU nível"
+        definir("ingles", nivel)
+        return (f"✅ Seu inglês: {nivel}. Passa a vaga que pede até um nível acima (com aviso); "
+                "mais que isso, fica de fora.")
+    if sub in ("sem", "com"):
+        if len(resto) < 2:
+            return f"Uso: <code>/vagas {sub} &lt;palavra&gt;</code>"
+        atual = [p for p in pref("sem") or [] if p.lower() != resto.lower()]
+        definir("sem", atual + [resto] if sub == "sem" else atual)
+        return f"✅ “{esc(resto)}” " + ("bloqueada nos títulos." if sub == "sem" else "liberada.")
+    if sub == "ouvir":
+        atual = pref("mudas") or []
+        if resto.lower() not in {m.lower() for m in atual}:
+            return f"“{esc(resto)}” não está silenciada. Silenciadas: {esc(', '.join(atual) or '—')}"
+        definir("mudas", [m for m in atual if m.lower() != resto.lower()])
+        return f"✅ {esc(resto)} voltou."
+    if sub in ("pausar", "retomar"):
+        definir("pausado", sub == "pausar")
+        return "⏸ Vagas pausadas: nada é lido nem enviado até /vagas retomar." if sub == "pausar" else "▶ Vagas retomadas."
+    return AJUDA
+
+
+# ── BOT PRÓPRIO (opcional) ────────────────────────────────
+
+_MENU = [("top", "as melhores vagas no ar"), ("agora", "manda o próximo lote já"), ("status", "situação"),
+         ("aplicadas", "onde você se candidatou"), ("pref", "preferências"), ("fontes", "leitura das fontes"),
+         ("pausar", "pausa leitura e envio"), ("retomar", "retoma"), ("ajuda", "todos os comandos")]
+
+
+def laco_bot():
+    """Long-poll do bot próprio das vagas (só com VAGAS_TELEGRAM_TOKEN/CHAT_ID): os
+    mesmos subcomandos de /vagas como comandos diretos (/top, /agora, /pref...) e os
+    botões dos cartões. Só o chat configurado é atendido."""
+    if not (TOKEN and CHAT_ID):
+        return
+    api = f"{telegram.API}/bot{TOKEN}"
+    try:
+        telegram.http.post(f"{api}/setMyCommands", timeout=10, json={
+            "commands": [{"command": c, "description": d} for c, d in _MENU]})
+    except Exception as e:
+        logger.warning(f"vagas: setMyCommands: {telegram.sem_token(e)}")
+    logger.info("vagas: bot próprio escutando comandos")
+    offset = 0
+    while not espera.parar.is_set():
+        try:
+            dados = telegram.http.get(f"{api}/getUpdates", params={"timeout": 50, "offset": offset}, timeout=60).json()
+            if not dados.get("ok", True):
+                raise telegram._Recusa(dados)
+            for up in dados.get("result", []):
+                offset = up["update_id"] + 1
+                cq, msg = up.get("callback_query"), up.get("message") or {}
+                chat = ((cq.get("message") if cq else msg) or {}).get("chat", {}).get("id")
+                if str(chat) != str(CHAT_ID):
+                    continue
+                if cq:
+                    aviso, botoes = callback(cq.get("data", ""))
+                    chamadas = [("answerCallbackQuery", {"callback_query_id": cq["id"], "text": aviso})]
+                    if botoes:
+                        chamadas.append(("editMessageReplyMarkup", {
+                            "chat_id": chat, "message_id": cq["message"]["message_id"], "reply_markup": botoes}))
+                    for metodo, corpo in chamadas:
+                        rr = telegram.http.post(f"{api}/{metodo}", json=corpo, timeout=10)
+                        if not rr.ok:
+                            logger.warning(f"vagas: {metodo}: {rr.status_code} {rr.text[:150]}")
+                    continue
+                texto = msg.get("text", "")
+                if not texto.startswith("/"):
+                    continue
+                partes = texto.strip().split()
+                cmd = partes[0].lstrip("/").split("@")[0].lower()
+                logger.info(f"vagas: comando {texto!r}")
+                try:
+                    resposta = comando(partes[1:] if cmd == "vagas" else
+                                       ["ajuda"] if cmd == "start" else [cmd] + partes[1:])
+                except Exception as e:
+                    logger.exception("vagas: falha no comando")
+                    resposta = f"❌ erro interno: {telegram.esc(e)}"
+                if resposta:
+                    _mandar(resposta)
+        except (telegram.erros.Timeout, telegram.erros.ConnectionError):
+            pausa = 2
         except Exception as e:
-            logger.error(f"vagas: Telegram fora: {telegram.sem_token(e)}")
-            return False
-        if not r.ok:
-            logger.error(f"vagas: Telegram recusou ({r.status_code}): {r.text[:200]}")
-            return False if r.status_code == 429 or r.status_code >= 500 else None
-    return True
-
-
-def _pendentes(limite: int) -> list[dict]:
-    with db.get_conn() as c:
-        return [dict(r) for r in c.execute(
-            "SELECT * FROM vagas WHERE estado=1 ORDER BY nota DESC, publicada DESC LIMIT ?", (limite,))]
-
-
-def enviar_resumo(forcar=False) -> bool:
-    global _ultimo_resumo
-    if not forcar and time.monotonic() - _ultimo_resumo < RESUMO_MIN * 60:
-        return False
-    lote = _pendentes(MAX_RESUMO)
-    if not lote:
-        return False
-    with db.get_conn() as c:
-        resto = c.execute("SELECT COUNT(*) FROM vagas WHERE estado=1").fetchone()[0] - len(lote)
-    texto = (f"💼 <b>Vagas remotas</b> · {len(lote)} nova(s)\n\n" + "\n\n".join(map(_linha, lote))
-             + (f"\n\n+{resto} na fila (próximo resumo em {RESUMO_MIN} min)" if resto > 0 else ""))
-    if _enviar(texto) is False:
-        return False                       # Telegram fora: tenta na próxima volta
-    _ultimo_resumo = time.monotonic()
-    with db.get_conn() as c:               # entregue ou recusado de vez (4xx): não repete
-        c.executemany("UPDATE vagas SET estado=2 WHERE chave=?", [(v["chave"],) for v in lote])
-    logger.info(f"vagas: resumo com {len(lote)} (+{max(resto, 0)} na fila)")
-    return True
+            logger.warning(f"vagas: polling: {telegram.sem_token(e)}")
+            pausa = getattr(e, "espera", 5)
+        else:
+            continue
+        gc.collect()           # o ciclo frame<->exceção prende a conexão (ver telegram.laco_comandos)
+        if espera.parar.wait(pausa):
+            break
 
 
 # ── O LAÇO (chamado pelo monitor a cada volta) ────────────
 
+def _vencida() -> str | None:
+    """A unidade que mais passou da hora (None = nenhuma). Relógio de parede, porque o
+    estado sobrevive ao reinício; 'proxima' muito no futuro = o relógio do PC voltou."""
+    agora = time.time()
+    est = {r["nome"]: r["proxima"] for r in _linhas_sql("SELECT nome, proxima FROM vagas_fontes")}
+    melhor, atraso = None, -1.0
+    for nome, (_, intervalo) in _unidades.items():
+        prox = est.get(nome) or 0
+        if prox > agora + 1.1 * intervalo * 60:
+            prox = 0
+        if prox <= agora and agora - prox > atraso:
+            melhor, atraso = nome, agora - prox
+    return melhor
+
+
+def _anotar(nome: str, **campos):
+    cols = ", ".join(f"{k}=excluded.{k}" for k in campos)
+    with db.get_conn() as c:
+        c.execute(f"INSERT INTO vagas_fontes (nome, {', '.join(campos)}) VALUES (?{', ?' * len(campos)}) "
+                  f"ON CONFLICT(nome) DO UPDATE SET {cols}", (nome, *campos.values()))
+
+
+def ler(nome: str):
+    """Lê uma unidade, grava as vagas e anota o resultado. A próxima leitura é marcada
+    ANTES: erro, prazo estourado ou pedido de saída no meio não viram leitura em laço."""
+    func, intervalo = _unidades[nome]
+    agora = time.time()
+    _anotar(nome, proxima=agora + intervalo * 60)
+    try:
+        fichas = func()
+        if not fichas and nome.split("@")[0] in NUNCA_VAZIA:
+            raise ValueError("a fonte respondeu sem nenhuma vaga (formato mudou?)")
+    except Exception as e:
+        falhas = (_linhas_sql("SELECT falhas FROM vagas_fontes WHERE nome=?", nome) or [{"falhas": 0}])[0]["falhas"] or 0
+        _anotar(nome, falhas=falhas + 1, erro=telegram.sem_token(repr(e))[:200])
+        logger.warning(f"vagas [{nome}] falhou ({falhas + 1}x): {telegram.sem_token(repr(e))[:200]}")
+        return
+    boas = gravar(fichas)
+    _anotar(nome, ultima=agora, lidas=len(fichas), boas=boas, falhas=0, erro=None)
+    if boas or ":" not in nome:
+        logger.info(f"vagas [{nome}]: {len(fichas)} lidas, {boas} nova(s) aprovada(s)")
+
+
+def _avisar_falhas():
+    ruins = _linhas_sql("SELECT nome, erro FROM vagas_fontes WHERE falhas >= ? ORDER BY nome", FALHAS_AVISO)
+    ruins = [r for r in ruins if r["nome"] in _unidades]
+    if ruins:
+        telegram.alertar("vagas_fontes", "⚠️ <b>Vagas</b>: fonte(s) falhando há várias leituras:\n" + "\n".join(
+            f"• {telegram.esc(r['nome'])}: {telegram.esc((r['erro'] or '')[:100])}" for r in ruins[:15])
+            + "\nDetalhe: /vagas fontes", 24)
+
+
 def ciclo():
     if not _ativo:
         return
-    agora = time.monotonic()
-    fonte = next((f for f in FONTES if _proxima.get(f, 0) <= agora), None)
-    if fonte:
-        _proxima[fonte] = agora + INTERVALO[fonte] * 60
+    pausados = 0
+    for nome in _PERFIS:
+        with _usar(nome):
+            pausados += bool(pref("pausado"))
+    if pausados == len(_PERFIS):           # todo mundo pausado: nem lê
+        return
+    fim = time.monotonic() + ORCAMENTO
+    for _ in range(MAX_POR_VOLTA):
+        if time.monotonic() > fim or not (nome := _vencida()):
+            break
+        ler(nome)
+    _avisar_falhas()
+    enviar_pendentes()
+
+
+# ── ENSAIO (sem banco de produção e sem Telegram) ─────────
+
+def ensaio(nomes: list[str]):
+    """./venv/bin/python vagas.py [unidade ...] — lê as fontes e mostra o julgamento."""
+    """./venv/bin/python vagas.py [--perfil nome] [unidade ...] — lê as fontes e mostra o
+    julgamento de cada perfil (ou só do perfil pedido). Não grava nada nem manda Telegram."""
+    global _PERFIS, _P, _NOME
+    from collections import Counter
+    so = None
+    if nomes[:1] == ["--perfil"]:
+        so, nomes = nomes[1], nomes[2:]
+    arqs = [PERFIL_ARQ] + sorted(PERFIL_ARQ.parent.glob(PERFIL_ARQ.stem + "_*.json"))
+    _PERFIS = {a.stem[len(PERFIL_ARQ.stem) + 1:]: _compilar(json.loads(a.read_text(encoding="utf-8")),
+                                                        a.stem[len(PERFIL_ARQ.stem) + 1:]) for a in arqs}
+    _P, _NOME = _PERFIS[""], ""
+    unidades = _montar_unidades()
+    fichas = []
+    for nome in nomes or unidades:
         try:
-            lidas = FONTES[fonte]()
-            novas = gravar(lidas)
-            _estado[fonte] = f"{len(lidas)} lidas, {novas} nova(s) no perfil · {datetime.now():%H:%M}"
-        except Exception as e:             # uma fonte fora não para as outras
-            _estado[fonte] = f"falhou {datetime.now():%H:%M}: {str(e)[:60]}"
-            logger.warning(f"vagas [{fonte}] falhou: {e!r}")
-    enviar_resumo()
-
-
-AJUDA = ("💼 <b>Vagas remotas</b>\n"
-         "<code>/vagas</code> — estado das fontes · <code>/vagas agora</code> — manda o próximo resumo já · "
-         "<code>/vagas top</code> — as 10 melhores dos últimos 14 dias")
-
-
-def comando(args: list[str]) -> str:
-    sub = (args[0].lower() if args else "")
-    if sub == "agora":
-        return "" if enviar_resumo(forcar=True) else "Nada na fila (ou Telegram fora)."
-    if sub == "top":
-        with db.get_conn() as c:
-            linhas = [dict(r) for r in c.execute(
-                "SELECT * FROM vagas WHERE motivo='' AND visto_em > ? ORDER BY nota DESC, publicada DESC "
-                "LIMIT 10", (time.time() - 14 * 86400,))]
-        return ("💼 <b>Melhores vagas (14 dias)</b>\n\n" + "\n\n".join(map(_linha, linhas))) if linhas \
-            else "Nenhuma vaga no perfil nos últimos 14 dias."
-    with db.get_conn() as c:
-        cont = dict(c.execute("SELECT estado, COUNT(*) FROM vagas GROUP BY estado").fetchall())
-    linhas = [AJUDA, "", f"Na fila: {cont.get(1, 0)} · enviadas: {cont.get(2, 0)} · fora do perfil: {cont.get(0, 0)}"]
-    linhas += [f"• {f}: {telegram.esc(_estado.get(f, 'ainda não lida'))}" for f in FONTES]
-    return "\n".join(linhas)
-
-
-if __name__ == "__main__":     # ensaio sem Telegram: ./venv/bin/python vagas.py [fonte]
-    import sys
-    POR_VEZ = len(EMPRESAS)    # ensaio: todas as empresas de uma vez
-    for nome in sys.argv[1:] or FONTES:
-        try:
-            vs = FONTES[nome]()
+            fichas += unidades[nome][0]()
         except Exception as e:
             print(f"== {nome}: FALHOU {e!r}")
+    for perfil in _PERFIS:
+        if so is not None and perfil != so:
             continue
-        boas = [(avaliar(v), v) for v in vs]
-        ok = sorted([(a, v) for a, v in boas if not a[2]], key=lambda x: -x[0][1])
-        print(f"== {nome}: {len(vs)} lidas, {len(ok)} no perfil")
-        from collections import Counter
-        print("   recusas:", dict(Counter(a[2] for a, _ in boas if a[2]).most_common()))
-        for (tr, nota, _), v in ok:
-            print(f"  {nota} {','.join(tr):16} {v['titulo'][:58]:58} | {v['empresa'][:14]:14} | {v['local'][:28]:28} | "
-                  f"{_sal_txt(v['sal'])} | {v['tipo']} | {v['data'][:10]} | {v['url']}")
+        motivos, boas, vistas = Counter(), [], set()
+        with _usar(perfil):
+            for v in fichas:
+                if v["chave"] in vistas:
+                    continue
+                vistas.add(v["chave"])
+                a = avaliar(v)
+                motivos[a["motivo"] or "APROVADA"] += 1
+                if not a["motivo"]:
+                    boas.append((a, v))
+        print(f"\n===== perfil {perfil or 'principal'}: {len(boas)} aprovada(s) =====")
+        for a, v in sorted(boas, key=lambda x: -x[0]["nota"]):
+            print(f"{a['nota']:2} {','.join(a['trilhas']):22} {v['titulo'][:60]:60} | {v['empresa'][:16]:16} | "
+                  f"{v['local'][:26]:26} | {sal_txt(v['sal'])} | {v['tipo']}\n      + {' · '.join(a['pros'])}"
+                  + (f"\n      ! {' · '.join(a['avisos'])}" if a["avisos"] else ""))
+        print(dict(motivos.most_common()))
+
+
+if __name__ == "__main__":
+    import sys
+    ensaio(sys.argv[1:])

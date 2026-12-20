@@ -95,6 +95,8 @@ def iniciar(host: str, porta: int):
         _em_thread("monitor", monitor.laco),
         _em_thread("telegram", telegram.laco_comandos),
     ]
+    if vagas.TOKEN and vagas.CHAT_ID:          # as vagas com bot próprio: comandos e botões lá
+        threads.append(_em_thread("vagas", vagas.laco_bot))
     logger.info("Bot iniciado ✓")
     return servidor, threads
 

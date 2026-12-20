@@ -589,7 +589,8 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
         espera.com_prazo(300, xianyu.ciclo)
     except espera.PrazoEstourado:
         logger.warning("busca do Xianyu passou de 5 min; continua na próxima volta")
-    # vagas remotas: uma fonte por volta, no máx. 2 min
+    # vagas remotas: algumas unidades de leitura por volta (o módulo tem orçamento próprio);
+    # o prazo vale entre as requisições
     ultimo_ciclo = time.monotonic()
     try:
         espera.com_prazo(120, vagas.ciclo)

@@ -58,8 +58,9 @@ def esc(texto) -> str:
 
 
 def sem_token(texto) -> str:
-    """Exceção de HTTP pode trazer a URL, e a URL tem o token — nunca no log."""
-    texto = str(texto)
+    """Exceção de HTTP pode trazer a URL, e a URL tem o token — nunca no log. Vale p/
+    qualquer bot (o das vagas tem token próprio): tira tudo que tem cara de token."""
+    texto = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot<TOKEN>", str(texto))
     return texto.replace(TOKEN, "<TOKEN>") if TOKEN else texto
 
 
@@ -107,11 +108,27 @@ def _para(chat):
         _envio.chat = anterior
 
 
+@contextmanager
+def por_bot(token: str, chat: str):
+    """Os envios feitos dentro do bloco, nesta thread, saem por OUTRO bot (token e chat
+    dele). Com token ou chat vazio nada muda: sai pelo bot principal."""
+    if not (token and chat):
+        yield
+        return
+    antes = getattr(_envio, "chat", None), getattr(_envio, "token", None)
+    _envio.chat, _envio.token = chat, token
+    try:
+        yield
+    finally:
+        _envio.chat, _envio.token = antes
+
+
 def _post(metodo: str, dados: dict, timeout: int, arquivo: tuple | None = None) -> bool:
     """`dados` pode trazer chat_id próprio (resposta a quem ainda não está no .env).
     `arquivo` = (campo, nome, bytes): vai em multipart, com os dados como campos."""
     _envio.falha_de_rede = False
-    if not TOKEN or not (CHAT_ID or dados.get("chat_id")):
+    token = getattr(_envio, "token", None) or TOKEN
+    if not token or not (CHAT_ID or dados.get("chat_id") or getattr(_envio, "chat", None)):
         logger.warning("Telegram não configurado.")
         return False
     corpo = {"chat_id": getattr(_envio, "chat", None) or CHAT_ID, "parse_mode": "HTML", **dados}
@@ -122,11 +139,11 @@ def _post(metodo: str, dados: dict, timeout: int, arquivo: tuple | None = None) 
                 mp.addpart(name=arquivo[0], filename=arquivo[1], data=arquivo[2])
                 for k, v in corpo.items():
                     mp.addpart(name=k, data=str(v).encode())
-                r = http.post(f"{API}/bot{TOKEN}/{metodo}", multipart=mp, timeout=timeout)
+                r = http.post(f"{API}/bot{token}/{metodo}", multipart=mp, timeout=timeout)
             finally:
                 mp.close()
         else:
-            r = http.post(f"{API}/bot{TOKEN}/{metodo}", json=corpo, timeout=timeout)
+            r = http.post(f"{API}/bot{token}/{metodo}", json=corpo, timeout=timeout)
         if not r.ok:
             _envio.falha_de_rede = r.status_code == 429 or r.status_code >= 500
             logger.error(f"Telegram {metodo} recusou ({r.status_code}): {r.text[:200]}")
@@ -168,11 +185,17 @@ def _partes(texto: str, limite: int = 4096) -> list[str]:
     return partes + [atual] if atual or not partes else partes
 
 
-def _enviar(texto: str, botoes: dict | None = None) -> bool:
+def _enviar(texto: str, botoes: dict | None = None, mudo: bool = False) -> bool:
+    """`mudo` = chega sem som. Texto vazio não é enviado (o Telegram recusaria): comando
+    que já respondeu por conta própria devolve ''."""
+    if not texto:
+        return True
     partes = _partes(texto)
     ok = True
     for i, parte in enumerate(partes):        # botões só na última parte
         extra = {"reply_markup": botoes} if botoes and i == len(partes) - 1 else {}
+        if mudo:
+            extra["disable_notification"] = True
         ok = _post("sendMessage", {"text": parte, "disable_web_page_preview": True, **extra}, 10) and ok
     return ok
 
@@ -369,7 +392,7 @@ _HELP = (
     "/categorias &lt;id&gt; — categorias da OLX achadas; filtre com /categorias &lt;id&gt; 1,3\n"
     "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n"
     "/xy — buscas no Xianyu (só preço, em ¥): /xy add &lt;termo&gt; max=…\n"
-    "/vagas — vagas remotas no seu perfil: /vagas top · /vagas agora\n\n"
+    "/vagas — vagas remotas no seu perfil: /vagas top · /vagas pref · /vagas ajuda\n\n"
     "Chegam sozinhos: 🟢 COMPRAR, 🟡 VALE NEGOCIAR (o preço compensa uma ressalva) e "
     "💸 queda de preço. Os botões 👍/👎 dos alertas ensinam o bot."
 )
@@ -380,7 +403,8 @@ _HELP_IMOVEIS = (
     "/top [id] — melhores achados ativos\n"
     "/addaluguel estado=uf cidade=nome [opções] — nova busca (envie vazio p/ ver as opções)\n"
     "/metricas &lt;id&gt; — preço, oferta e duração dos anúncios ao longo dos dias\n"
-    "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n\n"
+    "/scan &lt;id&gt; · /pausar &lt;id&gt; · /retomar &lt;id&gt; · /del &lt;id&gt;\n"
+    "/vagas — freelas e vagas no seu perfil: /vagas top · /vagas pref · /vagas ajuda\n\n"
     "Chegam sozinhos: 🏠 imóvel novo no filtro, 🟢 boa opção e 💸 queda de preço. "
     "Os botões 👍/👎 dos alertas ensinam o bot."
 )
@@ -496,8 +520,13 @@ def status_classificador() -> str:
     return f"🧠 classificador: {len(rot)} avaliações (👍{bons} 👎{len(rot) - bons}) — {estado}"
 
 
-def tratar_callback(dados: str) -> tuple[str, dict | None]:
-    """Clique em 👍/👎 de um alerta -> (texto do aviso, teclado atualizado)."""
+def tratar_callback(dados: str, tipos: tuple | None = None) -> tuple[str, dict | None]:
+    """Clique em 👍/👎 de um alerta -> (texto do aviso, teclado atualizado). `tipos`: as
+    modalidades do chat que clicou (nos cartões de vagas, cada chat mexe só nas suas)."""
+    if (dados or "").startswith("vg:"):       # botões dos cartões de vagas
+        import vagas           # aqui: o vagas importa este módulo
+        perfil = vagas.perfil_do_chat(tipos) if tipos else None
+        return vagas.callback(dados, perfil) if perfil is not None or not tipos else ("Botão desconhecido", None)
     m = re.fullmatch(r"fb:(\d{1,12}):([01])", dados or "")
     if not m:
         return "Botão desconhecido", None
@@ -768,9 +797,11 @@ def tratar_comando(texto: str, tipos: tuple = ("produto", "carro", "imovel")) ->
         db.deletar_busca(bid)
         return f"🗑 Busca #{bid} ({nome}) apagada."
 
-    if cmd == "vagas" and "produto" in tipos:
+    if cmd == "vagas":
         import vagas           # aqui: o vagas importa este módulo
-        return vagas.comando(partes[1:])
+        perfil = vagas.perfil_do_chat(tipos)
+        if perfil is not None:                 # cada chat comanda o próprio perfil de vagas
+            return vagas.comando(partes[1:], perfil)
 
     if cmd in ("xy", "xianyu") and "produto" in tipos:
         import xianyu          # aqui: o xianyu importa este módulo
@@ -814,7 +845,7 @@ def laco_comandos():
             {"command": "retomar", "description": "retomar busca: /retomar <id>"},
             {"command": "del", "description": "apagar busca: /del <id> sim"},
             {"command": "xy", "description": "Xianyu: /xy lista · /xy add <termo> max=¥"},
-            {"command": "vagas", "description": "vagas remotas: /vagas top · /vagas agora"},
+            {"command": "vagas", "description": "vagas remotas: /vagas top · /vagas pref · /vagas ajuda"},
             {"command": "help", "description": "ajuda completa"},
         ]}, timeout=10)
     except Exception as e:
@@ -831,6 +862,7 @@ def laco_comandos():
                     {"command": "pausar", "description": "pausar busca: /pausar <id>"},
                     {"command": "retomar", "description": "retomar busca: /retomar <id>"},
                     {"command": "del", "description": "apagar busca: /del <id> sim"},
+                    {"command": "vagas", "description": "freelas e vagas: /vagas top · /vagas pref · /vagas ajuda"},
                     {"command": "help", "description": "ajuda"},
                 ]}, timeout=10)
         except Exception as e:
@@ -851,7 +883,7 @@ def laco_comandos():
                     chat = (cq.get("message") or {}).get("chat", {}).get("id")
                     if not tipos_do(chat):
                         continue
-                    aviso, botoes = tratar_callback(cq.get("data", ""))
+                    aviso, botoes = tratar_callback(cq.get("data", ""), tipos_do(chat))
                     logger.info(f"telegram: botão {cq.get('data')!r} -> {aviso}")
                     chamadas = [("answerCallbackQuery", {"callback_query_id": cq["id"], "text": aviso})]
                     if botoes:

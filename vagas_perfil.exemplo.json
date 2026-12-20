@@ -1,0 +1,25 @@
+{
+  "_leia": "Copie para data/vagas_perfil.json e ajuste. Termo simples = palavra inteira ('can bus' também casa 'CAN-bus'); 'robot*' = começo de palavra; 're:...' = regex. Sem este arquivo em data/ o módulo de vagas fica desligado.",
+  "trilhas": {
+    "portugues": {"emoji": "🇧🇷", "peso": 4, "titulo": ["portugu*", "brazil*"], "tambem": ["cod*", "software", "engineer*", "ai trainer", "data"]},
+    "embarcado": {"emoji": "🔧", "peso": 3, "titulo": ["embedded", "firmware", "rtos", "microcontroller*", "iot"], "descricao": ["zephyr", "esp32", "stm32", "freertos"]},
+    "python": {"emoji": "🐍", "peso": 2, "titulo": ["python", "automation"], "habilidades": 1},
+    "treino_de_ia": {"emoji": "🧠", "peso": 3, "titulo": ["ai trainer*", "coding expert*", "llm"]},
+    "banco_de_especialistas": {"emoji": "🧠", "peso": 3, "fontes": ["mercor"], "titulo": ["software", "engineer*", "developer*"], "habilidades": 2}
+  },
+  "habilidades": {
+    "ESP32": ["esp32", "esp-idf"], "FreeRTOS": ["freertos"], "MQTT": ["mqtt"], "Bluetooth LE": ["bluetooth le", "ble"],
+    "Docker": ["docker"], "Linux": ["linux"], "Python": ["python"]
+  },
+  "habilidades_genericas": ["Linux", "Python", "Docker"],
+  "recusa_titulo": ["sales", "marketing", "recruit*", "account exec*", "customer success", "designer*"],
+  "tem": {
+    "diploma": true, "cursando": false, "pos": false, "anos": 2, "senioridade_max": "pleno",
+    "ingles": "intermediario", "idiomas": ["portuguese"], "equipamento": ["linux", "windows"],
+    "mora": ["brazil", "brasil", "latam", "latin america", "south america", "americas"]
+  },
+  "quer": {"piso_hora": 20, "piso_ano": 40000, "piso_projeto": 100, "so_flexivel": false, "idade_max_dias": 21, "nota_min": 5},
+  "buscas": {"himalayas": ["embedded", "python", "ai trainer"]},
+  "empresas": {"canonical": "greenhouse:Canonical", "collabora": "lever:Collabora", "posthog": "ashby:PostHog"},
+  "fontes_desligadas": []
+}
