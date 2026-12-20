@@ -7428,9 +7428,15 @@ def test_p26_dois_perfis_cada_um_no_seu_chat():
         assert vagas.gravar(fichas) == 0, "relida: nada de novo em nenhum dos dois"
         tg._post = lambda metodo, dados, timeout, arquivo=None: enviados.append(
             (getattr(tg._envio, "chat", None), dados["text"])) or True
-        assert vagas.enviar_pendentes() == 2
-        destinos = {chat: texto for chat, texto in enviados}
-        assert "Firmware" in destinos[None] and "Translator" in destinos["2"], destinos
+        vagas.gravar([_vg(f"Firmware Engineer {i}", pagamento=bom, texto="ESP32 and MQTT", id_=f"fw{i}") for i in range(3)]
+                     + [_vg(f"Portuguese Translator {i}", pagamento=bom, texto="english", id_=f"tr{i}") for i in range(3)])
+        assert vagas.enviar_pendentes() == 8
+        # cada um recebe SÓ as suas: nenhuma vaga de um perfil cai no chat do outro
+        dele = [t for c, t in enviados if c is None]
+        dela = [t for c, t in enviados if c == "2"]
+        assert len(dele) + len(dela) == len(enviados) == 8, enviados
+        assert len(dele) == 4 and all("Firmware" in t and "Translator" not in t for t in dele), dele
+        assert len(dela) == 4 and all("Translator" in t and "Firmware" not in t for t in dela), dela
         # preferências e comandos de cada chat
         assert "US$ 15/h" in tg.tratar_comando("/vagas pref", ("imovel",))
         assert "US$ 30/h" in tg.tratar_comando("/vagas pref", ("produto", "carro"))
