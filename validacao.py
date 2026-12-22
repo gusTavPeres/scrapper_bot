@@ -88,9 +88,14 @@ def _termo(nome: str, v) -> str:
     v = _texto(nome, v, 100)
     # "F", "T", "Lu" casam com tudo na OLX (1.250 anúncios cada): o termo
     # precisa de uma palavra de 3+ letras ou um modelo com número (ps5, s23)
-    if v and not re.search(r"[^\W_]{3,}|(?=\w*\d)[^\W_]{2,}", v) and len(re.findall(r"[^\W_]{2,}", v)) < 2:
-        raise ValueError("termo genérico demais — use ao menos uma palavra de 3 letras ou o modelo")
-    return v
+    # "a | b" = nomes do mesmo produto; cada um é uma consulta a mais por rodada
+    partes = [p.strip() for p in v.split("|") if p.strip()]
+    if len(partes) > 4:
+        raise ValueError("no máximo 4 nomes por busca")
+    for p in partes:
+        if not re.search(r"[^\W_]{3,}|(?=\w*\d)[^\W_]{2,}", p) and len(re.findall(r"[^\W_]{2,}", p)) < 2:
+            raise ValueError("termo genérico demais — use ao menos uma palavra de 3 letras ou o modelo")
+    return " | ".join(partes)
 
 
 def _estado(nome: str, v) -> str:

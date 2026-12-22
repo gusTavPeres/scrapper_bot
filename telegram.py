@@ -340,6 +340,7 @@ _OPCOES_COMUNS = (
 
 _AJUDA_ADD = (
     "➕ <b>/add &lt;termo&gt; [opções]</b> — busca geral na OLX\n\n" + _OPCOES_COMUNS +
+    "\nVários nomes do mesmo produto: <code>/add rtx 3060 ti | rtx 3060ti</code>"
     "\nEx.: <code>/add rtx 4090 max=8000 vendedor=particular "
     "obs= só com nota fiscal, nada de mineração</code>"
 )
@@ -663,7 +664,7 @@ def tratar_comando(texto: str, tipos: tuple = ("produto", "carro", "imovel")) ->
             ano = f" {extras['ano_min']}-{extras['ano_max']}" if extras.get("ano_min") else ""
             dados["nome"] = f"carros {faixa}{ano}"
         else:
-            dados["nome"] = dados["termo"]
+            dados["nome"] = avaliador.nomes(dados["termo"])[0]
         bid, erro = _criar(dados)
         if erro:
             return erro

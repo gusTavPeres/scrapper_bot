@@ -87,31 +87,37 @@ def raspar_busca(busca: dict, fase: str) -> list[dict]:
     # ponytail: 25 págs (~1250 anúncios) cobre qualquer busca útil; suba se precisar
     max_pags = 25 if fase == "scan" else 10
     with olx._sessao() as sessao:
-        for pagina in range(1, max_pags + 1):
-            url = olx._montar_url(busca, pagina)
-            logger.info(f"  [{busca['nome']}] pág {pagina}: {url}")
-            ads = None
-            for _ in range(2):                    # resposta truncada ocasional: 1 retry
-                # só na 1ª página: basta p/ saber se a cidade existe
-                ads = olx._pagina_de_busca(sessao, url, exige=exige if pagina == 1 else "")
-                if ads is not None:
+        for i, um in enumerate(avaliador.por_nome(busca)):     # "a | b": lê cada nome e junta
+            if i:
+                espera.dormir(1.5)
+            lidos = set()                                      # deste nome: decide onde parar
+            for pagina in range(1, max_pags + 1):
+                url = olx._montar_url(um, pagina)
+                logger.info(f"  [{busca['nome']}] pág {pagina}: {url}")
+                ads = None
+                for _ in range(2):                    # resposta truncada ocasional: 1 retry
+                    # só na 1ª página: basta p/ saber se a cidade existe
+                    ads = olx._pagina_de_busca(sessao, url, exige=exige if pagina == 1 else "")
+                    if ads is not None:
+                        break
+                    espera.dormir(3)
+                if ads is None:
+                    raise OlxIndisponivel(f"página sem flight data (layout mudou?): {url}")
+                novos = [a for a in ads if (a["list_id"] or a["url"]) not in lidos]
+                if not novos:                         # fim dos resultados
                     break
-                espera.dormir(3)
-            if ads is None:
-                raise OlxIndisponivel(f"página sem flight data (layout mudou?): {url}")
-            novos = [a for a in ads if (a["list_id"] or a["url"]) not in vistos]
-            if not novos:                         # fim dos resultados
-                break
-            vistos.update(a["list_id"] or a["url"] for a in novos)
-            todos.extend(novos)
-            geo._geocodificar(busca, novos)
-            # alcançou o que já tinha visto (descartado pelos filtros locais nunca é
-            # gravado: se contasse como "novo", o monitor nunca pararia cedo)
-            relevantes = olx.filtrar_produtos(busca, novos)
-            if fase == "monitor" and (len(db.conhecidos(busca["id"], relevantes)) == len(relevantes)
-                                      if relevantes else _ja_lido(novos, busca)):
-                break
-            espera.dormir(1.5)
+                lidos.update(a["list_id"] or a["url"] for a in novos)
+                ineditos = [a for a in novos if (a["list_id"] or a["url"]) not in vistos]
+                vistos.update(a["list_id"] or a["url"] for a in ineditos)
+                todos.extend(ineditos)
+                geo._geocodificar(busca, ineditos)
+                # alcançou o que já tinha visto (descartado pelos filtros locais nunca é
+                # gravado: se contasse como "novo", o monitor nunca pararia cedo)
+                relevantes = olx.filtrar_produtos(busca, novos)
+                if fase == "monitor" and (len(db.conhecidos(busca["id"], relevantes)) == len(relevantes)
+                                          if relevantes else _ja_lido(novos, busca)):
+                    break
+                espera.dormir(1.5)
     return todos
 
 
@@ -166,16 +172,20 @@ def _atualizar_mercado(busca: dict):
     try:
         precos, vistos = [], set()
         with olx._sessao() as sessao:
-            for pagina in range(1, 6):
-                ads = olx._pagina_de_busca(sessao, olx._montar_url(busca, pagina, teto=False))
-                novos = [a for a in ads or [] if (a["list_id"] or a["url"]) not in vistos]
-                if not novos:
-                    break
-                vistos.update(a["list_id"] or a["url"] for a in novos)
-                precos += [(a["preco"], avaliador.variante(a["titulo"], a["atributos"])) for a in novos
-                           if a["preco"] > 0 and avaliador.triagem(busca, a)[0]
-                           and not avaliador.tem_defeito(a, busca.get("tipo"))]
-                espera.dormir(1.5)
+            for um in avaliador.por_nome(busca):
+                lidos = set()
+                for pagina in range(1, 6):
+                    ads = olx._pagina_de_busca(sessao, olx._montar_url(um, pagina, teto=False))
+                    espera.dormir(1.5)
+                    novos = [a for a in ads or [] if (a["list_id"] or a["url"]) not in lidos]
+                    if not novos:
+                        break
+                    lidos.update(a["list_id"] or a["url"] for a in novos)
+                    precos += [(a["preco"], avaliador.variante(a["titulo"], a["atributos"])) for a in novos
+                               if (a["list_id"] or a["url"]) not in vistos
+                               and a["preco"] > 0 and avaliador.triagem(busca, a)[0]
+                               and not avaliador.tem_defeito(a, busca.get("tipo"))]
+                    vistos |= lidos
         if _editada(busca, db._MUDA_MERCADO):
             return                 # editada durante a medição: a mediana é do termo antigo
         resumo = avaliador.resumo_mercado(precos)

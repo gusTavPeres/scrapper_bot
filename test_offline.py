@@ -1,6 +1,7 @@
 """Regressão offline: um teste por avaria já encontrada (sem rede, banco temporário).
 Uso:  ./venv/bin/python test_offline.py          (canário na OLX real: test_live_olx.py)"""
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -7491,6 +7492,73 @@ def test_p26_sem_perfil_fica_desligado():
     finally:
         vagas.PERFIL_ARQ = salvo[0]
         os.environ["VAGAS_DESLIGADO"] = "1"
+
+
+def test_p27_troca_duas_placas_e_gbs():
+    """Avisos falsos reais: o que o vendedor QUER na troca, e duas placas num preço só."""
+    for termo, titulo, sim in (
+            ("rtx 3060 ti", "Rtx 2060 super + R$800 POR 3070 OU 3060TI", False),
+            ("rtx 3070", "Rtx 2060 super + R$800 POR 3070 OU 3060TI", False),
+            ("rtx 2060 super", "Rtx 2060 super + R$800 POR 3070 OU 3060TI", True),
+            ("rtx 3060", "TROCO ou VENDO RX 5600 XT ASUS TUF (3 Fans) por RTX 3060 12GB (+ volta minha)", False),
+            ("rtx 3060", "Rtx 3060 12gb troco por nintendo switch ou ps4 pro", True),
+            ("rtx 3070", "Troco ou vendo RTX 3070", True), ("rtx 3060", "RTX 3060 por R$ 1200", True),
+            ("rtx 5080", "Placa de Vídeo GeForce Rtx 5070ti e Rtx5080", False),
+            ("rtx 5070 ti", "Placa de Vídeo GeForce Rtx 5070ti e Rtx5080", False),
+            ("rtx 3090", "RTX 3090 e fonte 1000w", True)):
+        assert avaliador.identidade(termo, {"titulo": titulo})[0] is sim, (termo, titulo)
+    assert avaliador.variante("Rtx 3090 trinity Zotac 24Gbs", "VRAM: 16 GB ou maior") == "24gb"
+
+
+def test_p27_varios_nomes_uma_busca():
+    """"3060 ti" e "3060ti" são palavras diferentes p/ a OLX: a busca com os dois nomes
+    lê cada um, junta sem repetir, e a medição do mercado conta cada anúncio uma vez."""
+    termo = validacao.busca_nova({"nome": "n", "termo": " rtx 3060 ti |rtx 3060ti| "})["termo"]
+    assert termo == "rtx 3060 ti | rtx 3060ti", termo
+    for ruim in ("a | b | c1x | d2x | e3x", "rtx 3060 | F"):
+        try:
+            validacao.busca_nova({"nome": "n", "termo": ruim})
+        except ValueError:
+            continue
+        raise AssertionError(f"aceitou {ruim}")
+    passa = lambda t, titulo: avaliador.identidade(t, {"titulo": titulo})[0]
+    assert passa("ryzen 5 7600 | r5 7600", "Processador R5 7600") and not passa("ryzen 5 7600", "Processador R5 7600")
+    assert not passa("ryzen 5 7600 | r5 7600", "Ryzen 5 7600X") and not passa(termo, "RTX 3060 12GB")
+    x3d = "7800x3d | ryzen 7800x3d | r7 7800x3d | processador 7800x3d"
+    consultas = lambda t: [b["termo"] for b in avaliador.por_nome({"termo": t})]
+    assert consultas(x3d) == ["7800x3d"] and consultas(termo) == ["rtx 3060 ti", "rtx 3060ti"]
+    assert consultas("") == [""] and consultas("ps5 | PS5") == ["ps5"]
+    for titulo, sim in (("R7 7800x3d novo", True), ("Processador AMD 7800x3d", True), ("Ryzen 7 7800X3D", True),
+                        ("Ryzen 7 9800X3D", False),
+                        # kit e PC não são o processador avulso; nem quem o QUER na troca
+                        ("B850 + Ryzen 7 7800X3D", False), ("Processador 7800x3d + X870 Gaming Wifi6", False),
+                        ("Ryzen 7 7800x3d + 3060 ti", False), ("Ryzen 7800X3D 32Gb Ddr5 8000Mhz", False),
+                        ("Ryzen 8700g -troco por - 7800x3d", False), ("Ryzen 7 9800X3D - Troco apenas em Ryzen 7 7800x3d", False),
+                        ("Processador AMD Ryzen 7 7800X3D 4.2GHz 104MB AM5 DDR5", True)):
+        assert passa(x3d, titulo) is sim, titulo
+    ad = lambda i, titulo: {"url": f"https://x/a-{i}", "list_id": i, "titulo": titulo, "preco": 1800.0 + i, "atributos": ""}
+    paginas = {("rtx%203060%20ti", 1): [ad(1, "RTX 3060 Ti"), ad(2, "RTX 3060 Ti MSI")],
+               # a 1ª página do 2º nome só repete: tem de ir à 2ª mesmo assim
+               ("rtx%203060ti", 1): [ad(2, "RTX 3060 Ti MSI")], ("rtx%203060ti", 2): [ad(3, "RTX 3060ti"), ad(4, "RTX 3060ti Asus"), ad(5, "RTX 3060ti Galax")]}
+    lidas = []
+
+    def pagina(sessao, url, exige=""):
+        q, p = url.split("q=")[1].split("&")[0], int(url.split("o=")[1].split("&")[0])
+        lidas.append((q, p))
+        return paginas.get((q, p), [])
+    antes = olx._pagina_de_busca, espera.dormir
+    olx._sessao = contextlib.nullcontext           # restaurado pelo executor
+    olx._pagina_de_busca, espera.dormir = pagina, lambda s: None
+    try:
+        novo_banco()
+        bid = db.criar_busca(validacao.busca_nova({"nome": "n", "termo": termo}))
+        b = db.obter_busca(bid)
+        assert [a["list_id"] for a in monitor.raspar_busca(b, "scan")] == [1, 2, 3, 4, 5], lidas
+        assert not any("%7C" in q or "|" in q for q, _ in lidas), lidas
+        monitor._atualizar_mercado(b)
+        assert json.loads(sql("SELECT mercado FROM buscas WHERE id=?", bid)[0][0])["n"] == 5
+    finally:
+        olx._pagina_de_busca, espera.dormir = antes
 
 
 if __name__ == "__main__":

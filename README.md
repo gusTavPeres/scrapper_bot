@@ -129,6 +129,12 @@ em 7 dias). Funciona no celular e segue o tema claro ou escuro do sistema.
 Produtos, carros e imóveis ficam separados: abas no painel, blocos no `/buscas`
 e no `/top`, e o alerta de imóvel começa com "🏠 ALUGUEL".
 
+**Vários nomes** (`rtx 3060 ti | rtx 3060ti`, até 4): a OLX casa a palavra
+inteira, então "3060ti" não acha "3060 ti". A busca lê cada nome, junta os
+anúncios sem repetir e avisa uma vez só, com o nome da busca. Um nome curto na
+lista (`7800x3d | ryzen 7800x3d | r7 7800x3d`) vira a única consulta, e os
+completos ajudam a conferir o modelo.
+
 **Memória RAM** (termo com DDR ou SODIMM, ex.: `memoria ddr5 notebook 32gb`): a
 capacidade vale pelo TOTAL do anúncio, com kits entendidos ("32GB (2x16GB)",
 "2x16gb", "16 GB x 2", "8+8", "2 pentes de 8gb"); a OLX é consultada sem a

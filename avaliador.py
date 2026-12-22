@@ -202,6 +202,22 @@ _CONECTIVOS = {"com", "de", "do", "da", "dos", "das", "para", "pra", "sem", "e",
                "em", "no", "na", "p", "c"}
 
 
+def nomes(termo: str) -> list[str]:
+    """"rtx 3060 ti | rtx 3060ti" -> cada nome do MESMO produto. A OLX casa palavra
+    inteira ("3060ti" não acha "3060 ti"): um nome só perdia quase metade dos anúncios."""
+    return [n.strip() for n in (termo or "").split("|") if n.strip()] or [""]
+
+
+def por_nome(busca: dict) -> list[dict]:
+    """A busca uma vez para cada nome que precisa de consulta própria. Nome que só
+    acrescenta palavras a outro ("ryzen 7800x3d" com "7800x3d" na lista) não consulta:
+    o curto já traz os dele, e mais (medido: 35 anúncios contra 29)."""
+    ns = nomes(busca.get("termo"))
+    p = [set(norm(n).split()) for n in ns]
+    return [{**busca, "termo": n} for i, n in enumerate(ns)
+            if not any(p[j] < p[i] or (p[j] == p[i] and j < i) for j in range(len(ns)))]
+
+
 def termo_de_busca(termo: str) -> str:
     """Só as palavras de IDENTIDADE vão p/ a OLX. Ela busca em título E descrição;
     palavras genéricas ('defeito', 'usada') normalmente não restringem, mas às vezes
@@ -218,9 +234,13 @@ def termo_de_busca(termo: str) -> str:
 
 
 # "troco por 5060", e com o que ele TEM no meio: "Troco RX 6600 8gb nova em uma RTX 3060"
-_RE_TROCA = re.compile(r"\b(troco|troca|trocar)\s+(por|em|numa?|pra|para|na|no)\b(\s+\w+){0,4}\s*$")
+_RE_TROCA = re.compile(r"\b(troco|troca|trocar)\s+(?:(?:apenas|somente|so)\s+)?(por|em|numa?|pra|para|na|no)\b(\s+\w+){0,4}[\s:-]*$")
 # só sem "vendo" no título: "Vendo ou troco celular em ótimo estado Galaxy S23" é venda
 _RE_TROCA_MEIO = re.compile(r"\b(troco|troca|trocar)\b(\s+\w+){1,5}?\s+(por|em\s+uma?|numa?|pra|para)\b(\s+\w+){0,4}\s*$")
+# sem dizer "troco" ("Rtx 2060 super + R$800 POR 3070 OU 3060TI") ou com "vendo" junto
+# ("TROCO ou VENDO RX 5600 XT por RTX 3060"): "por" + modelo nunca é preço
+_RE_TROCA_POR = re.compile(r"\+\s*(?:r\$\s*\d[\d.]*|\d[\d.]*\s*reais|volta)\b.{0,15}?\bpor\b(?:\s+\w+){0,4}\s*$|"
+                           r"\btroc[oa]\b.*\d{3,4}.*\bpor\s+(?:uma?\s+)?(?:rtx|gtx|rx|ryzen)\s*$")
 # "Rtx 5070 ti, aceito 4090 ou 5080": o que ele ACEITA na troca, não o que vende
 # (só enchimento de placa entre o verbo e o número: "aceito pix RTX 4090" é venda;
 # número só em lista "4090 ou": "aceito 1200 rtx 3060" é o PREÇO que ele aceita)
@@ -283,10 +303,11 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
         # (vizinho = número de 3+ dígitos que não é memória nem ano: "RTX 3090, 24GB"
         # e "Civic 2018/2019" são 1 modelo)
         def _vizinho(i):
-            a = re.search(r"(\d{3,})[a-z]*\s*[/,]\s*$", ti[:i])
-            d = re.match(r"[a-z]*\s*[/,]\s*(?:rtx|gtx|rx)?\s*(\d{3,})(?!\d|\s*(?:gb|tb|mb|mhz|w|km)\b)",
-                         ti[i + len(num):])
-            return bool((a and not _e_ano(a.group(1))) or (d and not _e_ano(d.group(1))))
+            # "Rtx 5070ti e Rtx5080": duas placas num anúncio, e o preço é o da menor
+            a = re.search(r"(\d{3,})[a-z]*\s*[/,]\s*$|(?:rtx|gtx|rx)\s*(\d{4})\s?(?:ti|super|xt)?\s+e\s+(?:rtx|gtx|rx)\s*$", ti[:i])
+            d = re.match(r"[a-z]*\s*[/,]\s*(?:rtx|gtx|rx)?\s*(\d{3,})(?!\d|\s*(?:gb|tb|mb|mhz|w|km)\b)|"
+                         r"\s?(?:ti|super|xt)?\s+e\s+(?:rtx|gtx|rx)\s*(\d{4})(?!\d)", ti[i + len(num):])
+            return any(m and not _e_ano(m.group(1) or m.group(2)) for m in (a, d))
         if not _e_ano(num) and all(_vizinho(i) for i in ocorr):
             return False, f"título lista vários modelos ({num} é só um deles)"
         # menção que é só comparação ("RTX 3080 (melhor que a 5070)", "RX 6900 XT
@@ -294,7 +315,7 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
         # 5060", "Rtx 5070 troca pra 5070 ti") não conta: o sufixo (Ti/Super) é
         # checado só nas menções livres
         troca = [i for i in ocorr if _RE_TROCA.search(ti[max(0, i - 40):i])
-                 or _RE_ACEITA.search(ti[max(0, i - 40):i])
+                 or _RE_ACEITA.search(ti[max(0, i - 40):i]) or _RE_TROCA_POR.search(ti[:i])
                  or (not re.search(r"\bvend", ti) and _RE_TROCA_MEIO.search(ti[max(0, i - 50):i]))]
         comparacao = [i for i in ocorr if _so_comparacao(ti, i)]
         livres = [i for i in ocorr if i not in troca and i not in comparacao]
@@ -367,6 +388,12 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
         if re.search(r"\b(?:dell|hp|lenovo|acer|asus|samsung|positivo|vostro|xps|optiplex|inspiron|"
                      r"latitude|thinkpad|ideapad|elitedesk|prodesk|aspire|vivobook|zenbook)\b", ti):
             return False, "anúncio é de máquina de marca, não do processador avulso"
+    # o mesmo p/ AMD, que se anuncia pelo chipset: "B850 + Ryzen 7 7800X3D", "Ryzen 7 9800x3d
+    # + 3060 ti", "Ryzen 9800X3D 32Gb Ddr5". Um kit na mediana estraga a referência
+    if re.search(r"\bryzen\b|\br[3579]\b|\bprocessador\b|\b\d{4}x(?:3d)?\b|^\d{4}f$", t) and not sistema and re.search(
+            r"\bplaca[\s-]*mae\b|\b(?:a[36]20|a520|b[3-6]50|b8[45]0|x[3-6]70|x870)[a-z]*\b|\b(?:rtx|gtx|rx)\s?\d{3,4}|"
+            r"\b\d+\s?gb\b.*\bddr[45]|\bddr[45]\b.*\b\d+\s?gb\b|[+|]\s*\d{4}\s?(?:ti|super|xt)\b", ti):
+        return False, "anúncio é de kit ou PC (processador + outras peças), não do processador avulso"
     # busca de processador: "CPU Intel Core i7-9700" é o processador. Só é o PC inteiro
     # ("CPU gamer") quando o título traz o resto da máquina
     cpu_e_a_peca = re.search(r"\b(?:core\s+)?i[3579]\b|\bryzen\b|\bxeon\b", t) \
@@ -550,7 +577,10 @@ def identidade(termo: str, anuncio: dict) -> tuple[bool, str]:
     top"), vale o campo Modelo da OLX — só em VEÍCULO (tem "Ano:"): em jogo e
     acessório o Modelo é a plataforma ("God of War" -> Modelo: Playstation 5).
     Só a marca no título + o resto na categoria também vale: "Dell Latitude i5"
-    em Notebooks."""
+    em Notebooks. Termo com vários nomes ("a | b"): basta bater com um."""
+    if "|" in termo:
+        votos = [identidade(n, anuncio) for n in nomes(termo)]
+        return next((v for v in votos if v[0]), votos[0])
     titulo, cat = anuncio.get("titulo") or "", anuncio.get("categoria") or ""
     atrib = anuncio.get("atributos") or ""
     if e_memoria(termo):
@@ -879,7 +909,7 @@ def variante(titulo: str, atributos: str = "") -> str:
             and not re.search(r"\b(?:rtx|gtx|rx|arc|placa|video|gddr\d?)\b", t) and (kits := pentes(titulo)):
         return f"{kits[0][0] * kits[0][1]}gb"
     for texto in (titulo, atributos):
-        if m := re.search(r"(?<![\d.,])(\d{1,4})\s?(gb|tb)\b", norm(texto or "")):
+        if m := re.search(r"(?<![\d.,])(\d{1,4})\s?(gb|tb)s?\b", norm(texto or "")):
             return m.group(1) + m.group(2)
     return ""
 
