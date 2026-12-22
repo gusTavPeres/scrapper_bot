@@ -251,6 +251,8 @@ def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
                  "novo": "🏠 <b>NOVO NO SEU FILTRO</b>",
                  "no_teto": "🔵 <b>CABE NO SEU TETO</b> — preço normal de mercado",
                  }.get(avaliacao.get("alerta"), "🟢 <b>BOA OPÇÃO</b>" if imovel else f"{_REC_EMOJI.get(rec, '⚪')} <b>{rec}</b>")
+    if avaliacao.get("alerta") == "no_teto" and avaliacao.get("avaliacao_preco") == "caro":
+        cabecalho = "🔵 <b>CABE NO SEU TETO</b> — mas acima do preço de mercado"
     if imovel and avaliacao.get("alerta") == "suspeita":
         cabecalho = "⚠️ <b>BARATO DEMAIS</b> — padrão de golpe de aluguel: nunca pague antes de visitar"
     if imovel:                                   # a modalidade na 1ª linha: não se confunde com as peças

@@ -224,23 +224,29 @@ def extrair_perfil(pagina_html: str) -> dict | None:
 
 
 _perfis: dict[str, tuple[float, dict | None]] = {}       # conta -> (quando, perfil): 1 leitura por dia
+_perfil_pausa_ate = 0.0            # /perfil/ bloqueado: 1 h sem tentar (as buscas seguem)
 
 
 def perfil_do_vendedor(sessao, pagina_html: str) -> dict | None:
     """Perfil de quem anunciou, a partir da página do anúncio. É um extra: qualquer
     falha vira None e o anúncio segue sem ele."""
+    global _perfil_pausa_ate
     m = re.search(r'publicAccountId\W{1,8}([0-9a-f]{8}-[0-9a-f-]{27})', html.unescape(pagina_html))
     if not m:
         return None
     agora, conta = time.monotonic(), m.group(1)
     if conta not in _perfis or agora - _perfis[conta][0] > 86400:
+        if agora < _perfil_pausa_ate:
+            return None
         if len(_perfis) > 500:
             _perfis.clear()
         try:
             espera.dormir(1.0)
             _perfis[conta] = (agora, extrair_perfil(_baixar(sessao, f"https://www.olx.com.br/perfil/{conta}").text))
-        except (OlxIndisponivel, espera.PrazoEstourado):
-            raise
+        except OlxIndisponivel as e:       # não pode pausar as buscas nem perder a descrição já lida
+            _perfil_pausa_ate = agora + 3600
+            logger.warning(f"perfil do vendedor bloqueado, 1 h sem tentar: {e}")
+            return None
         except Exception as e:
             logger.debug(f"perfil do vendedor: {e!r}")
             return None

@@ -4181,7 +4181,8 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     monitor.raspar_busca, monitor._preencher_descricoes = raspar, _sem_espera
     # uma por volta, a mais atrasada primeiro; 4 buscas de 30 min caberiam a cada
     # 360 s, mas o teto da espera é PAUSA_ENTRE_BUSCAS
-    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS and feitas == [ids[3]]
+    cheia = lambda p: monitor.PAUSA_ENTRE_BUSCAS - 1 < p <= monitor.PAUSA_ENTRE_BUSCAS
+    assert cheia(monitor.ciclo(maximo=1)) and feitas == [ids[3]]
     nova = criar(nome="nova", termo="rtx 5090")                  # criada no meio da fila
     monitor.ciclo(maximo=1)
     assert feitas == [ids[3], nova]
@@ -4194,7 +4195,7 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     assert feitas[2:] == [ids[3], ids[0], ids[3]], feitas
     monitor.ciclo(maximo=1); monitor.ciclo(maximo=1)
     assert feitas[5:] == [ids[2], ids[1]] and not db.buscas_para_processar()
-    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS      # nada vencido: espera cheia
+    assert cheia(monitor.ciclo(maximo=1))      # nada vencido: espera cheia
     # sem `maximo` (testes, uso direto) a volta continua fazendo todas as vencidas
     sql("UPDATE buscas SET proximo_scan=NULL")
     feitas.clear()
@@ -7561,7 +7562,14 @@ def test_p27_perfil_do_vendedor():
         olx._perfis.clear()
         olx._baixar = lambda s, url, **k: 1 / 0
         assert olx.perfil_do_vendedor(None, ad) is None
+        # /perfil/ bloqueado: o anúncio segue, as buscas não param e não insiste por 1 h
+        def bloqueio(s, url, **k):
+            lidas.append(url)
+            raise olx.OlxIndisponivel("403")
+        olx._baixar, n = bloqueio, len(lidas)
+        assert olx.perfil_do_vendedor(None, ad) is None and olx.perfil_do_vendedor(None, ad) is None and len(lidas) == n + 1
     finally:
+        olx._perfil_pausa_ate = 0.0
         olx._baixar = antes
         olx._perfis.clear()
 
@@ -7595,9 +7603,65 @@ def test_p27_buscas_iguais_dividem_a_leitura():
         monitor._paginas.update({u: (t - 601, x) for u, (t, x) in monitor._paginas.items()})
         monitor.raspar_busca(db.obter_busca(b), "scan")
         assert len(urls) == n + 6                                             # venceu: lê de novo
+        db.forcar_scan(a)                                                     # "varrer agora": nunca a guardada
+        monitor.raspar_busca(db.obter_busca(a), "scan")
+        assert len(urls) == n + 8
+        # mais páginas do que o limite no grupo: relê só com o teto da própria busca
+        monitor._paginas.clear()
+        olx._pagina_de_busca = lambda s, url, exige="": urls.append(url) or (
+            [{"url": f"https://x/a-{len(urls)}", "list_id": len(urls), "titulo": "Memória", "preco": 1900.0, "atributos": ""}]
+            if "pe=2200" in url else [])
+        monitor.raspar_busca(db.obter_busca(a), "scan")
+        assert "pe=1100" in urls[-1]
     finally:
         olx._pagina_de_busca = antes
         monitor._paginas.clear()
+
+
+def test_p27_teto_que_sobe_sozinho_avisa():
+    """A medição do mercado põe todos na fila em silêncio; o teto novo tem de tirar do silêncio."""
+    novo_banco()
+    bid = db.criar_busca(validacao.busca_nova({"nome": "n", "termo": "rtx 3090", "preco_max": 6500,
+                                               "filtros_extra": {"abaixo_do_mercado": 10, "avisar_no_teto": 1}}))
+    db.salvar_mercado(bid, {"n": 40, "mediana": 7500, "variantes": {}})
+    aid, _, _ = db.upsert_anuncio(bid, {"url": "https://x/a-1", "list_id": 1, "titulo": "RTX 3090 24GB Zotac", "preco": 7000.0,
+                                        "local": "X", "data_postagem": "", "envio": "com_envio", "atributos": ""})
+    db.atualizar_descricao(aid, bid, _item()["descricao"])
+    n = types.SimpleNamespace(enviados=[], falha_de_rede=lambda: False, enviar_resumo=lambda *a, **k: True)
+    n.enviar_resultado = lambda item, av: n.enviados.append(av["alerta"]) or True
+    avaliador.processar_fila(n)
+    assert n.enviados == []
+    ads = [{"url": f"https://x/m-{i}", "list_id": 10 + i, "titulo": "RTX 3090", "preco": 8000.0, "atributos": ""} for i in range(6)]
+    antes, olx._sessao = olx._pagina_de_busca, contextlib.nullcontext
+    olx._pagina_de_busca = lambda s, url, exige="": ads
+    try:
+        monitor._atualizar_mercado(db.obter_busca(bid))
+    finally:
+        olx._pagina_de_busca = antes
+    assert db.obter_busca(bid)["preco_max"] == 7150
+    avaliador.processar_fila(n)
+    assert n.enviados == ["no_teto"], n.enviados
+
+
+def test_p27_achados_da_revisao():
+    bate = lambda t, titulo: avaliador.identidade(t, {"titulo": titulo})[0]
+    x3d = "7800x3d | ryzen 7800x3d | r7 7800x3d | processador 7800x3d"
+    for titulo in ("Processador Ryzen 7 7800X3D, aceito troca por RTX 4070", "Vendo Ryzen 7 7800X3D ou troco por RX 7900 XT",
+                   "Processador Ryzen 7 7800X3D (sem placa mãe)", "Ryzen 7 7800X3D na caixa - compatível B650 / X670"):
+        assert bate(x3d, titulo), titulo
+    for termo, titulo in (("asus tuf a15 ryzen 7", "Asus TUF A15 Ryzen 7 RTX 3050 16GB DDR5"),
+                          ("ideapad ryzen 5", "Lenovo Ideapad Ryzen 5 8GB DDR4 256GB")):
+        assert bate(termo, titulo), titulo
+    assert not bate(x3d, "B650 + Ryzen 7 7800X3D troco por notebook")
+    tela = avaliar(_item(termo="iphone 11", titulo="iPhone 11 128gb só troca de tela", preco=900, preco_max=1200), [])
+    assert not any("TROCA" in c for c in tela["contras"])
+    teto = lambda atual, med, minimo=0, **ex: avaliador.teto_automatico(
+        {"preco_max": atual, "preco_min": minimo, "filtros_extra": {"abaixo_do_mercado": 22, **ex}}, med)
+    assert teto(1700, 1800, 1500) == 1530 and teto(1600, 1800, 1500) == 1500 and teto(1500, 1800, 1500) is None
+    assert teto(2400, 9000, teto_limite=2499) == 2499
+    for titulo, tem in (("Memória Ram DDR4 Corsair 3200mhz CL 16 32GB (2x16GB)", {32}), ("Memória Dell Alienware 16 32GB", {32}),
+                        ("Memória DDR5 8/16/32gb", {8, 16, 32})):
+        assert avaliador.capacidades(titulo) == tem, (titulo, avaliador.capacidades(titulo))
 
 
 def test_p27_avisos_falsos_da_auditoria():
@@ -7622,7 +7686,7 @@ def test_p27_passo_acompanha_a_quantidade_de_buscas():
     monitor.processar_busca = _sem_espera
     cria = lambda n, i: [db.criar_busca(validacao.busca_nova({"nome": f"b{x}", "termo": f"rtx {x}", "intervalo_min": i})) for x in range(1000, 1000 + n)]
     cria(3, 30)
-    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS
+    assert 29 < monitor.ciclo(maximo=1) <= monitor.PAUSA_ENTRE_BUSCAS
     cria(46, 30), cria(21, 60)
     sql("UPDATE buscas SET proximo_scan=datetime('now','+20 minutes')")       # nenhuma atrasada
     p = monitor.ciclo(maximo=1)

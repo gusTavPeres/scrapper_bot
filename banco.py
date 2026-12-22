@@ -651,8 +651,11 @@ def atualizar_busca(busca_id: int, dados: dict) -> set:
 def reenfileirar_busca(busca_id: int):
     """Reavalia todos os anúncios da busca (podendo alertar): as regras dela mudaram."""
     with get_conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade) "
-                     "SELECT id, busca_id, 0 FROM anuncios WHERE busca_id=?", (busca_id,))
+        # quem já estava na fila em silêncio (-1: a medição do mercado põe todos) sobe p/ 0:
+        # com IGNORE, o anúncio que passava a caber no teto automático nunca avisava
+        conn.execute("INSERT INTO fila (anuncio_id, busca_id, prioridade) "
+                     "SELECT id, busca_id, 0 FROM anuncios WHERE busca_id=? "
+                     "ON CONFLICT(anuncio_id) DO UPDATE SET prioridade=MAX(prioridade, 0)", (busca_id,))
 
 
 def listar_buscas() -> list[dict]:

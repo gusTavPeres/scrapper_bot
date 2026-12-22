@@ -391,9 +391,13 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
             return False, "anúncio é de máquina de marca, não do processador avulso"
     # o mesmo p/ AMD, que se anuncia pelo chipset: "B850 + Ryzen 7 7800X3D", "Ryzen 7 9800x3d
     # + 3060 ti", "Ryzen 9800X3D 32Gb Ddr5". Um kit na mediana estraga a referência
-    if re.search(r"\bryzen\b|\br[3579]\b|\bprocessador\b|\b\d{4}x(?:3d)?\b|^\d{4}f$", t) and not sistema and re.search(
+    # (só quando o termo é um processador e nada mais: "ideapad ryzen 5" procura o notebook; e só
+    # no que está à venda: "aceito troca por RTX 4070", "sem placa mãe", "compatível B650" não é kit)
+    if re.fullmatch(r"(?:(?:processador|cpu|amd|intel|core|ryzen|threadripper|r[3579]|i[3579]|\d)\s+)*\d{4}[a-z0-9]*", t.strip()) \
+            and re.search(
             r"\bplaca[\s-]*mae\b|\b(?:a[36]20|a520|b[3-6]50|b8[45]0|x[3-6]70|x870)[a-z]*\b|\b(?:rtx|gtx|rx)\s?\d{3,4}|"
-            r"\b\d+\s?gb\b.*\bddr[45]|\bddr[45]\b.*\b\d+\s?gb\b|[+|]\s*\d{4}\s?(?:ti|super|xt)\b", ti):
+            r"\b\d+\s?gb\b.*\bddr[45]|\bddr[45]\b.*\b\d+\s?gb\b|[+|]\s*\d{4}\s?(?:ti|super|xt)\b",
+            re.split(r"\btroc[oa]\w*\b.*?\bpor\b|\bsem\s+(?:a\s+)?placa|\bcompativel|\bpara\b|\bfunciona\b|\baceit[oa]\b", ti)[0]):
         return False, "anúncio é de kit ou PC (processador + outras peças), não do processador avulso"
     # busca de processador: "CPU Intel Core i7-9700" é o processador. Só é o PC inteiro
     # ("CPU gamer") quando o título traz o resto da máquina
@@ -483,8 +487,10 @@ def capacidades(texto: str) -> set[int]:
     t = _RE_SOMA.sub(" ", t)
     soltos = {int(n) for n in re.findall(r"(?<![\d.,x])(\d{1,3})\s?(?:gb|gigas?|g)\b", t)}
     # "DDR5 8 16 e 32 gb": só o último leva o "gb" (8+: "DDR 4 16gb" e "2 16gb" não são lista)
-    for m in re.finditer(r"(?<![\w.,])((?:\d{1,3}(?:\s*[,/]\s*|\s+e\s+|\s+ou\s+|\s+))+)\d{1,3}\s?gb\b", t):
-        soltos |= {int(n) for n in re.findall(r"\d+", m.group(1)) if int(n) >= 8}
+    # "CL 16 32GB" é latência; sem vírgula, barra, "e" ou "ou" não é lista ("Alienware 16 32GB")
+    for m in re.finditer(r"(?<![\w.,])((?:\d{1,3}(?:\s*[,/]\s*|\s+e\s+|\s+ou\s+|\s+))+)\d{1,3}\s?gb\b", re.sub(r"\bcl\s?\d{1,2}\b", "cl", t)):
+        if re.search(r"[,/]|\b(?:e|ou)\b", m.group(1)):
+            soltos |= {int(n) for n in re.findall(r"\d+", m.group(1)) if int(n) >= 8}
     return {c for c in soltos if c in _TAMANHOS} | {n * tam for n, tam in pentes(texto)}
 
 
@@ -1096,8 +1102,9 @@ def teto_automatico(busca: dict, mediana: float) -> int | None:
     novo = mediana * (1 - ex["abaixo_do_mercado"] / 100)
     if atual:
         novo = min(max(novo, atual * 0.9), atual * 1.1)
-    novo = min(novo, ex.get("teto_limite") or novo)
     novo = round(novo / 10) * 10 if novo >= 200 else round(novo)
+    # os limites do usuário depois de arredondar; abaixo do preço mínimo a busca não acharia nada
+    novo = max(min(novo, ex.get("teto_limite") or novo), busca.get("preco_min") or 0)
     return novo if novo and (not atual or abs(novo / atual - 1) >= 0.03) else None
 
 
@@ -1735,7 +1742,7 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
     score, pros, contras, obs, motivos = 6, [], [], [], []
     # "Troco rtx 5060 por rx 9060xt": quem anuncia quer OUTRA coisa, não dinheiro.
     # "Vendo ou troco"/"aceito troca" é venda.
-    so_troca = bool(re.search(r"^\W*(troco|troca|permuto|permuta)\b|\b(?:apenas|somente|so)\s+(?:para\s+|por\s+|em\s+)?trocas?\b",
+    so_troca = bool(re.search(r"^\W*(troco|troca|permuto|permuta)\b|\b(?:apenas|somente|so)\s+(?:para\s+|por\s+|em\s+)?trocas?\b(?!\s+(?:de|da|do|a|o)\b)",
                               norm(titulo))) and not any(
         afirmado(texto, k) for k in ("vendo", "venda", "vender", "vende-se", "vende se"))
     if so_troca:

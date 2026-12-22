@@ -1035,6 +1035,8 @@ async function salvarBusca(evento) {
     dados[campo] = $(id).value.trim();
   }
   for (const c of ["intervalo_min", "preco_min", "preco_max"]) dados[c] = parseInt(dados[c]) || 0;
+  // teto automático: o do formulário pode ser de antes da última medição do bot
+  if (bid && $("f-preco-max").readOnly) delete dados.preco_max;
   dados.estado = dados.estado.toLowerCase() || "brasil";
   const linhas = id => $(id).value.split("\n").map(s => s.trim()).filter(Boolean);
   dados.criterios_inclusao = linhas("f-inclusao");
@@ -1054,6 +1056,7 @@ async function salvarBusca(evento) {
     const antes = bid ? buscas.find(x => x.id == bid) : null;
     // deixou de ser imóvel: os filtros de imóvel não valem mais
     if (antes?.tipo === "imovel") dados.filtros_extra = {};
+    if (dados.tipo === "carro" && antes?.tipo === "produto") dados.filtros_extra = {};   // os de produto não valem em carro
     if (dados.tipo === "produto") {    // junta aos que o painel não mostra (pente_min)
       const { abaixo_do_mercado, teto_limite, avisar_no_teto, ...outros } = dados.filtros_extra || antes?.filtros_extra || {};
       dados.filtros_extra = outros;

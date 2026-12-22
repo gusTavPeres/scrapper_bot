@@ -93,11 +93,14 @@ def _grupo(busca: dict) -> list[dict]:
     return g if len(g) > 1 and any(b["id"] == busca.get("id") for b in g) else []
 
 
-def _ler_pagina(sessao, url: str, grupo: list[dict], exige: str = "") -> list[dict] | None:
-    """Página da OLX; em grupo, reaproveita a que outra busca dele leu há pouco."""
+def _ler_pagina(sessao, url: str, grupo: list[dict], exige: str = "", fresca: bool = False) -> list[dict] | None:
+    """Página da OLX, com a pausa entre leituras; em grupo, reaproveita (sem pausa) a que
+    outra busca dele leu há pouco. `fresca`: o usuário pediu p/ varrer agora."""
     agora = time.monotonic()
-    if grupo and url in _paginas and agora - _paginas[url][0] < VALE_PAGINA:
+    vale = min([VALE_PAGINA] + [30 * b["intervalo_min"] for b in grupo])     # até meio intervalo
+    if grupo and not fresca and url in _paginas and agora - _paginas[url][0] < vale:
         return [dict(a) for a in _paginas[url][1]]
+    espera.dormir(1.5)
     ads = olx._pagina_de_busca(sessao, url, exige=exige)
     if grupo and ads is not None:
         for u in [u for u, (t, _) in _paginas.items() if agora - t >= VALE_PAGINA]:
@@ -107,7 +110,7 @@ def _ler_pagina(sessao, url: str, grupo: list[dict], exige: str = "") -> list[di
     return ads
 
 
-def raspar_busca(busca: dict, fase: str) -> list[dict]:
+def raspar_busca(busca: dict, fase: str, em_grupo: bool = True) -> list[dict]:
     """SCAN: todas as páginas (até 25). MONITOR: as mais novas por data, até a
     primeira página sem NENHUM anúncio novo p/ o banco (antes eram 2 fixas: mais
     de 100 anúncios novos entre dois scans = os excedentes só no full diário)."""
@@ -118,13 +121,12 @@ def raspar_busca(busca: dict, fase: str) -> list[dict]:
     max_pags = 25 if fase == "scan" else 10
     # em grupo, todas consultam até o maior teto (0 = sem teto): a mesma URL, uma leitura só.
     # O teto de cada uma é aplicado depois, em filtrar_produtos
-    grupo = _grupo(busca)
+    grupo = _grupo(busca) if em_grupo else []
+    fresca = busca.get("proximo_scan", "") is None         # busca nova, editada ou "varrer agora"
     tetos = [b["preco_max"] or 0 for b in grupo]
     comum = {"preco_max": 0 if 0 in tetos else max(tetos)} if grupo else {}
     with olx._sessao() as sessao:
-        for i, um in enumerate(avaliador.por_nome(busca)):     # "a | b": lê cada nome e junta
-            if i:
-                espera.dormir(1.5)
+        for um in avaliador.por_nome(busca):                   # "a | b": lê cada nome e junta
             lidos = set()                                      # deste nome: decide onde parar
             for pagina in range(1, max_pags + 1):
                 url = olx._montar_url({**um, **comum}, pagina)
@@ -132,7 +134,7 @@ def raspar_busca(busca: dict, fase: str) -> list[dict]:
                 ads = None
                 for _ in range(2):                    # resposta truncada ocasional: 1 retry
                     # só na 1ª página: basta p/ saber se a cidade existe
-                    ads = _ler_pagina(sessao, url, grupo, exige if pagina == 1 else "")
+                    ads = _ler_pagina(sessao, url, grupo, exige if pagina == 1 else "", fresca)
                     if ads is not None:
                         break
                     espera.dormir(3)
@@ -152,7 +154,11 @@ def raspar_busca(busca: dict, fase: str) -> list[dict]:
                 if fase == "monitor" and (len(db.conhecidos(busca["id"], relevantes)) == len(relevantes)
                                           if relevantes else _ja_lido(novos, busca)):
                     break
-                espera.dormir(1.5)
+            else:
+                if grupo:
+                    # o teto do grupo trouxe páginas demais: os mais velhos desta busca
+                    # ficariam além do limite. Relê só com o teto dela
+                    return raspar_busca(busca, fase, em_grupo=False)
     return todos
 
 
@@ -170,7 +176,7 @@ def _preencher_descricoes(busca: dict, limite: int = 60):
                 desc, cep = olx.extrair_descricao(pagina), olx._extrair_cep(pagina)
                 geo._geocodificar_cep(busca, cep)
                 # '(sem descrição)' marca visita feita — evita refetch eterno
-                perfil = olx.perfil_do_vendedor(sessao, pagina) if busca.get("tipo") != "imovel" else None
+                perfil = olx.perfil_do_vendedor(sessao, pagina) if busca.get("tipo", "produto") == "produto" else None
                 db.atualizar_descricao(a["id"], busca["id"], desc or "(sem descrição)", cep,
                                        json.dumps(perfil, ensure_ascii=False) if perfil else "")
                 ok += 1
@@ -213,7 +219,6 @@ def _atualizar_mercado(busca: dict):
                 lidos = set()
                 for pagina in range(1, 6):
                     ads = _ler_pagina(sessao, olx._montar_url(um, pagina, teto=False), grupo)
-                    espera.dormir(1.5)
                     novos = [a for a in ads or [] if (a["list_id"] or a["url"]) not in lidos]
                     if not novos:
                         break
@@ -662,8 +667,8 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
             logger.exception(f"foto diária das métricas falhou ({_metricas_tentativas} tentativa(s) restantes)")
     if buscas:
         _vigiar_ram()
-    # passo curto conta de início a início: o tempo da própria leitura não atrasa a fila
-    return passo if passo == PAUSA_ENTRE_BUSCAS else max(5, passo - (time.monotonic() - inicio))
+    # de início a início: o tempo da própria leitura não atrasa a fila
+    return max(5, passo - (time.monotonic() - inicio))
 
 
 def laco():
