@@ -249,6 +249,7 @@ def enviar_resultado(anuncio: dict, avaliacao: dict) -> bool:
     cabecalho = {"negociar": "🟡 <b>VALE NEGOCIAR</b> — o preço compensa as ressalvas",
                  "suspeita": "⚠️ <b>PECHINCHA SUSPEITA</b> — barato demais, com sinal de golpe: confira antes",
                  "novo": "🏠 <b>NOVO NO SEU FILTRO</b>",
+                 "no_teto": "🔵 <b>CABE NO SEU TETO</b> — preço normal de mercado",
                  }.get(avaliacao.get("alerta"), "🟢 <b>BOA OPÇÃO</b>" if imovel else f"{_REC_EMOJI.get(rec, '⚪')} <b>{rec}</b>")
     if imovel and avaliacao.get("alerta") == "suspeita":
         cabecalho = "⚠️ <b>BARATO DEMAIS</b> — padrão de golpe de aluguel: nunca pague antes de visitar"
@@ -340,7 +341,10 @@ _OPCOES_COMUNS = (
 
 _AJUDA_ADD = (
     "➕ <b>/add &lt;termo&gt; [opções]</b> — busca geral na OLX\n\n" + _OPCOES_COMUNS +
-    "\nVários nomes do mesmo produto: <code>/add rtx 3060 ti | rtx 3060ti</code>"
+    "\nVários nomes do mesmo produto: <code>/add rtx 3060 ti | rtx 3060ti</code>\n"
+    "<code>abaixo=22</code> — teto automático: 22% abaixo da mediana, refeito todo dia "
+    "(<code>limite=7000</code> = até onde ele pode subir)\n"
+    "<code>avisar=teto</code> — avisa tudo que cabe no teto, mesmo a preço normal\n"
     "\nEx.: <code>/add rtx 4090 max=8000 vendedor=particular "
     "obs= só com nota fiscal, nada de mineração</code>"
 )
@@ -464,6 +468,9 @@ def _parse_add(args: list[str], tipo: str = "produto"):
                 dados["filtro_vendedor"] = v
             elif k == "garantia":
                 dados["garantia"] = _GARANTIA[v]
+            elif k in ("abaixo", "limite", "avisar") and tipo == "produto":
+                extras[{"abaixo": "abaixo_do_mercado", "limite": "teto_limite", "avisar": "avisar_no_teto"}[k]] = \
+                    int(v in ("1", "teto", "sim")) if k == "avisar" else _inteiro(v.rstrip("%"))
             elif k in ("condicao", "condição"):
                 dados["condicao"] = v
             elif k in ("tipo", "categoria"):

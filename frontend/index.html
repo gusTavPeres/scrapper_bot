@@ -80,6 +80,15 @@
           <label class="campo-rotulo">Preço máximo (R$) <span class="dica" id="dica-teto">(0 = sem teto; até 10% acima também avisa)</span>
             <input type="number" id="f-preco-max" class="campo" value="0" min="0">
           </label>
+          <label class="campo-rotulo" data-so="produto">Teto automático <span class="dica">(% abaixo da mediana; vazio = teto fixo)</span>
+            <input type="number" id="f-abaixo" class="campo" min="0" max="60" placeholder="Ex: 22">
+          </label>
+          <label class="campo-rotulo" data-so="produto">O automático sobe até (R$) <span class="dica">(vazio = sem limite)</span>
+            <input type="number" id="f-limite" class="campo" min="0">
+          </label>
+          <label class="categoria-opcao" data-so="produto">
+            <input type="checkbox" id="f-avisar"> Avisar tudo que cabe no teto, mesmo a preço normal
+          </label>
         </div>
       </fieldset>
 

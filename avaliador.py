@@ -1082,6 +1082,44 @@ def _extras(d: dict) -> dict:
     return e if isinstance(e, dict) else {}
 
 
+def teto_automatico(busca: dict, mediana: float) -> int | None:
+    """Teto novo da busca que acompanha o mercado (filtros_extra.abaixo_do_mercado = N%
+    abaixo da mediana), ou None se não muda. Anda no máximo 10% por dia (uma medição ruim
+    não leva o teto junto), ignora variação < 3% e não passa de teto_limite."""
+    ex, atual = _extras(busca), busca.get("preco_max") or 0
+    if not ex.get("abaixo_do_mercado") or not mediana:
+        return None
+    novo = mediana * (1 - ex["abaixo_do_mercado"] / 100)
+    if atual:
+        novo = min(max(novo, atual * 0.9), atual * 1.1)
+    novo = min(novo, ex.get("teto_limite") or novo)
+    novo = round(novo / 10) * 10 if novo >= 200 else round(novo)
+    return novo if novo and (not atual or abs(novo / atual - 1) >= 0.03) else None
+
+
+def _sobre_o_vendedor(perfil) -> tuple[str, str]:
+    """("pro" | "contra" | "obs" | "", texto) do histórico público de quem vende."""
+    try:
+        p = json.loads(perfil) if isinstance(perfil, str) else perfil
+    except ValueError:
+        p = None
+    if not p:
+        return "", ""
+    s = lambda n, um, varios: f"{n} {um if n == 1 else varios}"
+    canc = f", {s(p['canceladas'], 'cancelada', 'canceladas')}" if p["canceladas"] else ""
+    no_ar = f", {p['no_ar']} anúncios no ar" if p["no_ar"] >= 5 else ""
+    if p["vendas"]:
+        nota = f", nota {p['nota']:.1f} ({p['avaliacoes']})".replace(".", ",") if p["avaliacoes"] else ""
+        bom = p["vendas"] >= 5 and p["avaliacoes"] >= 3 and p["nota"] >= 4.5
+        return "pro" if bom else "obs", f"vendedor: {s(p['vendas'], 'venda', 'vendas')} pela OLX{canc}{nota}{no_ar}"
+    # muitos anúncios e nenhuma venda concluída: o retrato do golpe em série
+    serie = p["em_90_dias"] >= 10
+    return "contra" if serie else "obs", (
+        f"vendedor sem venda concluída na OLX{canc}"
+        + (f" e {p['em_90_dias']} anúncios em 90 dias" if serie else "")
+        + (f" (conta de {p['desde']})" if p["desde"] else ""))
+
+
 def _palavras(t) -> str:
     return re.sub(r"[^a-z0-9]+", " ", norm(t)).strip()
 
@@ -1881,6 +1919,10 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         pros.insert(0, "você marcou 👍")
         if not ok:
             obs.append(f"As regras descartariam ({motivo}) — mantido pelo seu 👍")
+    # só informa (não mexe na nota); no começo da lista: o alerta mostra as primeiras
+    lado, sobre = _sobre_o_vendedor(item.get("perfil"))
+    if lado:
+        {"pro": pros, "contra": contras, "obs": obs}[lado].insert(0, sobre)
 
     # ── tetos de score: o que impede COMPRAR ──
     if gmax == 3:
@@ -1914,6 +1956,9 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
               else "comprar" if rec == "COMPRAR"
               else "negociar" if rec == "VER" and avp == "bom" and gmax < 3
               and not golpe and not so_troca
+              # o usuário pediu p/ saber de tudo que cabe no teto, mesmo a preço normal
+              else "no_teto" if _extras(item).get("avisar_no_teto") and rec == "VER" and teto and preco > 0
+              and not excesso and avp != "suspeito" and gmax < 3 and not golpe and not so_troca
               else "")
     if excesso and avp != "suspeito":
         avp = "acima_teto"           # o rótulo de preço diz o que mais importa: passou do teto

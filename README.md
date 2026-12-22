@@ -135,6 +135,18 @@ anúncios sem repetir e avisa uma vez só, com o nome da busca. Um nome curto na
 lista (`7800x3d | ryzen 7800x3d | r7 7800x3d`) vira a única consulta, e os
 completos ajudam a conferir o modelo.
 
+**Teto automático** (painel, ou `/add … abaixo=22 limite=7000`): o teto passa a
+ser N% abaixo da mediana medida todo dia, andando no máximo 10% por dia. Com
+menos de 5 anúncios comparáveis ele fica como está. **Avisar no teto**
+(`avisar=teto`): alerta tudo que cabe no teto, sem exigir preço de pechincha.
+
+**Vendedor**: o alerta mostra o histórico público de quem anuncia (vendas pela
+Garantia da OLX, canceladas, nota, anúncios no ar). Só informa, não muda a nota.
+
+**Consultas repetidas**: buscas que perguntam o mesmo à OLX e só diferem no teto
+ou na conferência (memória de 16/32/64 GB, placa boa e com defeito) dividem uma
+leitura.
+
 **Memória RAM** (termo com DDR ou SODIMM, ex.: `memoria ddr5 notebook 32gb`): a
 capacidade vale pelo TOTAL do anúncio, com kits entendidos ("32GB (2x16GB)",
 "2x16gb", "16 GB x 2", "8+8", "2 pentes de 8gb"); a OLX é consultada sem a

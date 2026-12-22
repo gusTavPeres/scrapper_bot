@@ -7494,6 +7494,112 @@ def test_p26_sem_perfil_fica_desligado():
         os.environ["VAGAS_DESLIGADO"] = "1"
 
 
+def test_p27_teto_automatico():
+    """O teto acompanha a mediana, no máximo 10% por dia, sem tremer por < 3%."""
+    t = lambda atual, med, **ex: avaliador.teto_automatico({"preco_max": atual, "filtros_extra": {"abaixo_do_mercado": 22, **ex}}, med)
+    assert t(780, 1000) is None and t(800, 1010) is None          # 780 e 788: dentro dos 3%
+    assert t(0, 1000) == 780 and t(1000, 1200) == 940
+    assert t(1000, 300) == 900 and t(1000, 9000) == 1100          # medição estranha: anda só 10%
+    assert t(1000, 9000, teto_limite=1050) == 1050 and t(1000, 0) is None
+    assert avaliador.teto_automatico({"preco_max": 1000, "filtros_extra": {}}, 5000) is None
+    extras = lambda e: validacao.busca_nova({"nome": "n", "termo": "rtx 3090", "filtros_extra": e})["filtros_extra"]
+    assert extras({"abaixo_do_mercado": "22", "teto_limite": "", "avisar_no_teto": False}) == {"abaixo_do_mercado": 22}
+    for ruim in ({"abaixo_do_mercado": 90}, {"abaixo_do_mercado": "x"}, {"avisar_no_teto": 5}):
+        try:
+            extras(ruim)
+        except ValueError:
+            continue
+        raise AssertionError(ruim)
+    dados, erro = tg._parse_add("rtx 3090 abaixo=18% limite=7000 avisar=teto".split())
+    assert not erro and dados["filtros_extra"] == {"abaixo_do_mercado": 18, "teto_limite": 7000, "avisar_no_teto": 1}, dados
+    # ponta a ponta, partindo de busca sem teto: mede e grava
+    novo_banco()
+    bid = db.criar_busca(validacao.busca_nova({"nome": "n", "termo": "rtx 3090", "filtros_extra": {"abaixo_do_mercado": 20}}))
+    assert db.mercado_vencido(bid)
+    ads = [{"url": f"https://x/a-{i}", "list_id": i, "titulo": "RTX 3090", "preco": 1000.0, "atributos": ""} for i in range(1, 7)]
+    antes, olx._sessao = olx._pagina_de_busca, contextlib.nullcontext
+    olx._pagina_de_busca = lambda s, url, exige="": ads
+    try:
+        monitor._atualizar_mercado(db.obter_busca(bid))
+    finally:
+        olx._pagina_de_busca = antes
+    assert db.obter_busca(bid)["preco_max"] == 800 and not db.mercado_vencido(bid)
+
+
+def test_p27_avisar_no_teto():
+    """Preço normal que cabe no teto só alerta quando a busca pede; defeito e golpe, nunca."""
+    m = json.dumps({"n": 40, "mediana": 7899, "variantes": {}})
+    it = lambda preco, ex, **kw: avaliar(_item(termo="rtx 3090", titulo="RTX 3090 24GB Zotac", preco=preco,
+                                               preco_max=6500, mercado=m, filtros_extra=ex, **kw), [])["alerta"]
+    assert it(6500, {}) == "" and it(6500, {"avisar_no_teto": 1}) == "no_teto"
+    assert it(6000, {"avisar_no_teto": 1}) == "comprar" and it(6700, {"avisar_no_teto": 1}) == ""
+    assert it(6500, {"avisar_no_teto": 1}, descricao="Placa não dá vídeo, vendo para retirada de peças.") == ""
+    assert it(6500, {"avisar_no_teto": 1}, descricao="Envio após pix antecipado, sem exceção, placa em ótimo estado.") == ""
+
+
+def test_p27_perfil_do_vendedor():
+    pagina = lambda **k: "Na OLX desde agosto de 2022 " + json.dumps({"sellerAdsHistory": {
+        "salesAmounts": 36, "canceledSalesAmounts": 19, "publishedAdsCount": 13, "ads90DaysHistoryCount": 198, **k},
+        "sellerRatings": {"averageRating": 5, "totalElements": 31}}, separators=(",", ":")).replace('"', '\\"')
+    p = olx.extrair_perfil(pagina())
+    assert p == {"vendas": 36, "canceladas": 19, "no_ar": 13, "em_90_dias": 198, "nota": 5.0, "avaliacoes": 31, "desde": "agosto de 2022"}, p
+    assert olx.extrair_perfil("<html>outra coisa</html>") is None
+    diz = lambda perfil: avaliar(_item(perfil=json.dumps(perfil)), [])
+    assert "36 vendas pela OLX, 19 canceladas, nota 5,0 (31), 13 anúncios no ar" in diz(p)["pros"][0]
+    assert "sem venda concluída" in diz({**p, "vendas": 0})["contras"][0] and "198 anúncios" in diz({**p, "vendas": 0})["contras"][0]
+    assert "sem venda concluída" in diz({**p, "vendas": 0, "em_90_dias": 2})["observacoes"][0]
+    assert diz(p)["score"] == avaliar(_item(), [])["score"] == avaliar(_item(perfil="{quebrado"), [])["score"]
+    # uma leitura por conta; falha não derruba o anúncio
+    lidas, conta = [], "13900e5f-1c5a-485f-922b-82fdf2e129b0"
+    antes = olx._baixar
+    olx._baixar = lambda s, url, **k: lidas.append(url) or types.SimpleNamespace(text=pagina())
+    olx._perfis.clear()
+    try:
+        ad = '\\"publicAccountId\\":\\"' + conta + '\\"'
+        assert olx.perfil_do_vendedor(None, ad) == p == olx.perfil_do_vendedor(None, ad) and len(lidas) == 1 and conta in lidas[0]
+        assert olx.perfil_do_vendedor(None, "sem conta") is None
+        olx._perfis.clear()
+        olx._baixar = lambda s, url, **k: 1 / 0
+        assert olx.perfil_do_vendedor(None, ad) is None
+    finally:
+        olx._baixar = antes
+        olx._perfis.clear()
+
+
+def test_p27_buscas_iguais_dividem_a_leitura():
+    """16/32 GB fazem a mesma pergunta à OLX: a 2ª usa a leitura da 1ª, cada uma com seu teto."""
+    novo_banco()
+    monitor._paginas.clear()
+    cria = lambda termo, teto: db.criar_busca(validacao.busca_nova({"nome": termo, "termo": termo, "preco_max": teto}))
+    a, b, c = cria("memoria ddr5 notebook 16gb", 1000), cria("memoria ddr5 notebook 32gb", 2000), cria("rtx 3090", 3000)
+    urls = []
+
+    def pagina(sessao, url, exige=""):
+        urls.append(url)
+        return [{"url": f"https://x/a-{i}", "list_id": i, "titulo": "Memória", "preco": p, "atributos": "", "data_postagem": "2026-01-01T00:00:00-03:00"}
+                for i, p in ((1, 900.0), (2, 1900.0))] if "o=1&" in url else []
+    antes, olx._sessao = olx._pagina_de_busca, contextlib.nullcontext
+    olx._pagina_de_busca = pagina
+    try:
+        sql("UPDATE buscas SET proximo_scan=datetime('now','+20 minutes'), ultimo_scan=datetime('now','-15 minutes')")
+        monitor.raspar_busca(db.obter_busca(a), "scan")
+        n = len(urls)
+        assert n == 2 and all("pe=2200" in u for u in urls), urls
+        assert {x["id"] for x in db.buscas_para_processar()} == {a, b}        # a irmã veio p/ já; a 3090 não
+        r = monitor.raspar_busca(db.obter_busca(b), "scan")
+        assert len(urls) == n and len(r) == 2                                 # nenhuma consulta nova
+        assert [x["list_id"] for x in olx.filtrar_produtos(db.obter_busca(a), r)] == [1]
+        monitor.raspar_busca(db.obter_busca(c), "scan")
+        monitor.raspar_busca(db.obter_busca(c), "scan")
+        assert len(urls) == n + 4                                             # sem grupo: sempre lê de novo
+        monitor._paginas.update({u: (t - 601, x) for u, (t, x) in monitor._paginas.items()})
+        monitor.raspar_busca(db.obter_busca(b), "scan")
+        assert len(urls) == n + 6                                             # venceu: lê de novo
+    finally:
+        olx._pagina_de_busca = antes
+        monitor._paginas.clear()
+
+
 def test_p27_troca_duas_placas_e_gbs():
     """Avisos falsos reais: o que o vendedor QUER na troca, e duas placas num preço só."""
     for termo, titulo, sim in (

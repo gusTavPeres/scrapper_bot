@@ -128,6 +128,8 @@ def init_db():
         # CREATE (o de produção ficou sem a coluna e o laço inteiro parou)
         if "cep" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
             conn.execute("ALTER TABLE anuncios ADD COLUMN cep TEXT DEFAULT ''")
+        if "perfil" not in {r[1] for r in conn.execute("PRAGMA table_info(anuncios)")}:
+            conn.execute("ALTER TABLE anuncios ADD COLUMN perfil TEXT DEFAULT ''")
         if "mercado" not in {r[1] for r in conn.execute("PRAGMA table_info(buscas)")}:
             conn.execute("ALTER TABLE buscas ADD COLUMN mercado TEXT DEFAULT ''")
         # última vez que a página do anúncio respondeu "no ar" (conferência pelo cabeçalho)
@@ -742,11 +744,13 @@ def mercado_vencido(busca_id: int) -> bool:
     relógio voltou)."""
     with get_conn() as conn:
         # CASE: json_extract em '' dá erro de JSON e o SQL não garante curto-circuito
-        r = conn.execute("""SELECT CASE WHEN (preco_max > 0 OR tipo = 'imovel') AND json_valid(mercado)
+        # teto automático ainda sem valor também mede: é da mediana que ele sai
+        r = conn.execute("""SELECT CASE WHEN (preco_max > 0 OR tipo = 'imovel'
+                                              OR filtros_extra LIKE '%abaixo_do_mercado%') AND json_valid(mercado)
                             THEN COALESCE(
                                 json_extract(mercado, '$.em') <= datetime('now', '-1 day')
                                 OR json_extract(mercado, '$.em') > datetime('now', '+10 minutes'), 1)
-                            ELSE preco_max > 0 OR tipo = 'imovel' END
+                            ELSE preco_max > 0 OR tipo = 'imovel' OR filtros_extra LIKE '%abaixo_do_mercado%' END
                             FROM buscas WHERE id=?""", (busca_id,)).fetchone()
         return bool(r and r[0])
 
@@ -759,6 +763,15 @@ def salvar_mercado(busca_id: int, resumo: dict):
                      (json.dumps(resumo, ensure_ascii=False), busca_id))
         conn.execute("INSERT OR IGNORE INTO fila (anuncio_id, busca_id, prioridade) "
                      "SELECT id, busca_id, -1 FROM anuncios WHERE busca_id=?", (busca_id,))
+
+
+def adiantar(ids: list[int], minutos: int = 10):
+    """Buscas que fazem a mesma consulta à OLX rodam juntas (a leitura de uma serve às
+    outras): puxa p/ já as que não foram lidas nos últimos `minutos`."""
+    with get_conn() as conn:
+        conn.executemany("""UPDATE buscas SET proximo_scan=datetime('now') WHERE id=? AND status='ativa'
+                            AND proximo_scan > datetime('now') AND ultimo_scan < datetime('now', ?)""",
+                         [(i, f"-{minutos} minutes") for i in ids])
 
 
 def concluir_scan(busca_id: int, intervalo_min: int, scan_completo: bool):
@@ -883,12 +896,13 @@ def anuncios_sem_descricao(busca_id: int, limite: int = 30) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def atualizar_descricao(anuncio_id: int, busca_id: int, descricao: str, cep: str = ""):
-    """Grava a descrição (e o CEP, que só a página do anúncio traz) e
+def atualizar_descricao(anuncio_id: int, busca_id: int, descricao: str, cep: str = "", perfil: str = ""):
+    """Grava a descrição (e o CEP e o perfil do vendedor, que só a página do anúncio traz) e
     re-enfileira: a avaliação só-título é inferior."""
     with get_conn() as conn:
-        conn.execute("UPDATE anuncios SET descricao=?, cep=COALESCE(NULLIF(?, ''), cep) WHERE id=?",
-                     (descricao, cep, anuncio_id))
+        conn.execute("UPDATE anuncios SET descricao=?, cep=COALESCE(NULLIF(?, ''), cep), "
+                     "perfil=COALESCE(NULLIF(?, ''), perfil) WHERE id=?",
+                     (descricao, cep, perfil, anuncio_id))
         conn.execute(_ENFILEIRA, (anuncio_id, busca_id, 1))
 
 
@@ -910,7 +924,7 @@ def obter_fila_pendente(limite: int = 5000) -> list[dict]:
         rows = conn.execute("""
             SELECT f.id as fila_id, f.anuncio_id, f.busca_id, f.tentativas, f.prioridade,
                    a.titulo, a.preco, a.local, a.envio, a.descricao, a.url,
-                   a.imagem, a.vendedor, a.atributos, a.categoria, a.notificado, a.data_postagem, a.cep,
+                   a.imagem, a.vendedor, a.atributos, a.categoria, a.notificado, a.data_postagem, a.cep, a.perfil,
                    b.criado_em,
                    (a.ultima_vez >= datetime('now','-2 days')) AS ativo,
                    (SELECT gostou FROM feedback fb WHERE fb.anuncio_id = a.id) AS feedback,

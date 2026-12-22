@@ -125,7 +125,10 @@ def _lista(nome: str, v, maximo: int) -> list:
 
 
 _EXTRAS_CARRO = {"ano_min", "ano_max", "km_max", "motor"}
-_EXTRAS_PRODUTO = {"pente_min"}      # memória: tamanho mínimo do pente, em GB (kit de pentes menores sai)
+# pente_min: memória, tamanho mínimo do pente em GB (kit de pentes menores sai)
+# abaixo_do_mercado: o teto acompanha a mediana do dia, N% abaixo · teto_limite: até onde
+# ele pode subir sozinho · avisar_no_teto: alerta tudo que cabe no teto, sem exigir pechincha
+_EXTRAS_PRODUTO = {"pente_min", "abaixo_do_mercado", "teto_limite", "avisar_no_teto"}
 _EXTRAS_IMOVEL = {"negocio", "imovel", "cidade", "bairros", "quartos_min", "quartos_max", "vagas_min",
                   "area_min", "centro", "raio_km"}
 
@@ -167,6 +170,9 @@ def _extras(nome: str, v) -> dict:
             raise ValueError("bairros: até 10 nomes, cada um com 2 a 60 letras")
         if not v["bairros"]:
             del v["bairros"]
+    for k in _EXTRAS_PRODUTO - {"pente_min"}:       # vazio/0/desmarcado = desligado, não se grava
+        if k in v and v[k] in (None, "", 0, "0", False):
+            del v[k]
     # número vindo como texto ("2011") era gravado como texto e todo scan
     # quebrava comparando int com str: a busca ficava em erro p/ sempre
     if "centro" in v:               # "lat, lon" (painel/Telegram) ou [lat, lon]
@@ -179,7 +185,8 @@ def _extras(nome: str, v) -> dict:
             raise ValueError("centro deve ser 'latitude,longitude' (ex.: -23.55,-46.63)") from None
         v["centro"] = c
     for k, maximo in (("quartos_min", 5), ("quartos_max", 5), ("vagas_min", 5), ("area_min", 10_000),
-                      ("raio_km", 200), ("pente_min", 128)):
+                      ("raio_km", 200), ("pente_min", 128), ("abaixo_do_mercado", 60),
+                      ("teto_limite", 100_000_000), ("avisar_no_teto", 1)):
         if k in v:
             try:
                 v[k] = int(v[k])
@@ -351,7 +358,7 @@ def avaliacao(*, decisao, resumo, score, avaliacao_preco, recomendacao, motivo, 
         # o que vira alerta no Telegram: "comprar" (🟢) ou "negociar" (🟡: o preço
         # compensa uma ressalva); "" não notifica
         # "novo" (imóvel): anúncio novo que cabe no teto e nos filtros, a preço normal
-        "alerta":       _opcao("alerta", alerta, ("", "comprar", "negociar", "suspeita", "novo")),
+        "alerta":       _opcao("alerta", alerta, ("", "comprar", "negociar", "suspeita", "novo", "no_teto")),
         # contra o quê o preco_vs_mercado_pct foi medido (rótulo do alerta; não vai p/ o banco)
         "referencia":   _opcao("referencia", referencia, ("", "teto", "mercado", "bairro", "cidade")),
         # imóvel: "R$ 3.264/mês (aluguel R$ 2.350 + cond. R$ 500 + IPTU R$ 414)" (não vai p/ o banco)

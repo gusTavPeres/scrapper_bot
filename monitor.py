@@ -10,6 +10,7 @@ quando a OLX bloqueia e as conferências que rodam entre uma busca e outra.
 """
 import ctypes
 import gc
+import json
 import logging
 import os
 import re
@@ -77,6 +78,35 @@ def _ja_lido(ads: list[dict], busca: dict) -> bool:
         return True        # sem datas: para, como antes
 
 
+_paginas: dict[str, tuple[float, list[dict]]] = {}      # url -> (quando, anúncios), só de grupo
+VALE_PAGINA = 600                  # s: a leitura de uma busca do grupo serve às outras
+
+
+def _grupo(busca: dict) -> list[dict]:
+    """Buscas ativas que perguntam o MESMO à OLX e só diferem no teto ou no que o avaliador
+    confere depois (memória de 16/32/64 GB; a placa boa e a com defeito)."""
+    if busca.get("tipo", "produto") != "produto":
+        return []
+    consulta = lambda b: [olx._montar_url({**b, "preco_max": 0}, 1) for b in avaliador.por_nome(b)]
+    alvo = consulta(busca)
+    g = [b for b in db.listar_buscas() if b["tipo"] == "produto" and b["status"] == "ativa" and consulta(b) == alvo]
+    return g if len(g) > 1 and any(b["id"] == busca.get("id") for b in g) else []
+
+
+def _ler_pagina(sessao, url: str, grupo: list[dict], exige: str = "") -> list[dict] | None:
+    """Página da OLX; em grupo, reaproveita a que outra busca dele leu há pouco."""
+    agora = time.monotonic()
+    if grupo and url in _paginas and agora - _paginas[url][0] < VALE_PAGINA:
+        return [dict(a) for a in _paginas[url][1]]
+    ads = olx._pagina_de_busca(sessao, url, exige=exige)
+    if grupo and ads is not None:
+        for u in [u for u, (t, _) in _paginas.items() if agora - t >= VALE_PAGINA]:
+            del _paginas[u]
+        _paginas[url] = (agora, [dict(a) for a in ads])
+        db.adiantar([b["id"] for b in grupo], VALE_PAGINA // 60)
+    return ads
+
+
 def raspar_busca(busca: dict, fase: str) -> list[dict]:
     """SCAN: todas as páginas (até 25). MONITOR: as mais novas por data, até a
     primeira página sem NENHUM anúncio novo p/ o banco (antes eram 2 fixas: mais
@@ -86,18 +116,23 @@ def raspar_busca(busca: dict, fase: str) -> list[dict]:
     exige = "loc_" if busca.get("tipo") == "imovel" and avaliador._extras(busca).get("cidade") else ""
     # ponytail: 25 págs (~1250 anúncios) cobre qualquer busca útil; suba se precisar
     max_pags = 25 if fase == "scan" else 10
+    # em grupo, todas consultam até o maior teto (0 = sem teto): a mesma URL, uma leitura só.
+    # O teto de cada uma é aplicado depois, em filtrar_produtos
+    grupo = _grupo(busca)
+    tetos = [b["preco_max"] or 0 for b in grupo]
+    comum = {"preco_max": 0 if 0 in tetos else max(tetos)} if grupo else {}
     with olx._sessao() as sessao:
         for i, um in enumerate(avaliador.por_nome(busca)):     # "a | b": lê cada nome e junta
             if i:
                 espera.dormir(1.5)
             lidos = set()                                      # deste nome: decide onde parar
             for pagina in range(1, max_pags + 1):
-                url = olx._montar_url(um, pagina)
+                url = olx._montar_url({**um, **comum}, pagina)
                 logger.info(f"  [{busca['nome']}] pág {pagina}: {url}")
                 ads = None
                 for _ in range(2):                    # resposta truncada ocasional: 1 retry
                     # só na 1ª página: basta p/ saber se a cidade existe
-                    ads = olx._pagina_de_busca(sessao, url, exige=exige if pagina == 1 else "")
+                    ads = _ler_pagina(sessao, url, grupo, exige if pagina == 1 else "")
                     if ads is not None:
                         break
                     espera.dormir(3)
@@ -135,7 +170,9 @@ def _preencher_descricoes(busca: dict, limite: int = 60):
                 desc, cep = olx.extrair_descricao(pagina), olx._extrair_cep(pagina)
                 geo._geocodificar_cep(busca, cep)
                 # '(sem descrição)' marca visita feita — evita refetch eterno
-                db.atualizar_descricao(a["id"], busca["id"], desc or "(sem descrição)", cep)
+                perfil = olx.perfil_do_vendedor(sessao, pagina) if busca.get("tipo") != "imovel" else None
+                db.atualizar_descricao(a["id"], busca["id"], desc or "(sem descrição)", cep,
+                                       json.dumps(perfil, ensure_ascii=False) if perfil else "")
                 ok += 1
             except OlxIndisponivel:
                 raise
@@ -170,12 +207,12 @@ def _atualizar_mercado(busca: dict):
     if busca.get("tipo") == "imovel":
         return _atualizar_mercado_imovel(busca)
     try:
-        precos, vistos = [], set()
+        precos, vistos, grupo = [], set(), _grupo(busca)
         with olx._sessao() as sessao:
             for um in avaliador.por_nome(busca):
                 lidos = set()
                 for pagina in range(1, 6):
-                    ads = olx._pagina_de_busca(sessao, olx._montar_url(um, pagina, teto=False))
+                    ads = _ler_pagina(sessao, olx._montar_url(um, pagina, teto=False), grupo)
                     espera.dormir(1.5)
                     novos = [a for a in ads or [] if (a["list_id"] or a["url"]) not in lidos]
                     if not novos:
@@ -194,6 +231,9 @@ def _atualizar_mercado(busca: dict):
             f"mediana {avaliador._brl(resumo['mediana'])} de {resumo['n']} anúncios" + "".join(
                 f"; {v}: {avaliador._brl(g['mediana'])} ({g['n']})" for v, g in resumo["variantes"].items())
             if resumo else f"amostra pequena ou dispersa demais ({len(precos)} anúncios), sem referência"))
+        if resumo and (novo := avaliador.teto_automatico(busca, resumo["mediana"])):
+            db.atualizar_busca(busca["id"], {"preco_max": novo})
+            logger.info(f"[{nome}] teto automático: {avaliador._brl(busca.get('preco_max') or 0)} -> {avaliador._brl(novo)}")
     except Exception as e:
         logger.warning(f"[{nome}] medição de mercado falhou: {e}")
         _bloqueio(e)

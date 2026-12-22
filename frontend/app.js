@@ -273,6 +273,7 @@ function veredito(a) {
   const rec = (a.recomendacao || "").toUpperCase();
   if (a.alerta === "negociar") return ["negociar", "Vale negociar"];
   if (a.alerta === "suspeita") return ["suspeita", a.custo_total ? "Barato demais, desconfie" : "Pechincha suspeita"];
+  if (a.alerta === "no_teto")  return ["ver", "Cabe no seu teto"];
   if (a.alerta === "novo")     return ["ver", "Novo no seu filtro"];
   if (rec === "COMPRAR")       return ["comprar", "Boa opção"];
   if (rec === "VER")           return ["ver", "Vale olhar"];
@@ -955,6 +956,9 @@ function preencherForm(b) {
     $("f-im-" + k).value =
       Array.isArray(v) ? v.join(", ") : (v ?? (k === "negocio" ? "aluguel" : k === "imovel" ? "qualquer" : ""));
   }
+  $("f-abaixo").value = ex.abaixo_do_mercado || "";
+  $("f-limite").value = ex.teto_limite || "";
+  $("f-avisar").checked = !!ex.avisar_no_teto;
   mostrarCamposDoTipo();
 }
 
@@ -965,9 +969,11 @@ function mostrarCamposDoTipo() {
   document.querySelectorAll("#form-busca [data-so]").forEach(el => {
     el.hidden = !el.dataset.so.split(" ").includes(tipo);
   });
+  // com o automático ligado o bot refaz o teto todo dia: o campo só mostra o valor atual
+  $("f-preco-max").readOnly = tipo === "produto" && Number($("f-abaixo").value) > 0;
   $("dica-termo").textContent = tipo === "produto" ? "" : "(opcional)";
   $("dica-teto").textContent = tipo === "imovel" ? "(total do mês: aluguel + condomínio + IPTU; até 10% acima também avisa)"
-    : "(0 = sem teto; até 10% acima também avisa)";
+    : $("f-preco-max").readOnly ? "(automático: refeito todo dia pela mediana)" : "(0 = sem teto; até 10% acima também avisa)";
 }
 
 // imóvel guarda ficha e métricas próprias: busca existente não troca de/para imóvel (a API recusa)
@@ -1044,8 +1050,17 @@ async function salvarBusca(evento) {
       if (k === "centro") v = coordenadas(v);
       if (v) dados.filtros_extra[k] = k === "bairros" ? v.split(",").map(s => s.trim()).filter(Boolean) : v;
     }
-  } else if (bid && buscas.find(x => x.id == bid)?.tipo === "imovel") {
-    dados.filtros_extra = {};          // deixou de ser imóvel: os filtros de imóvel não valem mais
+  } else {
+    const antes = bid ? buscas.find(x => x.id == bid) : null;
+    // deixou de ser imóvel: os filtros de imóvel não valem mais
+    if (antes?.tipo === "imovel") dados.filtros_extra = {};
+    if (dados.tipo === "produto") {    // junta aos que o painel não mostra (pente_min)
+      const { abaixo_do_mercado, teto_limite, avisar_no_teto, ...outros } = dados.filtros_extra || antes?.filtros_extra || {};
+      dados.filtros_extra = outros;
+      if (Number($("f-abaixo").value)) outros.abaixo_do_mercado = Number($("f-abaixo").value);
+      if (Number($("f-limite").value)) outros.teto_limite = Number($("f-limite").value);
+      if ($("f-avisar").checked) outros.avisar_no_teto = 1;
+    }
   }
   if (!dados.nome) return erroNoCampo("f-nome", "Dê um nome para a busca.");
   if (!dados.termo && dados.tipo === "produto") return erroNoCampo("f-termo", "Escreva o termo de busca.");
@@ -1118,6 +1133,7 @@ function ligarEventos() {
   $("novidades").addEventListener("click", atualizarTela);
   $("filtro-buscas").addEventListener("input", renderLateral);
   $("f-tipo").addEventListener("change", mostrarCamposDoTipo);
+  $("f-abaixo").addEventListener("input", mostrarCamposDoTipo);
   $("form-busca").addEventListener("submit", salvarBusca);
   $("confirma-sim").addEventListener("click", () => $("dlg-confirma").close("sim"));
   $("confirma-nao").addEventListener("click", () => $("dlg-confirma").close(""));

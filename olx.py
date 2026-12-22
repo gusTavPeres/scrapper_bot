@@ -15,6 +15,7 @@ import html
 import json
 import logging
 import re
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -204,6 +205,46 @@ def extrair_descricao(pagina_html: str) -> str:
 def _extrair_cep(pagina_html: str) -> str:
     m = re.search(r'"(?:postalCode|zipcode)"\s*:\s*"(\d{5})-?(\d{3})"', pagina_html)
     return m.group(1) + m.group(2) if m else ""
+
+
+def extrair_perfil(pagina_html: str) -> dict | None:
+    """Histórico público do vendedor (página /perfil/<conta>): vendas pela Garantia da
+    OLX, canceladas, nota e anúncios. None = a página não trouxe."""
+    t = html.unescape(pagina_html).replace('\\"', '"')
+    n = lambda k: int(m.group(1)) if (m := re.search(rf'"{k}":(\d+)', t)) else None
+    if n("salesAmounts") is None:
+        return None
+    nota = re.search(r'"averageRating":([\d.]+)', t)
+    desde = re.search(r"Na OLX desde ([a-zç]+ de \d{4})", t)      # a 1ª é a do dono do perfil
+    return {"vendas": n("salesAmounts"), "canceladas": n("canceledSalesAmounts") or 0,
+            "no_ar": n("publishedAdsCount") or 0, "em_90_dias": n("ads90DaysHistoryCount") or 0,
+            "nota": float(nota.group(1)) if nota else 0, "avaliacoes": int(m.group(1)) if (
+                m := re.search(r'"averageRating":[\d.]+,"totalElements":(\d+)', t)) else 0,
+            "desde": desde.group(1) if desde else ""}
+
+
+_perfis: dict[str, tuple[float, dict | None]] = {}       # conta -> (quando, perfil): 1 leitura por dia
+
+
+def perfil_do_vendedor(sessao, pagina_html: str) -> dict | None:
+    """Perfil de quem anunciou, a partir da página do anúncio. É um extra: qualquer
+    falha vira None e o anúncio segue sem ele."""
+    m = re.search(r'publicAccountId\W{1,8}([0-9a-f]{8}-[0-9a-f-]{27})', html.unescape(pagina_html))
+    if not m:
+        return None
+    agora, conta = time.monotonic(), m.group(1)
+    if conta not in _perfis or agora - _perfis[conta][0] > 86400:
+        if len(_perfis) > 500:
+            _perfis.clear()
+        try:
+            espera.dormir(1.0)
+            _perfis[conta] = (agora, extrair_perfil(_baixar(sessao, f"https://www.olx.com.br/perfil/{conta}").text))
+        except (OlxIndisponivel, espera.PrazoEstourado):
+            raise
+        except Exception as e:
+            logger.debug(f"perfil do vendedor: {e!r}")
+            return None
+    return _perfis[conta][1]
 
 
 # ── REQUISIÇÕES ───────────────────────────────────────────
