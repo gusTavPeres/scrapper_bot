@@ -411,6 +411,10 @@ class Painel(BaseHTTPRequestHandler):
         return _json(*_api(self.command, caminho, consulta, self.headers, corpo))
 
 
+class _Servidor(ThreadingHTTPServer):
+    request_queue_size = 128             # o padrão é 5: conexões juntas (várias abas) levavam reset
+
+
 def servidor(host: str, porta: int) -> ThreadingHTTPServer:
     """O servidor pronto (porta já aberta); quem chama roda o serve_forever()."""
-    return ThreadingHTTPServer((host, porta), Painel)
+    return _Servidor((host, porta), Painel)

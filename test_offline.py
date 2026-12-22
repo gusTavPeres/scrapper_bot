@@ -4204,7 +4204,7 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     for i in range(115):
         criar(nome=f"c{i}", termo=f"modelo abc{i}")
     sql("UPDATE buscas SET proximo_scan=NULL")
-    assert monitor.ciclo(maximo=1) == 48 * 30 / 120
+    assert 11 < monitor.ciclo(maximo=1) <= 48 * 30 / 120         # desconta o tempo da própria volta
     # o laço usa maximo=1 e dorme o que a volta devolveu
     esperas = []
     class Fim(Exception): pass
@@ -4222,7 +4222,7 @@ def test_p17_buscas_vencidas_juntas_nao_saem_em_rajada():
     finally:
         espera.dormir = orig
     # a cada volta sobra uma vencida a menos e a espera cresce junto
-    assert len(feitas) == 3 and esperas == [48 * 30 / n for n in (119, 118, 117)], (feitas, esperas)
+    assert len(feitas) == 3 and len(esperas) == 3 and all(11 < e <= 12 for e in esperas), (feitas, esperas)
 
 
 # ═══ PARTE 18 — AUDITORIA (laço das buscas, banco, painel, Telegram) ═══
@@ -7598,6 +7598,35 @@ def test_p27_buscas_iguais_dividem_a_leitura():
     finally:
         olx._pagina_de_busca = antes
         monitor._paginas.clear()
+
+
+def test_p27_avisos_falsos_da_auditoria():
+    so_troca = avaliar(_item(termo="rtx 3060 ti", titulo="RTX 3060TI 8GB GAINWARD **APENAS TROCAS POR OUTRAS RTX**", preco=800), [])
+    assert so_troca["alerta"] == "" and any("TROCA" in c for c in so_troca["contras"])
+    assert not any("TROCA" in c for c in avaliar(_item(titulo="RTX 3090 SÓ VENDA, não aceito trocas"), [])["contras"])
+    bate = lambda t, titulo: avaliador.identidade(t, {"titulo": titulo})[0]
+    dois = "Placa de Vídeo GTX 1070 8GB (Também tenho RX 580, RX 590 e RTX 2060)"
+    assert not bate("rtx 2060", dois) and bate("gtx 1070", dois)
+    assert avaliador.capacidades("Memória notebook ddr5 8 16 e 32 gb") == {8, 16, 32}
+    for titulo, tem in (("Memória DDR 4 16gb", {16}), ("Memória DDR5 5600 16 GB", {16}), ("2 x 16gb ddr5", {32}),
+                        ("Memória 32GB (2x16GB) DDR5 CL40", {32})):
+        assert avaliador.capacidades(titulo) == tem, (titulo, avaliador.capacidades(titulo))
+    quebrada = lambda preco: avaliar(_item(termo="rtx 3090", titulo="RTX 3090 24GB Defeituosa", condicao="defeito", preco=preco,
+                                           preco_max=4500, descricao="Placa com defeito, não dá vídeo, para retirada de peças."), [])["alerta"]
+    assert quebrada(600) == "comprar" and quebrada(1) == ""
+
+
+def test_p27_passo_acompanha_a_quantidade_de_buscas():
+    """70 buscas têm de caber no intervalo: o passo sai de todas as ativas, não das atrasadas."""
+    novo_banco()
+    monitor.processar_busca = _sem_espera
+    cria = lambda n, i: [db.criar_busca(validacao.busca_nova({"nome": f"b{x}", "termo": f"rtx {x}", "intervalo_min": i})) for x in range(1000, 1000 + n)]
+    cria(3, 30)
+    assert monitor.ciclo(maximo=1) == monitor.PAUSA_ENTRE_BUSCAS
+    cria(46, 30), cria(21, 60)
+    sql("UPDATE buscas SET proximo_scan=datetime('now','+20 minutes')")       # nenhuma atrasada
+    p = monitor.ciclo(maximo=1)
+    assert 20 < p < 25 and p * (49 + 21 / 2) <= 30 * 60, p
 
 
 def test_p27_troca_duas_placas_e_gbs():

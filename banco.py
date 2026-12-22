@@ -702,6 +702,12 @@ def forcar_scan(busca_id: int):
         conn.execute("UPDATE buscas SET proximo_scan=NULL WHERE id=?", (busca_id,))
 
 
+def buscas_ativas() -> list[dict]:
+    """As não pausadas, sem as contagens de listar_buscas (lida a cada volta do laço)."""
+    with get_conn() as conn:
+        return [_row_to_dict(r) for r in conn.execute("SELECT * FROM buscas WHERE status IN ('ativa', 'erro')")]
+
+
 def buscas_para_processar() -> list[dict]:
     """Buscas não pausadas cujo proximo_scan já passou ('erro' também: uma
     falha de rede não pode matar a busca). Agendada para além de 1 intervalo

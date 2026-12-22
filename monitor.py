@@ -89,7 +89,7 @@ def _grupo(busca: dict) -> list[dict]:
         return []
     consulta = lambda b: [olx._montar_url({**b, "preco_max": 0}, 1) for b in avaliador.por_nome(b)]
     alvo = consulta(busca)
-    g = [b for b in db.listar_buscas() if b["tipo"] == "produto" and b["status"] == "ativa" and consulta(b) == alvo]
+    g = [b for b in db.buscas_ativas() if b["tipo"] == "produto" and consulta(b) == alvo]
     return g if len(g) > 1 and any(b["id"] == busca.get("id") for b in g) else []
 
 
@@ -601,12 +601,13 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
     buscas = vencidas[:maximo]
     # Buscas que vencem juntas (todas, depois de uma pausa por bloqueio) saíam em
     # rajada: dezenas de buscas em ~1 min, e o Cloudflare respondia com 403 — que pausava
-    # tudo por 15 min e juntava as buscas de novo (vários bloqueios por dia). O
-    # laço agora faz uma por volta, e a espera entre voltas espalha as vencidas por
-    # até 80% do intervalo; cada busca é reagendada a partir do próprio fim e, uma
-    # vez espalhadas, continuam espalhadas
-    pausa = min(PAUSA_ENTRE_BUSCAS, 48 * min(b["intervalo_min"] for b in vencidas) / len(vencidas)) \
-        if vencidas else PAUSA_ENTRE_BUSCAS
+    # tudo por 15 min e juntava as buscas de novo (vários bloqueios por dia). O laço faz
+    # uma por volta, num passo que dá conta de TODAS as ativas em 80% do intervalo delas.
+    # O passo saía das vencidas: com 70 buscas ele só encurtava depois de ~60 atrasadas,
+    # e cada uma acabava lida na metade da frequência pedida
+    inicio = time.monotonic()
+    por_minuto = sum(1 / b["intervalo_min"] for b in db.buscas_ativas())
+    passo = min(PAUSA_ENTRE_BUSCAS, 48 / por_minuto) if por_minuto else PAUSA_ENTRE_BUSCAS
     for busca in buscas:
         if time.monotonic() < _olx_pausa_ate:      # a anterior levou 403 agora
             break
@@ -661,7 +662,8 @@ def ciclo(timeout_busca: float = 900, maximo: int | None = None) -> float:
             logger.exception(f"foto diária das métricas falhou ({_metricas_tentativas} tentativa(s) restantes)")
     if buscas:
         _vigiar_ram()
-    return pausa
+    # passo curto conta de início a início: o tempo da própria leitura não atrasa a fila
+    return passo if passo == PAUSA_ENTRE_BUSCAS else max(5, passo - (time.monotonic() - inicio))
 
 
 def laco():

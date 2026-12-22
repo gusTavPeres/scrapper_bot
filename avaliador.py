@@ -317,7 +317,8 @@ def produto_bate(termo: str, titulo: str) -> tuple[bool, str]:
         troca = [i for i in ocorr if _RE_TROCA.search(ti[max(0, i - 40):i])
                  or _RE_ACEITA.search(ti[max(0, i - 40):i]) or _RE_TROCA_POR.search(ti[:i])
                  or (not re.search(r"\bvend", ti) and _RE_TROCA_MEIO.search(ti[max(0, i - 50):i]))]
-        comparacao = [i for i in ocorr if _so_comparacao(ti, i)]
+        # "GTX 1070 (Também tenho RX 580 e RTX 2060)": o preço é o da primeira
+        comparacao = [i for i in ocorr if _so_comparacao(ti, i) or re.search(r"\btambem tenho\b", ti[:i])]
         livres = [i for i in ocorr if i not in troca and i not in comparacao]
         if not livres:
             return False, (f"o {num} é o que o vendedor quer na TROCA, não o que vende" if troca
@@ -481,6 +482,9 @@ def capacidades(texto: str) -> set[int]:
         t = regex.sub(" ", t)
     t = _RE_SOMA.sub(" ", t)
     soltos = {int(n) for n in re.findall(r"(?<![\d.,x])(\d{1,3})\s?(?:gb|gigas?|g)\b", t)}
+    # "DDR5 8 16 e 32 gb": só o último leva o "gb" (8+: "DDR 4 16gb" e "2 16gb" não são lista)
+    for m in re.finditer(r"(?<![\w.,])((?:\d{1,3}(?:\s*[,/]\s*|\s+e\s+|\s+ou\s+|\s+))+)\d{1,3}\s?gb\b", t):
+        soltos |= {int(n) for n in re.findall(r"\d+", m.group(1)) if int(n) >= 8}
     return {c for c in soltos if c in _TAMANHOS} | {n * tam for n, tam in pentes(texto)}
 
 
@@ -1731,7 +1735,8 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
     score, pros, contras, obs, motivos = 6, [], [], [], []
     # "Troco rtx 5060 por rx 9060xt": quem anuncia quer OUTRA coisa, não dinheiro.
     # "Vendo ou troco"/"aceito troca" é venda.
-    so_troca = bool(re.match(r"\W*(troco|troca|permuto|permuta)\b", norm(titulo))) and not any(
+    so_troca = bool(re.search(r"^\W*(troco|troca|permuto|permuta)\b|\b(?:apenas|somente|so)\s+(?:para\s+|por\s+|em\s+)?trocas?\b",
+                              norm(titulo))) and not any(
         afirmado(texto, k) for k in ("vendo", "venda", "vender", "vende-se", "vende se"))
     if so_troca:
         contras.append("anúncio de TROCA: não fala em venda — pergunte se vende")
@@ -1872,7 +1877,8 @@ def avaliar(item: dict, comparaveis: list[dict], modelo: Classificador | None = 
         if fora:                               # mais de 10% acima: não é para este teto
             score, avp = score - 2, "caro"
             motivos.append(f"{pct}% acima do seu teto de {_brl(teto)}")
-        elif preco < 0.45 * teto and (not barato_ok or preco < 0.15 * teto):   # R$ 1 de placeholder
+        elif preco < 0.45 * teto and (
+                not barato_ok or preco < (0.05 if condicao == "defeito" else 0.15) * teto):   # R$ 1 de placeholder
             score, avp = score - 2, "suspeito"
             obs.append(f"Preço {abs(pct)}% abaixo do seu teto — confira se não é golpe ou outro produto")
             motivos.append("preço suspeito")

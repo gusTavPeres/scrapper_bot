@@ -79,6 +79,9 @@ def main():
              "filtros_extra": {"cidade": "São Paulo", "imovel": "apartamento", "quartos_min": 2, "vagas_min": 1}}
         ads = s._pagina_de_busca(sessao, s._montar_url(b, 1), exige="loc_")
         assert ads and len(ads) >= 40, f"aluguel: {ads and len(ads)} anúncios"
+        # desde 12/2026 a OLX mistura lançamentos à venda no aluguel: o filtro local tira
+        ads = s.filtrar_produtos(b, ads)
+        assert len(ads) >= 25, f"aluguel: só {len(ads)} depois do filtro"
         fichas = [avaliador.dados_imovel(x) for x in ads]
         assert all(x["categoria"] == "Apartamentos (aluguel)" for x in ads), {x["categoria"] for x in ads}
         assert all(f["cidade"] == "sao paulo" and f["quartos"] >= 2 and f["vagas"] >= 1 for f in fichas), fichas[:3]
@@ -86,7 +89,7 @@ def main():
         assert all(0 < x["preco"] <= 4600 for x in ads) and len(s.filtrar_produtos(b, ads)) == len(ads)
         print(f"OK aluguel: {len(ads)} apartamentos na cidade, 2+ quartos, 1+ vaga, ficha completa")
         b["filtros_extra"]["bairros"] = ["Moema"]
-        ads = s._pagina_de_busca(sessao, s._montar_url(b, 1), exige="loc_")
+        ads = [x for x in s._pagina_de_busca(sessao, s._montar_url(b, 1), exige="loc_") if "(venda)" not in x["categoria"]]
         no_bairro = [x for x in ads if avaliador.dados_imovel(x)["bairro"] == "moema"]
         # a OLX mistura alguns anúncios de outros bairros na página do bairro: a URL
         # tem de trazer a grande maioria de lá, e o filtro local fica só com eles
